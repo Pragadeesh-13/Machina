@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Machina runtime state
+.machina/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/

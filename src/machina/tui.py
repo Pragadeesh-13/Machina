@@ -1186,12 +1186,29 @@ class MachinaTUI(App[None]):
         async with MachinaStore() as managed:
             return await fn(managed)
 
+    def _is_verifying_now(self) -> bool:
+        """Return True if any in-progress task is actively running quality/DoD verification."""
+        for t in self.active_tasks:
+            if t.status != TaskStatus.IN_PROGRESS:
+                continue
+            msg = (t.status_message or "").lower()
+            if "checking quality" in msg or "verifying" in msg:
+                return True
+        return False
+
+    def _is_merging_now(self, active: RunRecord) -> bool:
+        """Return True if the run is integrating or any task status mentions merging."""
+        if active.status == RunStatus.INTEGRATING:
+            return True
+        return any("merging" in (t.status_message or "").lower() for t in self.active_tasks)
+
     def _pipeline_stages(self, active: RunRecord) -> tuple[int, list[tuple[str, str]]]:
         """Return (overall_pct, [(stage_label, state)]) where state is done|active|fail|pending."""
         dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
         dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
         total = len(self.active_tasks)
         merged = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
+        all_merged = total > 0 and merged == total
         verified_or_merged = sum(
             1 for t in self.active_tasks if t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED)
         )
@@ -1201,6 +1218,8 @@ class MachinaTUI(App[None]):
         any_failed = any(
             t.status in (TaskStatus.ESCALATED, TaskStatus.FAILED) for t in self.active_tasks
         )
+        is_verifying = self._is_verifying_now()
+        is_merging = self._is_merging_now(active) and not all_merged
 
         plan_st = "done" if total > 0 else "active"
 
@@ -1240,12 +1259,21 @@ class MachinaTUI(App[None]):
         else:
             dod_st = "pending"
 
-        if total > 0 and merged == total:
+        if all_merged:
             merge_st = "done"
         elif merged > 0 or active.status == RunStatus.INTEGRATING:
             merge_st = "active"
         else:
             merge_st = "pending"
+
+        if is_verifying:
+            sprint_st = "done"
+            dod_st = "active"
+            merge_st = "pending"
+        elif is_merging:
+            sprint_st = "done"
+            dod_st = "done"
+            merge_st = "active"
 
         report_st = "done" if active.status == RunStatus.COMPLETED else "pending"
 
@@ -1860,7 +1888,9 @@ class MachinaTUI(App[None]):
                         break
 
                 if resolved is None:
-                    if holdout_checks:
+                    if self._is_verifying_now():
+                        resolved = ("verifying", "Verifying…")
+                    elif holdout_checks:
                         latest = holdout_checks[0]
                         if latest.passed:
                             summary_lines = [
@@ -1930,6 +1960,9 @@ class MachinaTUI(App[None]):
                     elif status == "failed":
                         ac_cell = Text(f"✗ {ac.id}", style="bold #f38ba8")
                         proof_cell = Text(proof, style="#f38ba8")
+                    elif status == "verifying":
+                        ac_cell = Text(f"✦ {ac.id}", style="bold #c4b5fd")
+                        proof_cell = Text(proof, style="#c4b5fd")
                     else:
                         ac_cell = Text(f"○ {ac.id}", style="#71717a")
                         proof_cell = Text(proof, style="#71717a")

@@ -154,7 +154,10 @@ async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
         gates_text = _board_text()
         assert "Definition of Ready" in gates_text
         assert "Definition of Done" in gates_text
-        assert "holdout" in gates_text and "210ms" in gates_text
+        assert "Before work starts, we confirm that:" in gates_text
+        assert "Before delivering, we confirm that:" in gates_text
+        assert "Every acceptance criterion is verified" in gates_text
+        assert "210ms" not in gates_text
 
         # Switch to Events tab via /events
         prompt.value = "/events"
@@ -1046,8 +1049,142 @@ def test_check_statement_format_command_and_gates_proof() -> None:
     out = console.export_text()
     assert "$ ls" not in out
     assert "(exit 0)" not in out
-    assert "Result: Acceptance checks are ready" in out
-    assert "Result: 1 failed, 2 passed in 0.30s" in out
+    assert "Target" not in out
+    assert "Checks & Criteria" not in out
+    assert "Baseline" not in out
+    assert "0ms" not in out
+    assert "holdouts_present" not in out
+    assert "Acceptance criteria have verification checks ready" in out
+    assert "Acceptance checks are ready" in out
+    assert "Sign-off: Approved & ready to start" in out
+    assert "Existing behavior is unbroken" in out
+    assert "1 failed, 2 passed in 0.30s" in out
+    assert "Sign-off: Not ready — resolve items above" in out
+
+
+def test_gates_tab_checklist_documents_states() -> None:
+    from rich.console import Console, Group
+
+    def _render(app: MachinaTUI, run: RunRecord) -> str:
+        c = Console(width=120, record=True)
+        renderable = app._build_gates_tab(run)
+        assert isinstance(renderable, Group)
+        c.print(renderable)
+        return c.export_text()
+
+    base_run = RunRecord(
+        id="run-chk-1",
+        title="Checklist states",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-chk-1/integration",
+        status=RunStatus.RUNNING,
+    )
+
+    # Empty state: both checklists render waiting lines
+    empty_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    empty_out = _render(empty_app, base_run)
+    assert "Definition of Ready" in empty_out
+    assert "Before work starts, we confirm that:" in empty_out
+    assert "Waiting to run readiness checks…" in empty_out
+    assert "Definition of Done" in empty_out
+    assert "Before delivering, we confirm that:" in empty_out
+    assert "Waiting for task verification…" in empty_out
+
+    # DoR passed + AWAITING_APPROVAL
+    approval_run = base_run.model_copy(update={"status": RunStatus.AWAITING_APPROVAL})
+    approval_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    approval_app.active_gates = [
+        GateRunRecord(
+            id="g-dor-1",
+            run_id="run-chk-1",
+            gate_type=GateType.DOR,
+            passed=True,
+            checks=[
+                CheckResult(name="dag_validation", command="validate_dag", exit_code=0, passed=True),
+                CheckResult(name="parallel_file_overlap", command="", exit_code=0, passed=True),
+                CheckResult(name="holdouts_present", command="", exit_code=0, passed=True),
+                CheckResult(name="baseline_test", command="pytest", exit_code=0, passed=True),
+                CheckResult(name="bugfix_red_first", command="", exit_code=0, passed=True),
+            ],
+        )
+    ]
+    approval_out = _render(approval_app, approval_run)
+    for forbidden in (
+        "dag_validation",
+        "holdouts_present",
+        "parallel_file_overlap",
+        "bugfix_red_first",
+        "baseline_test",
+        "Baseline",
+        "0ms",
+    ):
+        assert forbidden not in approval_out
+    assert "Work is broken into clear, ordered tasks with no conflicts" in approval_out
+    assert "Parallel tasks cover separate areas (no collisions)" in approval_out
+    assert "Acceptance criteria have verification checks ready" in approval_out
+    assert "The app is healthy before changes begin" in approval_out
+    assert "The issue is confirmed to reproduce before fixing" in approval_out
+    assert "Sign-off: Waiting for approval" in approval_out
+
+    # DoR failed + DoD grouped by task with task title and passed sign-off
+    dod_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    dod_app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-chk-1",
+            title="Implement login flow",
+            description="desc",
+            status=TaskStatus.MERGED,
+        )
+    ]
+    dod_app.active_gates = [
+        GateRunRecord(
+            id="g-dor-fail",
+            run_id="run-chk-1",
+            gate_type=GateType.DOR,
+            passed=False,
+            checks=[
+                CheckResult(name="baseline_test", command="pytest", exit_code=1, passed=False, stdout="1 failed"),
+            ],
+        ),
+        GateRunRecord(
+            id="g-dod-1",
+            run_id="run-chk-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            checks=[
+                CheckResult(name="lint", command="ruff check", exit_code=0, passed=True),
+                CheckResult(name="test", command="pytest", exit_code=0, passed=True, stdout="5 passed in 0.2s"),
+                CheckResult(name="holdout", command="pytest", exit_code=0, passed=True, stdout="3 passed in 0.1s"),
+                CheckResult(name="typecheck", command="mypy", exit_code=0, passed=True),
+                CheckResult(name="build", command="build", exit_code=0, passed=True),
+            ],
+        ),
+        GateRunRecord(
+            id="g-dod-2",
+            run_id="run-chk-1",
+            task_id="T2",
+            gate_type=GateType.DOD,
+            passed=False,
+            checks=[
+                CheckResult(name="test", command="pytest", exit_code=1, passed=False, stdout="2 failed"),
+            ],
+        ),
+    ]
+    dod_out = _render(dod_app, base_run)
+    assert "Sign-off: Blocked — resolve items above before starting" in dod_out
+    assert "T1 — Implement login flow" in dod_out
+    assert "Quality & style standards are met" in dod_out
+    assert "Existing behavior is unbroken" in dod_out
+    assert "Every acceptance criterion is verified" in dod_out
+    assert "Static checks are clean" in dod_out
+    assert "The project builds cleanly" in dod_out
+    assert "Sign-off: Complete & delivered" in dod_out
+    assert "T2" in dod_out
+    assert "Sign-off: Not ready — resolve items above" in dod_out
 
 
 def test_humanize_helpers_and_event_payload_agile() -> None:

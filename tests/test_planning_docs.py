@@ -4,14 +4,24 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from machina.models import RunProfile
 from machina.planning_docs import (
+    ReviewDocument,
     apply_document_feedback,
+    build_planning_agent_prompt,
+    confirm_planning_stage,
+    create_planning_session,
     default_dod_document,
     default_dor_document,
     format_review_docs_for_prompt,
+    load_planning_session,
     load_review_docs,
+    publish_planning_doc,
+    save_planning_session,
     save_review_docs,
+    submit_planning_feedback,
 )
 
 
@@ -109,3 +119,151 @@ def test_save_load_and_format_review_docs(tmp_path: Path) -> None:
     assert "Definition of Done (v1):" in prompt_text
     assert "1. " in prompt_text
     assert "Scope check" in prompt_text
+
+
+def test_apply_document_feedback_preserves_rich_fields() -> None:
+    doc = ReviewDocument(
+        kind="dor",
+        version=1,
+        items=["Initial item"],
+        user_stories=["As a user, I want fast search"],
+        acceptance_criteria=["Search responds in <100ms"],
+        scope=["src/search.py"],
+        risks_and_dependencies=["Index rebuild lock"],
+        source="agent",
+    )
+    updated = apply_document_feedback(doc, "add: benchmark baseline recorded")
+    assert updated.version == 2
+    assert updated.user_stories == doc.user_stories
+    assert updated.acceptance_criteria == doc.acceptance_criteria
+    assert updated.scope == doc.scope
+    assert updated.risks_and_dependencies == doc.risks_and_dependencies
+    assert updated.source == "agent"
+    assert "Benchmark baseline recorded" in updated.items
+
+
+def test_planning_session_lifecycle_and_prompt(tmp_path: Path) -> None:
+    assert load_planning_session(tmp_path, "plan-missing") is None
+
+    session = create_planning_session(
+        tmp_path,
+        profile=RunProfile.FEATURE,
+        intent="Add webhook retries",
+        draft_id="plan-abc12345",
+    )
+    assert session.draft_id == "plan-abc12345"
+    assert session.stage == "dor"
+    assert session.status == "drafting"
+    assert (tmp_path / ".machina" / "planning" / "plan-abc12345.json").is_file()
+
+    reloaded = load_planning_session(tmp_path, "plan-abc12345")
+    assert reloaded == session
+
+    initial_prompt = build_planning_agent_prompt(session)
+    assert "plan-abc12345" in initial_prompt
+    assert "Add webhook retries" in initial_prompt
+    assert "feature" in initial_prompt
+    assert "machina_publish_planning_doc" in initial_prompt
+    assert "machina_get_planning_session" in initial_prompt
+
+    # Publish DoR v1
+    s1 = publish_planning_doc(
+        tmp_path,
+        "plan-abc12345",
+        "dor",
+        items=["Retry backoff policy defined"],
+        user_stories=["As an operator, failed webhooks retry automatically"],
+        acceptance_criteria=["Retries 3 times with exponential backoff"],
+        scope=["src/webhooks/delivery.py"],
+        risks_and_dependencies=["Downstream idempotency keys"],
+        change_note="Initial draft",
+    )
+    assert s1.status == "ready_for_review"
+    assert s1.pending_feedback is None
+    assert s1.dor is not None
+    assert s1.dor.version == 1
+    assert s1.dor.source == "agent"
+    assert s1.dor.change_notes == ["v1: Initial draft"]
+
+    # Submit feedback -> revising
+    s_rev = submit_planning_feedback(tmp_path, "plan-abc12345", "  Include dead-letter queue  ")
+    assert s_rev.status == "revising"
+    assert s_rev.pending_feedback == "Include dead-letter queue"
+    rev_prompt = build_planning_agent_prompt(s_rev, feedback=s_rev.pending_feedback)
+    assert "Include dead-letter queue" in rev_prompt
+    assert "dor" in rev_prompt
+
+    # Publish DoR v2 clears pending_feedback
+    s2 = publish_planning_doc(
+        tmp_path,
+        "plan-abc12345",
+        "dor",
+        items=["Retry backoff policy defined", "Dead-letter queue configured"],
+        user_stories=s1.dor.user_stories,
+        acceptance_criteria=s1.dor.acceptance_criteria,
+        scope=s1.dor.scope,
+        risks_and_dependencies=s1.dor.risks_and_dependencies,
+        change_note="Added DLQ item",
+    )
+    assert s2.status == "ready_for_review"
+    assert s2.pending_feedback is None
+    assert s2.dor is not None
+    assert s2.dor.version == 2
+    assert s2.dor.change_notes == ["v1: Initial draft", "v2: Added DLQ item"]
+
+    # Publish DoD v1
+    s3 = publish_planning_doc(
+        tmp_path,
+        "plan-abc12345",
+        "dod",
+        items=["Webhook retry tests pass"],
+        change_note="Initial DoD",
+    )
+    assert s3.dod is not None and s3.dod.version == 1
+
+    # Confirm DoR -> stage moves to dod
+    s4 = confirm_planning_stage(tmp_path, "plan-abc12345")
+    assert s4.stage == "dod"
+    assert s4.dor is not None and s4.dor.confirmed is True
+
+    # Confirm DoD -> stage & status become confirmed
+    s5 = confirm_planning_stage(tmp_path, "plan-abc12345")
+    assert s5.stage == "confirmed"
+    assert s5.status == "confirmed"
+    assert s5.dod is not None and s5.dod.confirmed is True
+
+    # Save round-trip preserves t3_thread_id
+    s5.t3_thread_id = "thread-xyz"
+    save_planning_session(tmp_path, s5)
+    assert load_planning_session(tmp_path, "plan-abc12345") == s5
+
+    # Missing session raises ValueError
+    with pytest.raises(ValueError, match="Planning session not found"):
+        publish_planning_doc(tmp_path, "plan-nope", "dor", items=["x"])
+
+
+def test_format_review_docs_for_prompt_includes_rich_sections() -> None:
+    dor = ReviewDocument(
+        kind="dor",
+        version=2,
+        items=["Task DAG has no overlap"],
+        user_stories=["As a user, I can export CSV"],
+        acceptance_criteria=["Export includes header row"],
+        scope=["src/export.py"],
+        risks_and_dependencies=["Large datasets may need streaming"],
+        source="agent",
+    )
+    dod = ReviewDocument(
+        kind="dod",
+        version=1,
+        items=["All tests pass"],
+        source="agent",
+    )
+    formatted = format_review_docs_for_prompt(dor, dod)
+    assert "Definition of Ready (v2):" in formatted
+    assert "User Stories:\n- As a user, I can export CSV" in formatted
+    assert "Acceptance Criteria:\n- Export includes header row" in formatted
+    assert "Scope:\n- src/export.py" in formatted
+    assert "Risks & Dependencies:\n- Large datasets may need streaming" in formatted
+    assert "1. Task DAG has no overlap" in formatted
+    assert "Definition of Done (v1):\n1. All tests pass" in formatted

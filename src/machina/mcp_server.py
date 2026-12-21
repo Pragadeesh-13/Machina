@@ -10,6 +10,7 @@ from fastmcp import FastMCP
 from machina.db.store import MachinaStore
 from machina.engine import MachinaEngine
 from machina.models import AcceptanceCriterion, GateType, RunProfile, Story, TaskSpec
+from machina.planning_docs import load_planning_session, publish_planning_doc
 
 mcp = FastMCP("machina")
 
@@ -192,6 +193,47 @@ async def machina_release_task(
         return await engine.release_task(run_id, task_id, reason=reason)
 
     return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_get_planning_session(
+    repo_path: str,
+    draft_id: str,
+) -> dict[str, Any]:
+    """Load and return a persisted interactive planning session for T3 Code."""
+    session = load_planning_session(Path(repo_path), draft_id)
+    if session is None:
+        raise ValueError(f"Planning session not found: {draft_id}")
+    return session.model_dump(mode="json")
+
+
+@mcp.tool()
+async def machina_publish_planning_doc(
+    repo_path: str,
+    draft_id: str,
+    kind: str,
+    items: list[str],
+    user_stories: list[str] | None = None,
+    acceptance_criteria: list[str] | None = None,
+    scope: list[str] | None = None,
+    risks_and_dependencies: list[str] | None = None,
+    change_note: str | None = None,
+) -> dict[str, Any]:
+    """Publish a tailored DoR or DoD document version for an interactive planning session."""
+    if kind not in ("dor", "dod"):
+        raise ValueError(f"Invalid planning doc kind: {kind!r}; expected 'dor' or 'dod'")
+    updated = publish_planning_doc(
+        Path(repo_path),
+        draft_id,
+        kind,  # type: ignore[arg-type]
+        items=items,
+        user_stories=user_stories,
+        acceptance_criteria=acceptance_criteria,
+        scope=scope,
+        risks_and_dependencies=risks_and_dependencies,
+        change_note=change_note,
+    )
+    return updated.model_dump(mode="json")
 
 
 def run_mcp_server() -> None:

@@ -412,7 +412,6 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
             launched.append((repo, title, msg))
             return "thread-test-123"
 
-        app._injected_t3_launcher = _fake_t3
         await pilot.press("enter")
         await pilot.pause()
         assert app._review_active is True
@@ -426,6 +425,7 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         assert app.query_one("#handoff-box").display is True
         assert "machina_submit_plan" in str(app.query_one("#handoff-prompt", Static).render())
 
+        app._injected_t3_launcher = _fake_t3
         await pilot.click("#ho-send-t3")
         await pilot.pause()
         assert len(launched) == 1
@@ -2476,3 +2476,159 @@ async def test_tui_planning_review_loop_propose_confirm_and_cancel() -> None:
         await pilot.pause()
         assert app._review_active is False
         assert app.query_one("#action-bar").display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_dynamic_t3_mcp_planning_flow(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    from machina.mcp_server import machina_get_planning_session, machina_publish_planning_doc
+
+    store = InMemoryStore()
+    dispatched: list[tuple[str, str, str]] = []
+
+    async def _fake_t3(repo: str, title: str, msg: str) -> str:
+        dispatched.append((repo, title, msg))
+        return f"thread-plan-{len(dispatched)}"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_t3,
+    )
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        def _board_text() -> str:
+            c = Console(width=110, record=True)
+            c.print(app.query_one("#live-board", Static).content)
+            return c.export_text()
+
+        prompt = app.query_one("#prompt-input", Input)
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt.value = "Add OAuth2 device login"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # 1. Enters T3 Code drafting state and dispatches planning agent prompt
+        assert app._review_active is True
+        assert app._review_via_agent is True
+        assert app._review_status == "drafting"
+        assert app._review_draft_id is not None
+        assert app._review_t3_thread_id == "thread-plan-1"
+        assert len(dispatched) == 1
+        assert app._review_draft_id in dispatched[0][2]
+        assert "machina_publish_planning_doc" in dispatched[0][2]
+
+        drafting_text = _board_text()
+        assert "Drafting tailored DoR & DoD via T3 Code" in drafting_text
+        assert app._review_draft_id in drafting_text
+
+        # MCP get_planning_session returns the persisted session
+        session_data = await machina_get_planning_session(
+            repo_path=str(tmp_path),
+            draft_id=app._review_draft_id,
+        )
+        assert session_data["draft_id"] == app._review_draft_id
+        assert session_data["status"] == "drafting"
+
+        # 2. T3 Code publishes tailored DoR v1 and DoD v1 via MCP
+        await machina_publish_planning_doc(
+            repo_path=str(tmp_path),
+            draft_id=app._review_draft_id,
+            kind="dor",
+            items=["OAuth client ID config documented", "Token refresh contract agreed"],
+            user_stories=["As a CLI user, I can log in via OAuth2 device flow"],
+            acceptance_criteria=["Given a device code, when authorized, then token is stored"],
+            scope=["src/auth/device.py", "tests/test_device_auth.py"],
+            risks_and_dependencies=["Requires OAuth provider polling rate-limit handling"],
+            change_note="Initial tailored DoR",
+        )
+        await machina_publish_planning_doc(
+            repo_path=str(tmp_path),
+            draft_id=app._review_draft_id,
+            kind="dod",
+            items=["All OAuth2 unit & integration tests pass", "Zero ruff lint errors"],
+            acceptance_criteria=["Device polling timeout returns clean error"],
+            change_note="Initial tailored DoD",
+        )
+
+        # Sync reloads the published documents and renders rich sections
+        app._sync_planning_session()
+        await pilot.pause()
+        assert app._review_status == "ready_for_review"
+        assert app._review_dor is not None and app._review_dor.version == 1
+        assert app._review_dod is not None and app._review_dod.version == 1
+
+        dor_v1_text = _board_text()
+        assert "User Stories" in dor_v1_text
+        assert "As a CLI user, I can log in via OAuth2 device flow" in dor_v1_text
+        assert "Acceptance Criteria" in dor_v1_text
+        assert "Given a device code, when authorized, then token is stored" in dor_v1_text
+        assert "Scope" in dor_v1_text
+        assert "src/auth/device.py" in dor_v1_text
+        assert "Risks & Dependencies" in dor_v1_text
+        assert "Requires OAuth provider polling rate-limit handling" in dor_v1_text
+        assert "Readiness Checklist" in dor_v1_text
+        assert "OAuth client ID config documented" in dor_v1_text
+
+        # 3. Propose Change dispatches revision prompt to T3 Code and shows revising state
+        await pilot.click("#act-propose-change")
+        await pilot.pause()
+        prompt.value = "Add PKCE security check"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app._review_status == "revising"
+        assert len(dispatched) == 2
+        assert "Add PKCE security check" in dispatched[1][2]
+        assert "Revising Definition of Ready via T3 Code" in _board_text()
+
+        # T3 Code publishes DoR v2 via MCP
+        await machina_publish_planning_doc(
+            repo_path=str(tmp_path),
+            draft_id=app._review_draft_id,
+            kind="dor",
+            items=[
+                "OAuth client ID config documented",
+                "Token refresh contract agreed",
+                "PKCE security check verified",
+            ],
+            user_stories=["As a CLI user, I can log in via OAuth2 device flow"],
+            acceptance_criteria=["Given a device code, when authorized, then token is stored"],
+            scope=["src/auth/device.py", "tests/test_device_auth.py"],
+            risks_and_dependencies=["Requires OAuth provider polling rate-limit handling"],
+            change_note="Added PKCE security check",
+        )
+        app._sync_planning_session()
+        await pilot.pause()
+        assert app._review_status == "ready_for_review"
+        assert app._review_dor is not None and app._review_dor.version == 2
+        dor_v2_text = _board_text()
+        assert "v2" in dor_v2_text
+        assert "PKCE security check verified" in dor_v2_text
+        assert "Added PKCE security check" in dor_v2_text
+
+        # 4. Confirm DoR -> Step 2 of 2 (DoD)
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app._review_stage == "dod"
+        dod_text = _board_text()
+        assert "Planning Review · Step 2 of 2" in dod_text
+        assert "Done Checklist" in dod_text
+        assert "All OAuth2 unit & integration tests pass" in dod_text
+
+        # 5. Confirm DoD -> exits review and populates handoff box with rich confirmed docs
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app._review_active is False
+        assert app._review_draft_id is None
+        assert app._review_via_agent is False
+        assert app.query_one("#handoff-box").display is True
+        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
+        assert "Definition of Ready (v2):" in handoff_text
+        assert "User Stories:" in handoff_text
+        assert "PKCE security check verified" in handoff_text
+        assert "Definition of Done (v1):" in handoff_text
+        assert "All OAuth2 unit & integration tests pass" in handoff_text

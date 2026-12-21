@@ -2054,95 +2054,132 @@ class MachinaTUI(App[None]):
             return f"{last_line} (exit {chk.exit_code})"
         return last_line
 
+    _GATE_STATEMENTS: ClassVar[dict[str, str]] = {
+        "dag_validation": "Work is broken into clear, ordered tasks with no conflicts",
+        "parallel_file_overlap": "Parallel tasks cover separate areas (no collisions)",
+        "holdouts_present": "Acceptance criteria have verification checks ready",
+        "baseline_test": "The app is healthy before changes begin",
+        "bugfix_red_first": "The issue is confirmed to reproduce before fixing",
+        "lint": "Quality & style standards are met",
+        "test": "Existing behavior is unbroken",
+        "holdout": "Every acceptance criterion is verified",
+        "typecheck": "Static checks are clean",
+        "build": "The project builds cleanly",
+    }
+
+    @classmethod
+    def _gate_plain_statement(cls, chk: CheckResult) -> str:
+        """Return a plain-English checklist statement for a DoR/DoD gate check."""
+        stmt = cls._GATE_STATEMENTS.get(chk.name)
+        if stmt:
+            return stmt
+        humanized = cls._humanize_text(chk.name.replace("_", " "))
+        if humanized:
+            return humanized[0].upper() + humanized[1:]
+        return "Verification check"
+
     def _build_gates_tab(self, active: RunRecord) -> RenderableType:
-        del active
         blocks: list[RenderableType] = []
-        if not self.active_gates:
-            return Text("No verification gates recorded yet.", style="#52525b")
 
         dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
         dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
         int_gates = [g for g in self.active_gates if g.gate_type == GateType.INTEGRATION]
+        task_titles = {t.id: t.title for t in self.active_tasks}
 
-        def _render_section(title: str, gates: list[GateRunRecord]) -> None:
-            passed_cnt = sum(1 for g in gates if g.passed)
-            sec_hdr = Text()
-            sec_hdr.append(title, style="bold #e4e4e7")
-            if gates:
-                sec_hdr.append("  ·  ", style="#52525b")
-                sec_hdr.append(f"{passed_cnt}/{len(gates)} passed", style="#71717a")
-            blocks.append(sec_hdr)
-
-            if not gates:
-                blocks.append(Padding(Text("none yet", style="#52525b"), (0, 0, 1, 2)))
-                return
-
-            tbl = Table(
-                box=box.ROUNDED,
-                border_style="#8b5cf6",
-                header_style="bold #c4b5fd",
-                show_lines=True,
-                pad_edge=True,
-                padding=(0, 1),
-                expand=True,
-            )
-            tbl.add_column("Target", width=10, no_wrap=True, style="bold #e4e4e7")
-            tbl.add_column("Status", width=10, no_wrap=True)
-            tbl.add_column("Checks & Criteria", ratio=1)
-            tbl.add_column("Time", width=8, justify="right", no_wrap=True, style="#71717a")
-
+        def _append_checklist_items(gates: list[GateRunRecord]) -> None:
             for g in gates:
-                glyph = "✓" if g.passed else "✗"
-                g_style = "#a6e3a1" if g.passed else "#f38ba8"
-                target = g.task_id if g.task_id else "Baseline"
-                status_txt = Text(f"{glyph} {'passed' if g.passed else 'failed'}", style=g_style)
-
-                checks_txt = Text()
-                for i, chk in enumerate(g.checks):
-                    if i > 0:
-                        checks_txt.append("\n")
+                for chk in g.checks:
                     c_glyph = "✓" if chk.passed else "✗"
                     c_style = "#a6e3a1" if chk.passed else "#f38ba8"
-                    chk_label = chk.name.replace("_", " ")
-                    checks_txt.append(f"{c_glyph} ", style=c_style)
-                    checks_txt.append(
-                        f"{chk_label}",
-                        style="#d4d4d8" if chk.passed else "bold #f4f4f5",
+                    item_line = Text()
+                    item_line.append(f"{c_glyph} ", style=c_style)
+                    item_line.append(
+                        self._gate_plain_statement(chk),
+                        style="#e4e4e7" if chk.passed else "bold #f4f4f5",
                     )
-                    checks_txt.append(f"  {self._fmt_ms(chk.duration_ms)}", style="#52525b")
-                    stmt = self._check_statement(chk.name, chk.command)
-                    if stmt:
-                        checks_txt.append(f"\n  {stmt}", style="#a1a1aa")
-                    result_line = self._humanize_check_result(chk)
-                    if result_line:
-                        checks_txt.append(
-                            f"\n  Result: {result_line}",
-                            style="#71717a" if chk.passed else "#f38ba8",
+                    blocks.append(Padding(item_line, (0, 0, 0, 2)))
+                    note = self._humanize_check_result(chk)
+                    if note:
+                        blocks.append(
+                            Padding(
+                                Text(note, style="#71717a" if chk.passed else "#f38ba8"),
+                                (0, 0, 0, 4),
+                            )
                         )
-
                 if g.scope_warnings:
-                    if checks_txt.plain:
-                        checks_txt.append("\n")
-                    checks_txt.append(
-                        f"! scope: {', '.join(g.scope_warnings)}",
-                        style="#f59e0b",
+                    blocks.append(
+                        Padding(
+                            Text(
+                                f"! scope: {', '.join(g.scope_warnings)}",
+                                style="#f59e0b",
+                            ),
+                            (0, 0, 0, 2),
+                        )
                     )
-
                 if not g.passed and g.sanitized_trace:
                     for ln in self._extract_failure_lines(g.sanitized_trace):
                         clean_ln = self._humanize_text(ln)
                         if clean_ln:
-                            checks_txt.append(f"\n╰ {clean_ln[:100]}", style="#f38ba8")
+                            blocks.append(
+                                Padding(
+                                    Text(f"╰ {clean_ln[:100]}", style="#f38ba8"),
+                                    (0, 0, 0, 4),
+                                )
+                            )
 
-                tbl.add_row(target, status_txt, checks_txt, self._fmt_ms(g.duration_ms))
+        # 1. Definition of Ready checklist document
+        blocks.append(Text("Definition of Ready", style="bold #f4f4f5"))
+        blocks.append(Text("Before work starts, we confirm that:", style="#71717a"))
+        if not dor_gates:
+            blocks.append(Padding(Text("Waiting to run readiness checks…", style="#71717a"), (0, 0, 1, 2)))
+        else:
+            _append_checklist_items(dor_gates)
+            dor_passed = all(g.passed for g in dor_gates)
+            if not dor_passed:
+                dor_signoff = Text("Sign-off: Blocked — resolve items above before starting", style="#f38ba8")
+            elif active.status == RunStatus.AWAITING_APPROVAL:
+                dor_signoff = Text("Sign-off: Waiting for approval", style="#c4b5fd")
+            else:
+                dor_signoff = Text("Sign-off: Approved & ready to start", style="#a6e3a1")
+            blocks.append(Padding(dor_signoff, (1, 0, 1, 2)))
 
-            blocks.append(tbl)
-            blocks.append(Text(""))
+        # 2. Definition of Done checklist document
+        blocks.append(Text("Definition of Done", style="bold #f4f4f5"))
+        blocks.append(Text("Before delivering, we confirm that:", style="#71717a"))
+        if not dod_gates:
+            blocks.append(Padding(Text("Waiting for task verification…", style="#71717a"), (0, 0, 1, 2)))
+        else:
+            grouped: dict[str, list[GateRunRecord]] = {}
+            for g in dod_gates:
+                key = g.task_id or "Verification"
+                grouped.setdefault(key, []).append(g)
+            for idx, (task_id, gates) in enumerate(grouped.items()):
+                if idx > 0:
+                    blocks.append(Text(""))
+                title = task_titles.get(task_id)
+                heading = f"{task_id} — {title}" if title else task_id
+                blocks.append(Padding(Text(heading, style="bold #c4b5fd"), (0, 0, 0, 2)))
+                _append_checklist_items(gates)
+                task_passed = all(g.passed for g in gates)
+                if task_passed:
+                    task_signoff = Text("Sign-off: Complete & delivered", style="#a6e3a1")
+                else:
+                    task_signoff = Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
+                blocks.append(Padding(task_signoff, (1, 0, 0, 2)))
 
-        _render_section("Definition of Ready", dor_gates)
-        _render_section("Definition of Done", dod_gates)
+        # 3. Integration checklist (when present)
         if int_gates:
-            _render_section("Integration", int_gates)
+            blocks.append(Text(""))
+            blocks.append(Text("Integration", style="bold #f4f4f5"))
+            _append_checklist_items(int_gates)
+            int_passed = all(g.passed for g in int_gates)
+            int_signoff = (
+                Text("Sign-off: Complete & delivered", style="#a6e3a1")
+                if int_passed
+                else Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
+            )
+            blocks.append(Padding(int_signoff, (1, 0, 0, 2)))
+
         return Group(*blocks)
 
     @staticmethod

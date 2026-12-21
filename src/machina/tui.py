@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -1756,52 +1757,95 @@ class MachinaTUI(App[None]):
             if doc.user_stories:
                 has_rich_sections = True
                 blocks.append(Text("User Stories", style="bold #c4b5fd"))
-                for story in doc.user_stories:
-                    line = Text()
-                    line.append("• ", style=_BRAND_PURPLE)
-                    line.append(story, style="#f4f4f5")
-                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                st_tbl = Table(
+                    show_header=False,
+                    box=None,
+                    padding=(0, 1),
+                    pad_edge=False,
+                    expand=True,
+                )
+                st_tbl.add_column("#", style=f"bold {_BRAND_PURPLE}", no_wrap=True, width=4)
+                st_tbl.add_column("Story", style="#e4e4e7", ratio=1)
+                for idx, story in enumerate(doc.user_stories, start=1):
+                    st_tbl.add_row(f"S{idx}", story)
+                blocks.append(st_tbl)
                 blocks.append(Text(""))
 
             if doc.acceptance_criteria:
                 has_rich_sections = True
                 blocks.append(Text("Acceptance Criteria", style="bold #a78bfa"))
-                for ac in doc.acceptance_criteria:
-                    line = Text()
-                    line.append("AC ", style="bold #c4b5fd")
-                    line.append(ac, style="#e4e4e7")
-                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                ac_tbl = Table(
+                    show_header=False,
+                    box=None,
+                    padding=(0, 1),
+                    pad_edge=False,
+                    expand=True,
+                )
+                ac_tbl.add_column("AC", style=f"bold {_BRAND_PURPLE}", no_wrap=True, width=6)
+                ac_tbl.add_column("Criterion", style="#e4e4e7", ratio=1)
+                for idx, ac in enumerate(doc.acceptance_criteria, start=1):
+                    match = re.match(r"^(AC-\d+)\s*[:\-–—]?\s*(.*)$", ac.strip(), re.IGNORECASE)
+                    if match:
+                        ac_id = match.group(1).upper()
+                        ac_body = match.group(2).strip() or ac.strip()
+                    else:
+                        ac_id = f"AC-{idx}"
+                        ac_body = ac
+                    ac_tbl.add_row(ac_id, ac_body)
+                blocks.append(ac_tbl)
                 blocks.append(Text(""))
 
             if doc.scope:
                 has_rich_sections = True
                 blocks.append(Text("Scope", style="bold #c4b5fd"))
+                scope_tbl = Table(
+                    show_header=False,
+                    box=None,
+                    padding=(0, 1),
+                    pad_edge=False,
+                    expand=True,
+                )
+                scope_tbl.add_column("Area", style=_BRAND_PURPLE, no_wrap=True, width=3)
+                scope_tbl.add_column("Detail", style="#d4d4d8", ratio=1)
                 for scope_item in doc.scope:
-                    line = Text()
-                    line.append("▸ ", style=_BRAND_PURPLE)
-                    line.append(scope_item, style="#d4d4d8")
-                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                    scope_tbl.add_row("▸", scope_item)
+                blocks.append(scope_tbl)
                 blocks.append(Text(""))
 
             if doc.risks_and_dependencies:
                 has_rich_sections = True
                 blocks.append(Text("Risks & Dependencies", style="bold #fbbf24"))
+                risk_tbl = Table(
+                    show_header=False,
+                    box=None,
+                    padding=(0, 1),
+                    pad_edge=False,
+                    expand=True,
+                )
+                risk_tbl.add_column("!", style="#fbbf24", no_wrap=True, width=3)
+                risk_tbl.add_column("Detail", style="#a1a1aa", ratio=1)
                 for risk in doc.risks_and_dependencies:
-                    line = Text()
-                    line.append("! ", style="#fbbf24")
-                    line.append(risk, style="#a1a1aa")
-                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                    risk_tbl.add_row("!", risk)
+                blocks.append(risk_tbl)
                 blocks.append(Text(""))
 
         items = doc.items if doc is not None else []
         if has_rich_sections and items:
             checklist_title = "Readiness Checklist" if is_dor else "Done Checklist"
             blocks.append(Text(checklist_title, style="bold #c4b5fd"))
-        for idx, item in enumerate(items, start=1):
-            row = Text()
-            row.append(f"{idx}. ", style=f"bold {_BRAND_PURPLE}")
-            row.append(item, style="#e4e4e7")
-            blocks.append(Padding(row, (0, 0, 0, 2)))
+        if items:
+            chk_tbl = Table(
+                show_header=False,
+                box=None,
+                padding=(0, 1),
+                pad_edge=False,
+                expand=True,
+            )
+            chk_tbl.add_column("#", style=f"bold {_BRAND_PURPLE}", no_wrap=True, width=4)
+            chk_tbl.add_column("Item", style="#e4e4e7", ratio=1)
+            for idx, item in enumerate(items, start=1):
+                chk_tbl.add_row(f"{idx}.", item)
+            blocks.append(chk_tbl)
 
         change_notes = doc.change_notes if doc is not None else []
         if change_notes:
@@ -3500,6 +3544,55 @@ class MachinaTUI(App[None]):
             model = self.query_one("#ho-model", Input).value.strip()
             repo = repo_override or str(self.repo_path)
             title = title_override or f"[{profile.value}] {intent[:48]}"
+
+            if title_override is None:
+                rid = f"run-{uuid.uuid4().hex[:8]}"
+                first_line = intent.splitlines()[0].strip() if intent else ""
+                run_title = first_line[:60] or rid
+
+                def _resolve_head() -> str:
+                    try:
+                        res = subprocess.run(
+                            ["git", "rev-parse", "HEAD"],
+                            cwd=repo,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=5,
+                        )
+                        if res.returncode == 0 and res.stdout.strip():
+                            return res.stdout.strip()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    return "pending"
+
+                base_commit = await asyncio.to_thread(_resolve_head)
+                run_rec = RunRecord(
+                    id=rid,
+                    title=run_title,
+                    repo_path=str(self.repo_path),
+                    profile=profile,
+                    base_commit=base_commit,
+                    integration_branch="pending",
+                    status=RunStatus.PLANNING,
+                )
+                try:
+                    async def _create_stub(s: MachinaStore) -> RunRecord:
+                        return await s.create_run(run_rec)
+
+                    await self._with_store(_create_stub)
+                    prompt_text = (
+                        f"{prompt_text}\n"
+                        f"Reuse this pre-created run_id when calling machina_submit_plan: "
+                        f'run_id="{rid}"'
+                    )
+                    self.active_run_id = rid
+                    self.active_tab = "overview"
+                    self._new_run_page = False
+                    await self._refresh_state()
+                except (psycopg.Error, OSError, RuntimeError):
+                    pass
+
             sending = Text()
             sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
             sending.append("Sending to T3 Code...", style="bold #c4b5fd")
@@ -3585,6 +3678,8 @@ class MachinaTUI(App[None]):
                 cmd = [t3_bin, "thread", "start", "--title", title]
                 if prov and model:
                     cmd.extend(["--provider", prov, "--model", model])
+                    if prov.startswith("antigravity"):
+                        cmd.extend(["--option", "thought_level=low"])
                 cmd.extend(["--json", repo, prompt_text])
                 proc = await asyncio.to_thread(
                     subprocess.run,

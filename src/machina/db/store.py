@@ -96,6 +96,12 @@ class MachinaStore:
             status, baseline_metrics_json, pr_url
         )
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+        ON CONFLICT (id) DO UPDATE SET
+            title = EXCLUDED.title,
+            base_commit = EXCLUDED.base_commit,
+            integration_branch = EXCLUDED.integration_branch,
+            status = EXCLUDED.status,
+            updated_at = NOW()
         RETURNING *
         """
         async with self.pool.connection() as conn:

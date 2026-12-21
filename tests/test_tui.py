@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from textual.widgets import Input, Static
 
@@ -458,3 +460,247 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         await pilot.pause()
         assert app._new_run_page is False
         assert app.query_one("#tab-bar").display is True
+
+
+@pytest.mark.asyncio
+async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    img1 = tmp_path / "mockup.png"
+    img2 = tmp_path / "bug shot.jpg"
+    img1.write_bytes(b"png")
+    img2.write_bytes(b"jpg")
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        bar = app.query_one("#attachments-bar")
+        assert bar.display is False
+
+        # Clicking '+' prefills '/attach ' and focuses prompt
+        await pilot.click("#prompt-attach")
+        await pilot.pause()
+        assert prompt.value == "/attach "
+        assert prompt.has_focus is True
+
+        # Attach via /attach command (relative path)
+        prompt.value = "/attach mockup.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert bar.display is True
+        assert app._attached_images == [img1.resolve()]
+        chip0 = app.query_one("#att-chip-0", Static)
+        assert "mockup.png" in str(chip0.render())
+
+        # Invalid /attach shows error without modifying attachments
+        prompt.value = "/attach missing.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Attach failed" in str(app.query_one("#command-log", Static).render())
+        assert app._attached_images == [img1.resolve()]
+
+        # Submitting standalone valid image path auto-attaches instead of starting a run
+        prompt.value = f'"{img2}"'
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == [img1.resolve(), img2.resolve()]
+        assert app._pending_handoff is None
+        chip1 = app.query_one("#att-chip-1", Static)
+        assert "bug shot.jpg" in str(chip1.render())
+
+        # Duplicate attach does not duplicate chip
+        prompt.value = str(img1)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert len(app._attached_images) == 2
+
+        # Clicking chip removes that attachment
+        await pilot.click("#att-chip-0")
+        await pilot.pause()
+        assert app._attached_images == [img2.resolve()]
+        assert bar.display is True
+
+        # /detach clears remaining attachment and hides bar
+        prompt.value = "/detach"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == []
+        assert bar.display is False
+
+        # Re-attach and verify handoff prompt includes Attached images and clears bar
+        prompt.value = "/attach mockup.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == [img1.resolve()]
+
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt.value = "Match the mockup"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app.query_one("#handoff-box").display is True
+        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
+        assert f"Attached images:\n- {img1.resolve()}" in handoff_text
+        assert app._attached_images == []
+        assert bar.display is False
+
+        # Also verify _start_llm_run passes formatted intent and clears attachments
+        seen_intents: list[str] = []
+
+        class _FakePlanner:
+            async def generate_plan(
+                self, *, repo_path: Path, profile: RunProfile, intent: str
+            ) -> SimpleNamespace:
+                del repo_path, profile
+                seen_intents.append(intent)
+                return SimpleNamespace(
+                    stories=[
+                        Story(
+                            id="S1",
+                            run_id="",
+                            title="UI",
+                            story_text="Match mockup",
+                            acceptance_criteria=[
+                                AcceptanceCriterion(
+                                    id="AC-1",
+                                    given="a mockup",
+                                    when="rendered",
+                                    then="matches layout",
+                                )
+                            ],
+                        )
+                    ],
+                    contract="# Contract",
+                    tasks=[
+                        TaskRecord(
+                            run_id="",
+                            id="T1",
+                            title="Build UI",
+                            allowed_files=["ui.py"],
+                        )
+                    ],
+                    holdouts={},
+                )
+
+        app._injected_planner = _FakePlanner()  # type: ignore[assignment]
+        prompt.value = "/attach mockup.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == [img1.resolve()]
+
+        await app._start_llm_run(RunProfile.FEATURE, "Implement screen")
+        await pilot.pause()
+        assert len(seen_intents) == 1
+        assert f"Attached images:\n- {img1.resolve()}" in seen_intents[0]
+        assert app._attached_images == []
+        assert bar.display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_photo_attachments_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.parse import quote
+
+    bracket_img = tmp_path / "screen [1].png"
+    bracket_img.write_bytes(b"png")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        bar = app.query_one("#attachments-bar")
+        cmd_log = app.query_one("#command-log", Static)
+
+        # Clicking '+' with existing draft text preserves the draft and hints /attach <path>
+        prompt.value = "Fix button spacing in header"
+        await pilot.click("#prompt-attach")
+        await pilot.pause()
+        assert prompt.value == "Fix button spacing in header"
+        assert prompt.has_focus is True
+        assert "/attach <path>" in str(cmd_log.render())
+
+        # Filenames with Rich markup brackets render literally in chips and handoff prompt
+        prompt.value = str(bracket_img)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert bar.display is True
+        assert app._attached_images == [bracket_img.resolve()]
+        chip0 = app.query_one("#att-chip-0", Static)
+        assert "screen [1].png" in str(chip0.render())
+
+        # /detach accepts normalized selectors (file:// URI, quoted name, tilde, relative)
+        prompt.value = f"/detach file://{quote(str(bracket_img))}"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == []
+        assert bar.display is False
+
+        prompt.value = '/attach "screen [1].png"'
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == [bracket_img.resolve()]
+
+        prompt.value = "/detach '~/screen [1].png'"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == []
+
+        prompt.value = "/attach screen [1].png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._attached_images == [bracket_img.resolve()]
+
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt.value = "Match screenshot"
+        await pilot.press("enter")
+        await pilot.pause()
+        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
+        assert f"Attached images:\n- {bracket_img.resolve()}" in handoff_text
+        assert app._attached_images == []
+        assert bar.display is False
+
+        # Dismiss handoff and verify missing image-like paths never start a run
+        await pilot.click("#ho-cancel")
+        await pilot.pause()
+        await pilot.click("#prof-bugfix")
+        await pilot.pause()
+        missing_inputs = [
+            str(tmp_path / "missing.png"),
+            "./missing.png",
+            "~/missing.png",
+            f"file://{quote(str(tmp_path / 'missing.png'))}",
+            "sub/missing.png",
+            f'"{tmp_path / "my missing.png"}"',
+        ]
+        for raw in missing_inputs:
+            prompt.value = raw
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "Attach failed:" in str(cmd_log.render()), raw
+            assert app._pending_handoff is None, raw
+            assert app.query_one("#handoff-box").display is False, raw
+            assert app._attached_images == [], raw
+
+        # Prose mentioning an image filename without explicit standalone path still starts run
+        prompt.value = "Fix layout for banner.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._pending_handoff is not None
+        assert "Fix layout for banner.png" in app._pending_handoff[2]
+
+        await pilot.click("#ho-cancel")
+        await pilot.pause()
+        await pilot.click("#prof-bugfix")
+        await pilot.pause()
+        prompt.value = "Fix bug in src/logo.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._pending_handoff is not None
+        assert "Fix bug in src/logo.png" in app._pending_handoff[2]

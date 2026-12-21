@@ -3,13 +3,140 @@
 from __future__ import annotations
 
 import re
+import socket
 import subprocess
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 from machina.config import DockerConfig
 from machina.models import CheckResult
+
+DEFAULT_DOCKER_PROBE_TTL_SECONDS: float = 30.0
+DEFAULT_DB_PROBE_TTL_SECONDS: float = 15.0
+
+_DOCKER_DAEMON_ERROR_PATTERNS: tuple[str, ...] = (
+    "cannot connect to the docker daemon",
+    "is the docker daemon running",
+    "error during connect",
+    "docker daemon is not running",
+    "failed to connect to the docker api",
+    "open //./pipe/docker",
+    "docker.sock",
+    "the system cannot find the file specified",
+)
+
+
+class ReadinessProbeCache:
+    """Thread-safe TTL-bounded cache for infrastructure readiness probes."""
+
+    def __init__(
+        self,
+        *,
+        default_ttl_seconds: float = 30.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._default_ttl = max(0.0, float(default_ttl_seconds))
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._entries: dict[Any, tuple[float, Any]] = {}
+
+    def get(self, key: Any) -> tuple[bool, Any]:
+        """Return `(True, value)` on a live hit, or `(False, None)` on miss/expiry."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return (False, None)
+            expires_at, value = entry
+            if self._clock() >= expires_at:
+                self._entries.pop(key, None)
+                return (False, None)
+            return (True, value)
+
+    def set(self, key: Any, value: Any, *, ttl_seconds: float | None = None) -> None:
+        """Store `value` under `key` for `ttl_seconds` (evicting if TTL <= 0)."""
+        ttl = self._default_ttl if ttl_seconds is None else float(ttl_seconds)
+        with self._lock:
+            if ttl <= 0:
+                self._entries.pop(key, None)
+                return
+            self._entries[key] = (self._clock() + ttl, value)
+
+    def invalidate(self, key: Any | None = None) -> None:
+        """Evict a single key, or clear the entire cache when `key` is None."""
+        with self._lock:
+            if key is None:
+                self._entries.clear()
+            else:
+                self._entries.pop(key, None)
+
+    def invalidate_matching(self, predicate: Callable[[Any], bool]) -> None:
+        """Evict all cached entries whose keys satisfy `predicate`."""
+        with self._lock:
+            stale = [k for k in self._entries if predicate(k)]
+            for k in stale:
+                self._entries.pop(k, None)
+
+
+_DOCKER_PROBE_CACHE = ReadinessProbeCache(default_ttl_seconds=DEFAULT_DOCKER_PROBE_TTL_SECONDS)
+_DB_PROBE_CACHE = ReadinessProbeCache(default_ttl_seconds=DEFAULT_DB_PROBE_TTL_SECONDS)
+
+
+def invalidate_docker_probe_cache() -> None:
+    """Clear the process-wide cached Docker daemon readiness probe."""
+    _DOCKER_PROBE_CACHE.invalidate()
+
+
+def invalidate_db_probe_cache(database_url: str | None = None) -> None:
+    """Clear cached PostgreSQL readiness probes (all URLs or a specific URL)."""
+    if database_url is None:
+        _DB_PROBE_CACHE.invalidate()
+        return
+    _DB_PROBE_CACHE.invalidate_matching(
+        lambda k: k == database_url or (isinstance(k, tuple) and bool(k) and k[0] == database_url)
+    )
+
+
+def probe_postgres_ready(
+    database_url: str,
+    *,
+    ttl_seconds: float = DEFAULT_DB_PROBE_TTL_SECONDS,
+    force_refresh: bool = False,
+    timeout: float = 0.25,
+    cache: ReadinessProbeCache | None = None,
+) -> bool:
+    """Check TCP reachability for PostgreSQL with TTL caching and immediate error eviction."""
+    active_cache = cache if cache is not None else _DB_PROBE_CACHE
+    cache_key = (database_url, id(socket.create_connection))
+    if not force_refresh and ttl_seconds > 0:
+        hit, cached = active_cache.get(cache_key)
+        if hit:
+            return bool(cached)
+
+    parsed = urlparse(database_url)
+    host = parsed.hostname or "localhost"
+    port = parsed.port or 5432
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            active_cache.set(cache_key, True, ttl_seconds=ttl_seconds)
+            return True
+    except OSError:
+        active_cache.invalidate(cache_key)
+        return False
+
+
+def _is_docker_daemon_error(stderr: str, stdout: str = "", returncode: int = 0) -> bool:
+    """Detect whether a failed `docker run` invocation failed due to daemon connectivity."""
+    combined = f"{stderr}\n{stdout}".lower()
+    if any(pat in combined for pat in _DOCKER_DAEMON_ERROR_PATTERNS):
+        return True
+    return returncode == 125 and (
+        "daemon" in combined or "connect" in combined or "pipe" in combined
+    )
 
 
 class DockerUnavailableError(RuntimeError):
@@ -19,11 +146,36 @@ class DockerUnavailableError(RuntimeError):
 class DockerRunner:
     """Executes verification commands strictly inside isolated Docker containers."""
 
-    def __init__(self, config: DockerConfig) -> None:
+    def __init__(
+        self,
+        config: DockerConfig,
+        *,
+        probe_ttl_seconds: float = DEFAULT_DOCKER_PROBE_TTL_SECONDS,
+        probe_cache: ReadinessProbeCache | None = None,
+    ) -> None:
         self.config = config
+        self._probe_ttl_seconds = float(probe_ttl_seconds)
+        self._probe_cache = probe_cache if probe_cache is not None else _DOCKER_PROBE_CACHE
 
-    def ensure_available(self) -> str:
-        """Fail fast if Docker CLI or daemon is not reachable."""
+    @staticmethod
+    def _availability_cache_key() -> tuple[str, int]:
+        return ("docker_info", id(subprocess.run))
+
+    def invalidate_availability_cache(self) -> None:
+        """Evict cached Docker daemon availability results for this runner's cache."""
+        self._probe_cache.invalidate_matching(
+            lambda k: k == self._availability_cache_key()
+            or (isinstance(k, tuple) and bool(k) and k[0] == "docker_info")
+        )
+
+    def ensure_available(self, *, force_refresh: bool = False) -> str:
+        """Fail fast if Docker CLI or daemon is not reachable (with bounded TTL caching)."""
+        cache_key = self._availability_cache_key()
+        if not force_refresh and self._probe_ttl_seconds > 0:
+            hit, cached_version = self._probe_cache.get(cache_key)
+            if hit:
+                return str(cached_version)
+
         try:
             proc = subprocess.run(
                 ["docker", "info", "--format", "{{.ServerVersion}}"],
@@ -33,20 +185,25 @@ class DockerRunner:
                 check=False,
             )
         except FileNotFoundError as exc:
+            self.invalidate_availability_cache()
             raise DockerUnavailableError(
                 "Docker CLI was not found on PATH. Machina requires Docker for sandboxed verification."
             ) from exc
         except subprocess.TimeoutExpired as exc:
+            self.invalidate_availability_cache()
             raise DockerUnavailableError(
                 "Timed out checking Docker daemon status. Ensure Docker Desktop / daemon is running."
             ) from exc
 
         if proc.returncode != 0:
+            self.invalidate_availability_cache()
             detail = proc.stderr.strip() or proc.stdout.strip()
             raise DockerUnavailableError(
                 f"Docker daemon is not running or unreachable: {detail}"
             )
-        return proc.stdout.strip()
+        version = proc.stdout.strip()
+        self._probe_cache.set(cache_key, version, ttl_seconds=self._probe_ttl_seconds)
+        return version
 
     def build_command(
         self,
@@ -126,6 +283,10 @@ class DockerRunner:
                 check=False,
             )
             duration_ms = int((time.monotonic() - start) * 1000)
+            if proc.returncode != 0 and _is_docker_daemon_error(
+                proc.stderr, proc.stdout, proc.returncode
+            ):
+                self.invalidate_availability_cache()
             return CheckResult(
                 name=name,
                 command=command,
@@ -136,6 +297,11 @@ class DockerRunner:
                 duration_ms=duration_ms,
                 timed_out=False,
             )
+        except FileNotFoundError as exc:
+            self.invalidate_availability_cache()
+            raise DockerUnavailableError(
+                "Docker CLI was not found on PATH. Machina requires Docker for sandboxed verification."
+            ) from exc
         except subprocess.TimeoutExpired as exc:
             # Force-remove the timed-out container so it doesn't linger in the background.
             subprocess.run(

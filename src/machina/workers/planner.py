@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from openai import AsyncOpenAI
@@ -20,6 +23,111 @@ Given a repository file list and a user intent, produce a strict JSON object wit
 Return ONLY valid JSON with no markdown fences."""
 
 
+class T3DispatchResult(BaseModel):
+    """Result of dispatching a prompt to T3 Code (reusing or starting a thread)."""
+
+    thread_id: str
+    reused: bool = False
+    fell_back: bool = False
+
+
+def parse_t3_thread_id(raw_stdout: str) -> str:
+    """Extract a T3 Code thread identifier from JSON or plain-text stdout."""
+    raw_out = raw_stdout.strip()
+    if not raw_out:
+        return ""
+
+    def _extract_from_json(candidate: str) -> str | None:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            thread_obj = parsed.get("thread")
+            nested_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
+            value = parsed.get("threadId") or parsed.get("id") or nested_id
+            if value:
+                return str(value)
+        return None
+
+    direct = _extract_from_json(raw_out)
+    if direct is not None:
+        return direct
+
+    lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        tail = _extract_from_json(lines[-1])
+        if tail is not None:
+            return tail
+
+    return raw_out
+
+
+def dispatch_t3_prompt(
+    *,
+    repo_path: str | Path,
+    title: str,
+    prompt_text: str,
+    existing_thread_id: str | None = None,
+    provider: str = "",
+    model: str = "",
+    thought_level: str | None = None,
+    timeout: int = 30,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> T3DispatchResult:
+    """Dispatch a prompt to T3 Code, reusing an existing thread with stale-thread fallback."""
+    which = which_fn or shutil.which
+    runner = run_fn or subprocess.run
+
+    t3_bin = which("t3")
+    if not t3_bin:
+        raise FileNotFoundError("`t3` CLI not found on PATH.")
+
+    existing = (existing_thread_id or "").strip()
+    fell_back = False
+
+    if existing:
+        send_cmd = [t3_bin, "thread", "send", "--json", existing, "-"]
+        send_proc = runner(
+            send_cmd,
+            input=prompt_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=timeout,
+        )
+        if send_proc.returncode == 0:
+            return T3DispatchResult(thread_id=existing, reused=True, fell_back=False)
+        fell_back = True
+
+    start_cmd = [t3_bin, "thread", "start", "--title", title]
+    clean_prov = provider.strip()
+    clean_model = model.strip()
+    if clean_prov and clean_model:
+        start_cmd.extend(["--provider", clean_prov, "--model", clean_model])
+        if thought_level:
+            start_cmd.extend(["--option", f"thought_level={thought_level}"])
+    start_cmd.extend(["--json", str(repo_path), "-"])
+
+    start_proc = runner(
+        start_cmd,
+        input=prompt_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+    )
+    if start_proc.returncode != 0:
+        detail = (start_proc.stderr or start_proc.stdout).strip() or f"exit {start_proc.returncode}"
+        raise RuntimeError(detail)
+
+    new_thread_id = parse_t3_thread_id(start_proc.stdout)
+    return T3DispatchResult(thread_id=new_thread_id, reused=False, fell_back=fell_back)
+
+
 class PlanBundle(BaseModel):
     stories: list[Story] = Field(default_factory=list)
     contract: str = ""
@@ -29,18 +137,29 @@ class PlanBundle(BaseModel):
 
 def scan_repo_tree(repo_path: Path, max_files: int = 120) -> list[str]:
     """Return a concise sorted list of tracked/non-ignored relative file paths."""
+    if max_files <= 0:
+        return []
     repo_path = repo_path.resolve()
-    ignored_dirs = {".git", ".machina", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+    ignored_dirs = {
+        ".git",
+        ".machina",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+    }
     files: list[str] = []
-    for path in sorted(repo_path.rglob("*")):
-        if len(files) >= max_files:
-            break
-        if path.is_dir():
-            continue
-        rel = path.relative_to(repo_path)
-        if any(part in ignored_dirs for part in rel.parts):
-            continue
-        files.append(str(rel))
+    for root, dirnames, filenames in os.walk(repo_path):
+        dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
+        root_path = Path(root)
+        for fname in sorted(filenames):
+            rel = (root_path / fname).relative_to(repo_path)
+            files.append(str(rel))
+            if len(files) >= max_files:
+                files.sort()
+                return files
+    files.sort()
     return files
 
 

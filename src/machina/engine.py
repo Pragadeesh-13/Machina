@@ -1,0 +1,433 @@
+"""High-level Machina control-plane service shared by CLI, FastMCP, and Web UI."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+import yaml
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.types import Command
+
+from machina.config import holdouts_dir, load_config, run_dir
+from machina.db.store import MachinaStore
+from machina.gates.dod import evaluate_dod
+from machina.graphs.run_graph import build_run_graph, run_thread_id
+from machina.graphs.task_graph import ImplementerFn, build_task_graph, task_thread_id
+from machina.models import (
+    GateType,
+    RunProfile,
+    RunRecord,
+    RunStatus,
+    Story,
+    TaskRecord,
+    TaskSpec,
+    TaskStatus,
+)
+from machina.sandbox.docker_runner import DockerRunner
+from machina.sandbox.worktree import WorktreeManager
+
+
+class MachinaEngine:
+    """Facade coordinating Postgres state, on-disk `.machina/` artifacts, and LangGraph threads."""
+
+    def __init__(
+        self,
+        store: MachinaStore,
+        checkpointer: BaseCheckpointSaver[Any] | None = None,
+        *,
+        docker_runner: DockerRunner | None = None,
+    ) -> None:
+        self.store = store
+        self.checkpointer = checkpointer or store.checkpointer()
+        self.docker_runner = docker_runner
+
+    def _run_graph(self) -> Any:
+        return build_run_graph(
+            self.store,
+            self.checkpointer,
+            docker_runner=self.docker_runner,
+        )
+
+    def _task_graph(self, *, autonomous_implementer: ImplementerFn | None = None) -> Any:
+        return build_task_graph(
+            self.store,
+            self.checkpointer,
+            docker_runner=self.docker_runner,
+            autonomous_implementer=autonomous_implementer,
+        )
+
+    async def submit_plan(
+        self,
+        *,
+        repo_path: Path,
+        profile: RunProfile,
+        intent: str,
+        stories: list[Story],
+        contract: str,
+        tasks: list[TaskSpec],
+        holdouts: dict[str, str],
+        run_id: str | None = None,
+        title: str | None = None,
+        run_dor: bool = True,
+    ) -> dict[str, Any]:
+        """Create a run, persist `.machina/runs/<id>/` artifacts + holdouts, and run DoR."""
+        repo_path = repo_path.resolve()
+        rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
+        wm = WorktreeManager(repo_path)
+        base_commit = wm.get_head_commit()
+        integration_branch = wm.ensure_integration_branch(rid, base_commit)
+
+        # Persist on-disk artifacts outside worktrees
+        r_dir = run_dir(repo_path, rid)
+        h_dir = holdouts_dir(repo_path, rid)
+        r_dir.mkdir(parents=True, exist_ok=True)
+        h_dir.mkdir(parents=True, exist_ok=True)
+
+        (r_dir / "intent.md").write_text(intent, encoding="utf-8")
+        (r_dir / "contract.md").write_text(contract, encoding="utf-8")
+        (r_dir / "stories.yaml").write_text(
+            yaml.safe_dump([s.model_dump(mode="json") for s in stories], sort_keys=False),
+            encoding="utf-8",
+        )
+        (r_dir / "tasks.yaml").write_text(
+            yaml.safe_dump([t.model_dump(mode="json") for t in tasks], sort_keys=False),
+            encoding="utf-8",
+        )
+        for filename, content in holdouts.items():
+            # Prevent path traversal outside holdouts/
+            clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
+            target = (h_dir / clean_rel).resolve()
+            if not str(target).startswith(str(h_dir.resolve())):
+                raise ValueError(f"Holdout path escapes holdouts directory: {filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        # Derive a concise human-readable feature/task title for the run
+        derived_title = (title or "").strip()
+        if not derived_title:
+            first_line = next(
+                (ln.strip().lstrip("#").strip() for ln in intent.splitlines() if ln.strip()),
+                "",
+            )
+            derived_title = first_line or (stories[0].title if stories else rid)
+        if len(derived_title) > 60:
+            derived_title = derived_title[:57].rstrip() + "..."
+
+        # Persist DB records
+        run_rec = RunRecord(
+            id=rid,
+            title=derived_title,
+            repo_path=str(repo_path),
+            profile=profile,
+            base_commit=base_commit,
+            integration_branch=integration_branch,
+            status=RunStatus.PLANNING,
+        )
+        await self.store.create_run(run_rec)
+        normalized_stories = [s.model_copy(update={"run_id": rid}) for s in stories]
+        await self.store.upsert_stories(rid, normalized_stories)
+        await self.store.create_tasks(rid, tasks)
+        await self.store.append_event(
+            rid,
+            "plan_submitted",
+            {"profile": profile.value, "task_count": len(tasks), "holdout_files": list(holdouts)},
+        )
+
+        result: dict[str, Any] = {
+            "run_id": rid,
+            "integration_branch": integration_branch,
+            "base_commit": base_commit,
+            "status": RunStatus.PLANNING.value,
+        }
+        if run_dor:
+            dor_state = await self.run_dor(rid)
+            result.update(dor_state)
+        return result
+
+    async def run_dor(self, run_id: str) -> dict[str, Any]:
+        """Execute automated DoR checks via `run_graph` (pauses at `dor_human_approval` if green)."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+
+        graph = self._run_graph()
+        config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+        state = await graph.ainvoke(
+            {
+                "run_id": run.id,
+                "repo_path": run.repo_path,
+                "profile": run.profile.value,
+                "base_commit": run.base_commit,
+                "integration_branch": run.integration_branch,
+            },
+            config=config,
+        )
+        return {
+            "run_id": run_id,
+            "dor_passed": bool(state.get("dor_passed")),
+            "dor_gate_id": state.get("dor_gate_id"),
+            "dor_trace": state.get("dor_trace", ""),
+            "status": state.get("status"),
+            "awaiting_approval": bool(state.get("dor_passed")),
+        }
+
+    async def approve_run(self, run_id: str, *, approved: bool = True) -> dict[str, Any]:
+        """Resume `dor_human_approval` interrupt and unlock the initial DAG wave."""
+        graph = self._run_graph()
+        config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+        await graph.ainvoke(Command(resume={"approved": approved}), config=config)
+        run = await self.store.get_run(run_id)
+        tasks = await self.store.list_tasks(run_id)
+        return {
+            "run_id": run_id,
+            "status": run.status.value if run else "unknown",
+            "ready_tasks": [t.id for t in tasks if t.status == TaskStatus.READY],
+        }
+
+    async def claim_task(
+        self,
+        run_id: str,
+        task_id: str | None = None,
+        *,
+        claimed_by: str = "interactive",
+        model_name: str | None = None,
+        platform: str | None = None,
+        mode: str = "interactive",
+    ) -> dict[str, Any]:
+        """Claim a READY task, start its `task_graph`, create its worktree, and return its brief."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+
+        tasks = await self.store.list_tasks(run_id)
+        target: TaskRecord | None = None
+        if task_id is None:
+            for t in tasks:
+                if t.status == TaskStatus.READY:
+                    target = t
+                    break
+            if target is None:
+                raise ValueError(f"No READY tasks available in run {run_id}.")
+        else:
+            target = next((t for t in tasks if t.id == task_id), None)
+            if target is None:
+                raise ValueError(f"Task {task_id} not found in run {run_id}.")
+            if target.status not in (TaskStatus.READY, TaskStatus.IN_PROGRESS):
+                raise ValueError(
+                    f"Task {task_id} is {target.status.value} and cannot be claimed."
+                )
+
+        await self.store.update_task(
+            run_id,
+            target.id,
+            claimed_by=claimed_by,
+            model_name=model_name,
+            platform=platform,
+            status_message="Claimed task — preparing isolated worktree",
+        )
+
+        graph = self._task_graph()
+        config = {"configurable": {"thread_id": task_thread_id(run_id, target.id)}}
+        await graph.ainvoke(
+            {
+                "run_id": run.id,
+                "task_id": target.id,
+                "repo_path": run.repo_path,
+                "profile": run.profile.value,
+                "integration_branch": run.integration_branch,
+                "mode": mode,
+                "attempts": target.attempts,
+                "max_retries": target.max_retries,
+            },
+            config=config,
+        )
+
+        updated = await self.store.get_task(run_id, target.id)
+        assert updated is not None
+        r_dir = run_dir(Path(run.repo_path), run_id)
+        contract_text = (
+            (r_dir / "contract.md").read_text(encoding="utf-8")
+            if (r_dir / "contract.md").exists()
+            else ""
+        )
+        stories = await self.store.list_stories(run_id)
+        ac_summary = [
+            f"{ac.id}: Given {ac.given}, When {ac.when}, Then {ac.then}"
+            for story in stories
+            for ac in story.acceptance_criteria
+        ]
+
+        return {
+            "run_id": run_id,
+            "task_id": updated.id,
+            "title": updated.title,
+            "description": updated.description,
+            "allowed_files": updated.allowed_files,
+            "branch_name": updated.branch_name,
+            "worktree_path": updated.worktree_path,
+            "contract": contract_text,
+            "acceptance_criteria": ac_summary,
+            "max_retries": updated.max_retries,
+        }
+
+    async def update_task_status(
+        self,
+        run_id: str,
+        task_id: str,
+        message: str,
+    ) -> dict[str, Any]:
+        """Persist a live single-line status update from the working agent."""
+        clean = " ".join(message.strip().splitlines())[:160]
+        await self.store.update_task(run_id, task_id, status_message=clean)
+        await self.store.append_event(
+            run_id,
+            "task_status",
+            {"message": clean},
+            task_id=task_id,
+        )
+        return {"run_id": run_id, "task_id": task_id, "status_message": clean}
+
+    async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
+        """Resume a task's `task_graph` to run the Docker DoD gate."""
+        graph = self._task_graph()
+        config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
+        state = await graph.ainvoke(Command(resume={"action": "verify"}), config=config)
+        task = await self.store.get_task(run_id, task_id)
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "passed": bool(state.get("dod_passed")),
+            "status": task.status.value if task else state.get("status"),
+            "attempts": task.attempts if task else state.get("attempts", 0),
+            "max_retries": task.max_retries if task else state.get("max_retries", 3),
+            "scope_warnings": state.get("scope_warnings", []),
+            "sanitized_trace": state.get("sanitized_trace", ""),
+        }
+
+    async def resume_escalated_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        action: str,
+        extra_retries: int = 2,
+    ) -> dict[str, Any]:
+        """Resolve a `human_escalation` interrupt (`grant_retries`, `manual_fix`, or `abort`)."""
+        graph = self._task_graph()
+        config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
+        state = await graph.ainvoke(
+            Command(resume={"action": action, "extra_retries": extra_retries}),
+            config=config,
+        )
+        task = await self.store.get_task(run_id, task_id)
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "action": action,
+            "status": task.status.value if task else state.get("status"),
+            "dod_passed": bool(state.get("dod_passed")),
+            "sanitized_trace": state.get("sanitized_trace", ""),
+        }
+
+    async def release_task(
+        self, run_id: str, task_id: str, reason: str = "released by worker"
+    ) -> dict[str, Any]:
+        """Release a claimed task back to READY."""
+        graph = self._task_graph()
+        config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
+        await graph.ainvoke(
+            Command(resume={"action": "release", "reason": reason}),
+            config=config,
+        )
+        task = await self.store.get_task(run_id, task_id)
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "status": task.status.value if task else "ready",
+            "reason": reason,
+        }
+
+    async def merge_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        run_integration_check: bool = True,
+    ) -> dict[str, Any]:
+        """Merge a VERIFIED task into the integration branch, clean up worktree, and advance DAG."""
+        run = await self.store.get_run(run_id)
+        task = await self.store.get_task(run_id, task_id)
+        if run is None or task is None:
+            raise ValueError(f"Run {run_id} or task {task_id} not found.")
+        if task.status != TaskStatus.VERIFIED:
+            raise ValueError(
+                f"Task {task_id} must be VERIFIED before merging (currently {task.status.value})."
+            )
+        if not task.branch_name or not task.worktree_path:
+            raise ValueError(f"Task {task_id} is missing branch or worktree metadata.")
+
+        repo_path = Path(run.repo_path)
+        wm = WorktreeManager(repo_path)
+        wt_path = Path(task.worktree_path)
+
+        # Commit any unstaged worktree edits before merging
+        wm.commit_all(wt_path, f"machina({run_id}): complete task {task_id}")
+        merged_sha = wm.merge_task_branch(
+            run_id, task_id, task.branch_name, run.integration_branch
+        )
+
+        # Optional post-merge integration verification in Docker
+        if run_integration_check:
+            cfg = load_config(repo_path)
+            int_branch, int_wt = wm.create_worktree(
+                run_id, f"_int_{task_id}", run.integration_branch
+            )
+            try:
+                gate = evaluate_dod(
+                    run_id=run_id,
+                    repo_path=repo_path,
+                    profile=run.profile,
+                    base_ref=run.base_commit,
+                    task=task,
+                    worktree_path=int_wt,
+                    config=cfg,
+                    baseline_metrics=run.baseline_metrics,
+                    gate_type=GateType.INTEGRATION,
+                    docker_runner=self.docker_runner,
+                    worktree_manager=wm,
+                )
+                await self.store.record_gate_run(gate)
+                if not gate.passed:
+                    raise RuntimeError(
+                        f"Integration check failed after merging {task_id}:\n{gate.sanitized_trace}"
+                    )
+            finally:
+                wm.remove_worktree(int_wt, branch_name=int_branch, delete_branch=True)
+
+        # Clean up task worktree and mark MERGED
+        wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
+        await self.store.update_task(run_id, task_id, status=TaskStatus.MERGED)
+        await self.store.append_event(
+            run_id,
+            "task_merged",
+            {"merged_sha": merged_sha},
+            task_id=task_id,
+        )
+
+        # Advance parent run_graph to unlock downstream tasks or open PR if complete
+        graph = self._run_graph()
+        config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+        await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
+
+        refreshed_run = await self.store.get_run(run_id)
+        refreshed_tasks = await self.store.list_tasks(run_id)
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "merged_sha": merged_sha,
+            "run_status": refreshed_run.status.value if refreshed_run else "unknown",
+            "unlocked_tasks": [t.id for t in refreshed_tasks if t.status == TaskStatus.READY],
+            "pr_url": refreshed_run.pr_url if refreshed_run else None,
+        }

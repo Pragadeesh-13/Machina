@@ -1,0 +1,439 @@
+"""Headless Textual pilot tests for the interactive Machina TUI."""
+
+from __future__ import annotations
+
+import pytest
+from textual.widgets import Input, Static
+
+from machina.models import (
+    AcceptanceCriterion,
+    CheckResult,
+    GateRunRecord,
+    GateType,
+    RunProfile,
+    RunRecord,
+    RunStatus,
+    Story,
+    TaskRecord,
+    TaskStatus,
+)
+from machina.tui import MachinaTUI
+from tests.test_mcp_and_workers import InMemoryStore
+
+
+@pytest.mark.asyncio
+async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
+    store = InMemoryStore()
+    store.runs["run-tui-1"] = RunRecord(
+        id="run-tui-1",
+        title="Add rate limiting",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-tui-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    store.stories["run-tui-1"] = [
+        Story(
+            id="S1",
+            run_id="run-tui-1",
+            title="API rate limiter",
+            story_text="As an operator, I want request rate limits so abusive clients are throttled.",
+            acceptance_criteria=[
+                AcceptanceCriterion(
+                    id="AC-1",
+                    given="a limit of 10 req/min",
+                    when="11th request arrives",
+                    then="returns HTTP 429",
+                )
+            ],
+        )
+    ]
+    store.tasks["run-tui-1"] = {
+        "T1": TaskRecord(
+            run_id="run-tui-1",
+            id="T1",
+            title="Implement parser",
+            allowed_files=["src/parser.py", "src/ast.py"],
+            status=TaskStatus.MERGED,
+            attempts=1,
+        ),
+        "T2": TaskRecord(
+            run_id="run-tui-1",
+            id="T2",
+            title="Add validator",
+            depends_on=["T1"],
+            allowed_files=["src/validator.py", "tests/test_validator.py"],
+            status=TaskStatus.IN_PROGRESS,
+            attempts=1,
+            claimed_by="t3-mcp",
+        ),
+        "T3": TaskRecord(
+            run_id="run-tui-1",
+            id="T3",
+            title="Wire CLI",
+            depends_on=["T2"],
+            allowed_files=["src/cli.py"],
+            status=TaskStatus.PENDING,
+            attempts=0,
+        ),
+    }
+    store.gates["run-tui-1"] = [
+        GateRunRecord(
+            id="gate-tui-1",
+            run_id="run-tui-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest /holdouts",
+                    exit_code=0,
+                    passed=True,
+                    duration_ms=210,
+                )
+            ],
+            duration_ms=210,
+        )
+    ]
+
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+
+        assert app.pg_online is True
+        assert len(app.active_tasks) == 3
+
+        # Live board & sidebar should show KPI cards, pipeline progress, stages, feature title & agents
+        from rich.console import Console
+
+        buf = Console(width=100, record=True)
+        buf.print(app.query_one("#live-board", Static).content)
+        board_text = buf.export_text()
+        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
+        assert "Add rate limiting" in board_text
+        assert "Activity" in board_text and "Planned" in board_text and "DoD" in board_text
+        assert "Add rate limiting" in sidebar_text
+        assert "ONGOING (1)" in sidebar_text
+        assert "COMPLETED (0)" in sidebar_text
+        assert "43%" in board_text and "Running sprint" in board_text
+        assert "@t3-mcp" in board_text
+
+        def _board_text() -> str:
+            c = Console(width=110, record=True)
+            c.print(app.query_one("#live-board", Static).content)
+            return c.export_text()
+
+        # Switch to Stories & ACs tab via Tab key
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.active_tab == "stories"
+        stories_text = _board_text()
+        assert "API rate limiter" in stories_text
+        assert "AC-1" in stories_text and "HTTP 429" in stories_text
+
+        # Switch to Report tab and verify Rich Markdown object is rendered
+        await pilot.click("#tab-report")
+        await pilot.pause()
+        assert app.active_tab == "report"
+        from rich.markdown import Markdown
+
+        assert isinstance(app.query_one("#live-board", Static).content, Markdown)
+
+        # Switch to DoR & DoD tab via /gates
+        prompt = app.query_one("#prompt-input", Input)
+        prompt.value = "/gates"
+        await pilot.press("enter")
+        await pilot.pause()
+        gates_text = _board_text()
+        assert "Definition of Ready" in gates_text
+        assert "Definition of Done" in gates_text
+        assert "holdout" in gates_text and "210ms" in gates_text
+
+        # Switch to Events tab via /events
+        prompt.value = "/events"
+        await pilot.press("enter")
+        await pilot.pause()
+        events_text = _board_text()
+        assert "No events recorded yet." in events_text or "Details" in events_text
+
+        # Submit /status returns to Overview tab
+        prompt.value = "/status"
+        await pilot.press("enter")
+        await pilot.pause()
+        buf2 = Console(width=100, record=True)
+        buf2.print(app.query_one("#live-board", Static).content)
+        assert "Implement parser" in buf2.export_text()
+
+        # Submit /help command via the prompt input
+        prompt.value = "/help"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        log_text = str(app.query_one("#command-log", Static).render())
+        assert "/approve" in log_text
+        assert "/report" in log_text
+
+        # Submit /runs command
+        prompt.value = "/runs"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        runs_text = str(app.query_one("#command-log", Static).render())
+        assert "run-tui-1" in runs_text
+
+        # Click outside -> prompt unfocuses; click back inside -> re-focuses and blinks
+        await pilot.click("#sidebar")
+        await pilot.pause(0.1)
+        assert prompt.has_focus is False
+
+        await pilot.click("#prompt-box")
+        await pilot.pause(0.1)
+        assert prompt.has_focus is True
+        assert prompt.cursor_blink is True
+        states = []
+        for _ in range(5):
+            states.append(prompt._cursor_visible)
+            await pilot.pause(0.3)
+        assert True in states and False in states
+
+
+@pytest.mark.asyncio
+async def test_tui_raw_mouse_click_refocuses_input_after_blur() -> None:
+    """Regression: clicking inside the prompt after clicking outside must refocus it.
+
+    A real terminal driver posts raw (unforwarded) `MouseDown` events to the App with
+    `event.widget=None`; Textual forwards them with coordinates remapped relative to
+    the target widget. Only absolute `screen_x`/`screen_y` can be hit-tested safely.
+    """
+    from textual import events
+
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        assert prompt.has_focus is True
+
+        sidebar = app.query_one("#sidebar")
+        # Raw MouseDown outside the prompt box (sidebar area) -> blur
+        app.post_message(
+            events.MouseDown(
+                None,
+                sidebar.region.x + 2,
+                sidebar.region.y + 6,
+                0,
+                0,
+                1,
+                False,
+                False,
+                False,
+                sidebar.region.x + 2,
+                sidebar.region.y + 6,
+            )
+        )
+        await pilot.pause()
+        assert prompt.has_focus is False
+
+        # Raw MouseDown inside the input area -> must refocus immediately
+        region = prompt.region
+        app.post_message(
+            events.MouseDown(
+                None,
+                region.x + 3,
+                region.y,
+                0,
+                0,
+                1,
+                False,
+                False,
+                False,
+                region.x + 3,
+                region.y,
+            )
+        )
+        await pilot.pause()
+        assert prompt.has_focus is True
+        assert prompt.cursor_blink is True
+
+        # Keystrokes must actually reach the input after refocusing
+        await pilot.press("a", "b", "c")
+        await pilot.pause()
+        assert prompt.value == "abc"
+
+        # And the cursor must blink again
+        states = []
+        for _ in range(5):
+            states.append(prompt._cursor_visible)
+            await pilot.pause(0.3)
+        assert True in states and False in states
+
+        # Typing while blurred must also refocus the input and register the keystroke
+        app.screen.set_focus(None)
+        await pilot.pause()
+        assert prompt.has_focus is False
+        await pilot.press("x")
+        await pilot.pause()
+        assert prompt.has_focus is True
+        assert prompt.value == "abcx"
+
+
+@pytest.mark.asyncio
+async def test_tui_logo_is_responsive_across_widths() -> None:
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    # Wide -> 6-row full block logo
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        wide = str(app.query_one("#logo", Static).render())
+        assert "███╗" in wide
+
+    # Medium -> 3-row compact half-block logo
+    app2 = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    async with app2.run_test(size=(80, 32)) as pilot:
+        await pilot.pause()
+        med = str(app2.query_one("#logo", Static).render())
+        assert "█▄ ▄█" in med
+
+    # Narrow -> 1-line compact header
+    app3 = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    async with app3.run_test(size=(55, 32)) as pilot:
+        await pilot.pause()
+        narrow = str(app3.query_one("#logo", Static).render())
+        assert "M A C H I N A" in narrow
+
+        # Clicking the triangle send icon submits the input
+        prompt = app3.query_one("#prompt-input", Input)
+        prompt.value = "/help"
+        await pilot.click("#prompt-send")
+        await pilot.pause()
+        assert "/approve" in str(app3.query_one("#command-log", Static).render())
+
+
+@pytest.mark.asyncio
+async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
+    store = InMemoryStore()
+    store.runs["run-a"] = RunRecord(
+        id="run-a",
+        title="Alpha feature",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-a/integration",
+        status=RunStatus.AWAITING_APPROVAL,
+    )
+    store.runs["run-b"] = RunRecord(
+        id="run-b",
+        title="Beta fix",
+        repo_path="/tmp/demo",
+        profile=RunProfile.BUGFIX,
+        base_commit="abcdef1234567890",
+        integration_branch="machina/run-b/integration",
+        status=RunStatus.COMPLETED,
+    )
+    store.tasks["run-a"] = {}
+    store.tasks["run-b"] = {}
+
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        # 1. Contextual action bar visible for awaiting_approval run
+        bar = app.query_one("#action-bar")
+        assert bar.display is True
+        assert app.query_one("#act-approve") is not None
+        assert app.query_one("#act-reject") is not None
+
+        # 2. Clicking the second run in the sidebar switches active_run_id
+        assert app.active_run_id == "run-a"
+        target_line = next(start for start, _, rid in app._sidebar_run_lines if rid == "run-b")
+        await pilot.click(
+            "#sidebar-content",
+            offset=(2, target_line),
+        )
+        await pilot.pause()
+        assert app.active_run_id == "run-b"
+        assert app.query_one("#action-bar").display is False
+
+        # 3. Slash autocomplete menu opens on '/', navigates with arrows, escapes cleanly
+        await pilot.click("#prompt-box")
+        prompt = app.query_one("#prompt-input", Input)
+        prompt.value = "/d"
+        await pilot.pause()
+        menu = app.query_one("#slash-menu")
+        assert menu.display is True
+        assert len(app._slash_matches) >= 2
+        await pilot.press("down")
+        await pilot.pause()
+        assert app._slash_idx == 1
+        await pilot.press("escape")
+        await pilot.pause()
+        assert menu.display is False
+
+        # Clicking a slash menu option executes it immediately
+        prompt.value = "/e"
+        await pilot.pause()
+        assert menu.display is True
+        await pilot.click("#slash-opt-0")
+        await pilot.pause()
+        assert app.active_tab == "events"
+        assert menu.display is False
+
+        # 4. Guided new-run prompt box: pick Feature/Bugfix/Optimize, cancel with Esc
+        assert app.query_one("#guided-bar").display is True
+        await pilot.click("#prof-bugfix")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.BUGFIX
+        assert "bug to fix" in prompt.placeholder
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._selected_profile is None
+
+        # Plain text without picking a type pre-selects Feature and asks to confirm
+        prompt.value = "Add health endpoint"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.FEATURE
+        assert prompt.value == "Add health endpoint"
+        assert "press Enter to start" in str(app.query_one("#command-log", Static).render())
+
+        # Pressing Enter again with a type selected shows the ready prompt & Send to T3 Code
+        launched: list[tuple[str, str, str]] = []
+
+        async def _fake_t3(repo: str, title: str, msg: str) -> str:
+            launched.append((repo, title, msg))
+            return "thread-test-123"
+
+        app._injected_t3_launcher = _fake_t3
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.query_one("#handoff-box").display is True
+        assert "machina_submit_plan" in str(app.query_one("#handoff-prompt", Static).render())
+
+        await pilot.click("#ho-send-t3")
+        await pilot.pause()
+        assert len(launched) == 1
+        assert launched[0][1] == "[feature] Add health endpoint"
+        assert "thread-test-123" in str(app.query_one("#command-log", Static).render())
+        assert app.query_one("#handoff-box").display is False
+
+        # 5. Ready task on a running run shows one-click "Run in T3 Code" button
+        store.runs["run-b"].status = RunStatus.RUNNING
+        store.tasks["run-b"] = {
+            "T1": TaskRecord(
+                run_id="run-b",
+                id="T1",
+                title="Fix bug",
+                allowed_files=["app.py"],
+                status=TaskStatus.READY,
+            )
+        }
+        await app._refresh_state()
+        app.action_set_tab("overview")
+        await pilot.pause()
+        assert app.query_one("#action-bar").display is True
+        assert app.query_one("#act-run-t3").display is True
+        await pilot.click("#act-run-t3")
+        await pilot.pause()
+        assert len(launched) == 2
+        assert "machina_claim_task" in launched[1][2]
+        assert "run-b" in launched[1][2]

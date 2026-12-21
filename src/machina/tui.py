@@ -1,0 +1,2144 @@
+"""Minimal interactive Terminal UI for Machina (`machina` / `machina tui`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar
+
+import psycopg
+from rich import box
+from rich.console import Group, RenderableType
+from rich.markdown import Markdown
+from rich.padding import Padding
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import Input, Static
+
+from machina import __version__
+from machina.config import DockerConfig, detect_repo_config, save_config
+from machina.db.store import MachinaStore, get_database_url
+from machina.engine import MachinaEngine
+from machina.models import (
+    EventRecord,
+    GateRunRecord,
+    GateType,
+    RunProfile,
+    RunRecord,
+    RunStatus,
+    Story,
+    TaskRecord,
+    TaskStatus,
+)
+from machina.reports import render_report
+from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
+from machina.workers.planner import LLMPlanner
+
+# Wide (60 cols): 6-row block-letter MACHINA
+LOGO_FULL = [
+    "███╗   ███╗ █████╗  ██████╗██╗  ██╗██╗███╗   ██╗ █████╗ ",
+    "████╗ ████║██╔══██╗██╔════╝██║  ██║██║████╗  ██║██╔══██╗",
+    "██╔████╔██║███████║██║     ███████║██║██╔██╗ ██║███████║",
+    "██║╚██╔╝██║██╔══██║██║     ██╔══██║██║██║╚██╗██║██╔══██║",
+    "██║ ╚═╝ ██║██║  ██║╚██████╗██║  ██║██║██║ ╚████║██║  ██║",
+    "╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝",
+]
+
+# Medium (29 cols): 3-row compact half-block MACHINA
+LOGO_MEDIUM = [
+    "█▄ ▄█ ▄▀▄ ▄▀▀ █ █ █ █▄ █ ▄▀▄",
+    "█ ▀ █ █▀█ █   █▀█ █ █ ▀█ █▀█",
+    "▀   ▀ ▀ ▀  ▀▀ ▀ ▀ ▀ ▀  ▀ ▀ ▀",
+]
+
+# Uniform rich violet (`#8b5cf6`) with deep `#2e1065` shadow on obsidian black
+_BRAND_PURPLE = "#8b5cf6"
+_BRAND_SHADOW = "#2e1065"
+
+
+def _render_logo(available_width: int = 80) -> Text:
+    txt = Text(no_wrap=True, overflow="crop")
+    ver = f"v{__version__}"
+    if available_width >= 60:
+        lines = LOGO_FULL
+    elif available_width >= 30:
+        lines = LOGO_MEDIUM
+    else:
+        txt.append("M A C H I N A", style=f"bold {_BRAND_PURPLE}")
+        if available_width >= 20:
+            txt.append(f" {ver}", style="#52525b")
+        return txt
+
+    shadow_chars = {"╔", "╗", "╚", "╝", "═", "║"}
+    last_idx = len(lines) - 1
+    for i, line in enumerate(lines):
+        for ch in line:
+            if ch == " ":
+                txt.append(" ")
+            elif ch in shadow_chars:
+                txt.append(ch, style=_BRAND_SHADOW)
+            else:
+                txt.append(ch, style=_BRAND_PURPLE)
+        if i == last_idx:
+            txt.append(f"  {ver}", style="#52525b")
+        txt.append("\n")
+    return txt
+
+
+def _render_tips() -> Text:
+    txt = Text()
+    txt.append("/runs", style=_BRAND_PURPLE)
+    txt.append(" · ", style="#52525b")
+    txt.append("/approve", style=_BRAND_PURPLE)
+    txt.append(" · ", style="#52525b")
+    txt.append("/stories", style=_BRAND_PURPLE)
+    txt.append(" · ", style="#52525b")
+    txt.append("/gates", style=_BRAND_PURPLE)
+    txt.append(" · ", style="#52525b")
+    txt.append("/events", style=_BRAND_PURPLE)
+    txt.append(" · ", style="#52525b")
+    txt.append("/report", style=_BRAND_PURPLE)
+    txt.append(" · ", style="#52525b")
+    txt.append("/help", style=_BRAND_PURPLE)
+    return txt
+
+
+class MachinaTUI(App[None]):
+    """Clean, anchored interactive Terminal UI for Machina."""
+
+    TITLE = "Machina"
+    AUTO_FOCUS = "#prompt-input"
+    CSS = """
+    Screen {
+        background: #08070c;
+        color: #e4e4e7;
+        layout: horizontal;
+        padding: 0;
+    }
+
+    #sidebar {
+        width: 28;
+        height: 1fr;
+        background: #08070c;
+        border-left: solid #2e1065;
+        padding: 1 2;
+    }
+
+    #main {
+        width: 1fr;
+        height: 1fr;
+        background: #08070c;
+        layout: vertical;
+        padding: 1 2 1 2;
+    }
+
+    #stream {
+        height: 1fr;
+        background: #08070c;
+        scrollbar-color: #2e1065;
+        scrollbar-background: #08070c;
+        padding: 0 1 1 0;
+    }
+
+    #logo {
+        margin: 0 0 1 0;
+        background: #08070c;
+        text-wrap: nowrap;
+        text-overflow: clip;
+    }
+
+    #tips {
+        margin: 0 0 1 0;
+        background: #08070c;
+    }
+
+    #tab-bar {
+        height: 1;
+        margin: 0 0 1 0;
+        background: #08070c;
+    }
+
+    .tab-item {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        color: #71717a;
+        background: #08070c;
+    }
+
+    .tab-item:hover {
+        color: #e4e4e7;
+    }
+
+    .tab-item.-active {
+        color: #f4f4f5;
+        background: #2e1065;
+        text-style: bold;
+    }
+
+    #live-board {
+        margin: 0 0 1 0;
+        background: #08070c;
+    }
+
+    #command-log {
+        margin: 1 0 0 0;
+        background: #08070c;
+    }
+
+    #action-bar {
+        height: auto;
+        margin: 0 0 1 0;
+        padding: 0;
+        background: #08070c;
+        align: left middle;
+        display: none;
+    }
+
+    #action-label {
+        width: auto;
+        height: 1;
+        margin: 0 2 0 0;
+        color: #c4b5fd;
+        text-style: bold;
+    }
+
+    .action-btn {
+        width: auto;
+        height: 1;
+        padding: 0 2;
+        margin: 0 1 0 0;
+        background: #14111f;
+        color: #f4f4f5;
+        text-style: bold;
+    }
+
+    .action-btn.-approve {
+        color: #a6e3a1;
+        background: #102418;
+    }
+
+    .action-btn.-approve:hover {
+        background: #166534;
+        color: #f4f4f5;
+    }
+
+    .action-btn.-danger {
+        color: #f38ba8;
+        background: #2a121a;
+    }
+
+    .action-btn.-danger:hover {
+        background: #9f1239;
+        color: #f4f4f5;
+    }
+
+    .action-btn.-neutral {
+        color: #c4b5fd;
+        background: #1e1635;
+    }
+
+    .action-btn.-neutral:hover {
+        background: #4c1d95;
+        color: #f4f4f5;
+    }
+
+    #handoff-box {
+        height: auto;
+        border: round #8b5cf6;
+        background: #0e0b18;
+        padding: 0 1;
+        margin: 0 0 1 0;
+        display: none;
+    }
+
+    #handoff-title {
+        height: 1;
+        color: #c4b5fd;
+        text-style: bold;
+    }
+
+    #handoff-prompt {
+        height: auto;
+        color: #d4d4d8;
+        margin: 0 0 1 0;
+    }
+
+    #handoff-models {
+        height: 1;
+        margin: 0 0 1 0;
+        align: left middle;
+    }
+
+    .ho-field-label {
+        width: auto;
+        height: 1;
+        color: #71717a;
+        margin: 0 1 0 0;
+    }
+
+    .ho-input {
+        width: 1fr;
+        height: 1;
+        border: none;
+        background: #14111f;
+        color: #f4f4f5;
+        padding: 0 1;
+        margin: 0 2 0 0;
+    }
+
+    .ho-input:focus {
+        border: none;
+        background: #221b38;
+        background-tint: transparent;
+    }
+
+    #handoff-actions {
+        height: 1;
+        align: left middle;
+    }
+
+    #guided-bar {
+        height: 1;
+        margin: 0 0 0 1;
+        background: #08070c;
+        align: left middle;
+    }
+
+    #guided-label {
+        width: auto;
+        height: 1;
+        color: #71717a;
+        margin: 0 1 0 0;
+    }
+
+    .profile-chip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin: 0 1 0 0;
+        color: #a1a1aa;
+        background: #14111f;
+    }
+
+    .profile-chip:hover {
+        color: #f4f4f5;
+        background: #221b38;
+    }
+
+    .profile-chip.-selected {
+        color: #f4f4f5;
+        background: #4c1d95;
+        text-style: bold;
+    }
+
+    #guided-hint {
+        width: auto;
+        height: 1;
+        color: #52525b;
+    }
+
+    #slash-menu {
+        height: auto;
+        max-height: 10;
+        border: round #8b5cf6;
+        background: #0e0b18;
+        padding: 0 1;
+        margin: 0;
+        display: none;
+    }
+
+    .slash-item {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        color: #a1a1aa;
+        background: #0e0b18;
+    }
+
+    .slash-item:hover {
+        background: #1e1635;
+        color: #f4f4f5;
+    }
+
+    .slash-item.-selected {
+        background: #2e1065;
+        color: #f4f4f5;
+        text-style: bold;
+    }
+
+    #prompt-box {
+        height: 3;
+        border: round #2e1065;
+        background: #08070c;
+        padding: 0 1;
+        align: left middle;
+    }
+
+    #prompt-box:focus-within {
+        border: round #8b5cf6;
+    }
+
+    #prompt-input {
+        width: 1fr;
+        height: 1;
+        border: none;
+        background: #08070c;
+        color: #f4f4f5;
+        padding: 0;
+    }
+
+    #prompt-input:focus {
+        border: none;
+        background: #08070c;
+        background-tint: transparent;
+    }
+
+    #prompt-input > .input--cursor {
+        background: #8b5cf6;
+        color: #08070c;
+        text-style: bold;
+    }
+
+    #prompt-send {
+        width: 2;
+        height: 1;
+        color: #8b5cf6;
+        content-align: left middle;
+    }
+
+    #prompt-send:hover {
+        color: #c4b5fd;
+    }
+    """
+
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding("tab", "cycle_tab(1)", "Next tab", show=False, priority=True),
+        Binding("shift+tab", "cycle_tab(-1)", "Previous tab", show=False, priority=True),
+        Binding("ctrl+n", "cycle_run", "Cycle active run", show=False, priority=True),
+        Binding("f1", "set_tab('overview')", "Overview", show=False, priority=True),
+        Binding("f2", "set_tab('stories')", "Stories & ACs", show=False, priority=True),
+        Binding("f3", "set_tab('gates')", "DoR & DoD", show=False, priority=True),
+        Binding("f4", "set_tab('events')", "Events", show=False, priority=True),
+        Binding("f5", "set_tab('report')", "Report", show=False, priority=True),
+        Binding("ctrl+b", "toggle_sidebar", "Toggle sidebar", show=False, priority=True),
+        Binding("ctrl+l", "clear_log", "Clear output", show=False, priority=True),
+        Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
+    ]
+
+    _SLASH_COMMANDS: ClassVar[list[tuple[str, str, bool]]] = [
+        ("/new", "Start a guided run (feature / bugfix / optimize)", False),
+        ("/overview", "Pipeline progress, stages, agents & tasks (F1)", False),
+        ("/stories", "User stories & Given/When/Then ACs (F2)", False),
+        ("/gates", "DoR & DoD criteria, exit codes & traces (F3)", False),
+        ("/dor", "Jump to Definition of Ready & Done checks", False),
+        ("/dod", "Jump to Definition of Ready & Done checks", False),
+        ("/events", "Live audit event table (F4)", False),
+        ("/report", "Rendered Markdown delivery report (F5)", False),
+        ("/runs", "List ONGOING & COMPLETED runs", False),
+        ("/approve", "Approve DoR gate and unlock Wave 0", False),
+        ("/use", "Switch active run (/use <run-id>)", True),
+        ("/resume", "Resolve escalated task (/resume <task> <action>)", True),
+        ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
+        ("/init", "Initialize .machina/config.yaml in current repo", False),
+        ("/help", "Show all slash commands", False),
+        ("/clear", "Clear command output (^l)", False),
+        ("/quit", "Exit Machina (^c)", False),
+    ]
+
+    def __init__(
+        self,
+        *,
+        repo_path: Path | None = None,
+        store: MachinaStore | None = None,
+        planner: LLMPlanner | None = None,
+        t3_launcher: Any = None,
+    ) -> None:
+        super().__init__()
+        self.repo_path = (repo_path or Path.cwd()).resolve()
+        self._injected_store = store
+        self._injected_planner = planner
+        self._injected_t3_launcher = t3_launcher
+        self.runs: list[RunRecord] = []
+        self.active_run_id: str | None = None
+        self.active_stories: list[Story] = []
+        self.active_tasks: list[TaskRecord] = []
+        self.active_gates: list[GateRunRecord] = []
+        self.active_events: list[EventRecord] = []
+        self.active_tab: str = "overview"
+        self.pg_online: bool = False
+        self.docker_version: str | None = None
+        self._shimmer_frame: int = 0
+        self._sidebar_run_lines: list[tuple[int, int, str]] = []
+        self._slash_matches: list[tuple[str, str, bool]] = []
+        self._slash_idx: int = 0
+        self._action_context: tuple[str, str | None] = ("", None)
+        self._selected_profile: RunProfile | None = None
+        self._planning_in_progress: bool = False
+        self._pending_handoff: tuple[RunProfile, str, str] | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="main"):
+            with VerticalScroll(id="stream"):
+                yield Static(_render_logo(), id="logo")
+                with Horizontal(id="tab-bar"):
+                    yield Static("Overview", id="tab-overview", classes="tab-item -active")
+                    yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
+                    yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
+                    yield Static("Events", id="tab-events", classes="tab-item")
+                    yield Static("Report", id="tab-report", classes="tab-item")
+                yield Static("", id="live-board")
+                with Horizontal(id="action-bar"):
+                    yield Static("", id="action-label")
+                    yield Static("Approve DoR", id="act-approve", classes="action-btn -approve")
+                    yield Static("Reject", id="act-reject", classes="action-btn -danger")
+                    yield Static("Run in T3 Code", id="act-run-t3", classes="action-btn -approve")
+                    yield Static(
+                        "Grant Retries", id="act-grant-retries", classes="action-btn -approve"
+                    )
+                    yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
+                    yield Static("Abort", id="act-abort", classes="action-btn -danger")
+                yield Static("", id="command-log")
+            with Vertical(id="handoff-box"):
+                yield Static("", id="handoff-title")
+                yield Static("", id="handoff-prompt")
+                with Horizontal(id="handoff-models"):
+                    yield Static("Provider:", classes="ho-field-label")
+                    yield Input(
+                        value=os.environ.get("MACHINA_T3_PROVIDER", ""),
+                        placeholder="optional (project default)",
+                        id="ho-provider",
+                        classes="ho-input",
+                        select_on_focus=False,
+                    )
+                    yield Static("Model:", classes="ho-field-label")
+                    yield Input(
+                        value=os.environ.get("MACHINA_T3_MODEL", ""),
+                        placeholder="optional (project default)",
+                        id="ho-model",
+                        classes="ho-input",
+                        select_on_focus=False,
+                    )
+                with Horizontal(id="handoff-actions"):
+                    yield Static("Send to T3 Code", id="ho-send-t3", classes="action-btn -approve")
+                    yield Static("Copy", id="ho-copy", classes="action-btn -neutral")
+                    yield Static("Cancel", id="ho-cancel", classes="action-btn -danger")
+            with Vertical(id="slash-menu"):
+                for idx in range(8):
+                    yield Static("", id=f"slash-opt-{idx}", classes="slash-item")
+            with Horizontal(id="guided-bar"):
+                yield Static("New run:", id="guided-label")
+                yield Static("Feature", id="prof-feature", classes="profile-chip")
+                yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
+                yield Static("Optimize", id="prof-optimize", classes="profile-chip")
+                yield Static("", id="guided-hint")
+            with Horizontal(id="prompt-box"):
+                yield Static("▶ ", id="prompt-send")
+                yield Input(
+                    placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
+                    id="prompt-input",
+                    select_on_focus=False,
+                )
+        with VerticalScroll(id="sidebar"):
+            yield Static("", id="sidebar-content")
+
+    async def on_mount(self) -> None:
+        self.query_one("#stream").can_focus = False
+        self.query_one("#sidebar").can_focus = False
+        self._update_responsive_logo()
+        self._focus_prompt()
+        await self._refresh_state()
+        if self._injected_store is None:
+            self.set_interval(1.0, self._poll_live)
+            self.set_interval(0.12, self._tick_shimmer)
+
+    def _update_responsive_logo(self, total_width: int | None = None) -> None:
+        sidebar = self.query_one("#sidebar")
+        sidebar_width = 28 if sidebar.display else 0
+        width = total_width if total_width is not None else self.size.width
+        main_width = max(1, width - sidebar_width - 7)
+        self.query_one("#logo", Static).update(_render_logo(main_width))
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._update_responsive_logo(total_width=event.size.width)
+        if self._active_run() is not None and self.active_tab == "overview":
+            self._render_live_board()
+
+    def _focus_prompt(self) -> None:
+        prompt = self.query_one("#prompt-input", Input)
+        self.screen.set_focus(prompt, scroll_visible=False)
+        prompt.cursor_blink = True
+        prompt._restart_blink()
+
+    async def _poll_live(self) -> None:
+        await self._refresh_state()
+
+    def _tick_shimmer(self) -> None:
+        if self.active_tab != "overview":
+            return
+        active = self._active_run()
+        if active is None or self._is_completed_run(active):
+            return
+        self._shimmer_frame += 1
+        self._render_live_board()
+
+    def _click_hits_prompt(self, event: events.MouseEvent) -> bool:
+        """Check whether absolute screen coordinates fall anywhere inside `#prompt-box`."""
+        prompt_box = self.query_one("#prompt-box")
+        return prompt_box.region.contains(int(event.screen_x), int(event.screen_y))
+
+    def _click_hits_tab(self, event: events.MouseEvent) -> str | None:
+        tab_bar = self.query_one("#tab-bar")
+        if not tab_bar.display or not tab_bar.region.contains(int(event.screen_x), int(event.screen_y)):
+            return None
+        for name in ("overview", "stories", "gates", "events", "report"):
+            tab = self.query_one(f"#tab-{name}")
+            if tab.region.contains(int(event.screen_x), int(event.screen_y)):
+                return name
+        return None
+
+    def _click_hits_sidebar_run(self, event: events.MouseEvent) -> str | None:
+        sidebar_content = self.query_one("#sidebar-content", Static)
+        if not sidebar_content.display:
+            return None
+        sidebar = self.query_one("#sidebar")
+        if not sidebar.display:
+            return None
+        if not sidebar_content.region.contains(int(event.screen_x), int(event.screen_y)):
+            return None
+        line_idx = int(event.screen_y) - sidebar_content.region.y
+        for start_line, end_line, run_id in self._sidebar_run_lines:
+            if start_line <= line_idx <= end_line:
+                return run_id
+        return None
+
+    def _set_guided_profile(self, profile: RunProfile | None) -> None:
+        self._selected_profile = profile
+        prompt = self.query_one("#prompt-input", Input)
+        hint = self.query_one("#guided-hint", Static)
+        for prof in (RunProfile.FEATURE, RunProfile.BUGFIX, RunProfile.OPTIMIZE):
+            chip = self.query_one(f"#prof-{prof.value}", Static)
+            chip.set_class(prof == profile, "-selected")
+        if profile is None:
+            hint.update("")
+            prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
+        else:
+            prompts = {
+                RunProfile.FEATURE: "Describe the feature to build and press Enter...",
+                RunProfile.BUGFIX: "Describe the bug to fix and press Enter...",
+                RunProfile.OPTIMIZE: "Describe what to optimize and press Enter...",
+            }
+            hint.update("Esc to cancel")
+            prompt.placeholder = prompts[profile]
+            self._focus_prompt()
+
+    def _hide_slash_menu(self) -> None:
+        self._slash_matches = []
+        self._slash_idx = 0
+        self.query_one("#slash-menu", Vertical).display = False
+        if not self._planning_in_progress:
+            self.query_one("#guided-bar", Horizontal).display = True
+
+    def _update_slash_menu(self, raw: str) -> None:
+        menu = self.query_one("#slash-menu", Vertical)
+        guided = self.query_one("#guided-bar", Horizontal)
+        if not raw.startswith("/") or " " in raw:
+            self._hide_slash_menu()
+            return
+        needle = raw.lower()
+        matches = [
+            item for item in self._SLASH_COMMANDS if item[0].startswith(needle)
+        ]
+        if not matches:
+            self._hide_slash_menu()
+            return
+        self._slash_matches = matches[:8]
+        if self._slash_idx >= len(self._slash_matches):
+            self._slash_idx = 0
+        self._render_slash_menu()
+        guided.display = False
+        menu.display = True
+
+    def _render_slash_menu(self) -> None:
+        for idx in range(8):
+            item = self.query_one(f"#slash-opt-{idx}", Static)
+            if idx < len(self._slash_matches):
+                cmd, desc, _ = self._slash_matches[idx]
+                is_sel = idx == self._slash_idx
+                txt = Text()
+                txt.append(f"{cmd:<12} ", style="bold #c4b5fd" if is_sel else _BRAND_PURPLE)
+                txt.append(desc, style="#e4e4e7" if is_sel else "#71717a")
+                item.update(txt)
+                item.set_class(is_sel, "-selected")
+                item.display = True
+            else:
+                item.display = False
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "prompt-input":
+            self._slash_idx = 0
+            self._update_slash_menu(event.value)
+
+    def _click_hits_handoff_input(self, event: events.MouseEvent) -> Input | None:
+        box = self.query_one("#handoff-box", Vertical)
+        if not box.display:
+            return None
+        for iid in ("#ho-provider", "#ho-model"):
+            inp = self.query_one(iid, Input)
+            if inp.region.contains(int(event.screen_x), int(event.screen_y)):
+                return inp
+        return None
+
+    async def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Focus the input when clicking `#prompt-box`, handle tabs & sidebar runs."""
+        tab_name = self._click_hits_tab(event)
+        if tab_name is not None:
+            self.action_set_tab(tab_name)
+            return
+        ho_inp = self._click_hits_handoff_input(event)
+        if ho_inp is not None:
+            self.screen.set_focus(ho_inp, scroll_visible=False)
+            return
+        run_id = self._click_hits_sidebar_run(event)
+        if run_id is not None:
+            self.screen.set_focus(None)
+            if run_id != self.active_run_id:
+                self.active_run_id = run_id
+                await self._refresh_state()
+            return
+        if self._click_hits_prompt(event):
+            self._focus_prompt()
+        else:
+            self.screen.set_focus(None)
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """Keep focus and blinking active after releasing a click inside `#prompt-box`."""
+        if self._click_hits_prompt(event):
+            self._focus_prompt()
+
+    async def _run_contextual_action(self, widget_id: str) -> bool:
+        active = self._active_run()
+        if active is None:
+            return False
+        if widget_id == "act-approve":
+            await self._handle_slash_command(f"/approve {active.id}")
+            return True
+        if widget_id == "act-reject":
+            try:
+                async def _reject(s: MachinaStore) -> dict[str, Any]:
+                    return await MachinaEngine(s).approve_run(active.id, approved=False)
+
+                res = await self._with_store(_reject)
+                await self._refresh_state()
+                self._show(
+                    Text(
+                        f"✗ Rejected {active.title or active.id} · {res['status']}",
+                        style="#f38ba8",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._show(Text(f"Reject failed: {exc}", style="#f38ba8"))
+            return True
+        if widget_id == "act-run-t3":
+            ready_ids = [t.id for t in self.active_tasks if t.status == TaskStatus.READY]
+            if not ready_ids:
+                return False
+            repo = active.repo_path or str(self.repo_path)
+            task_list = ", ".join(ready_ids)
+            run_label = active.title or active.id
+            title = f"[run] {run_label[:48]}"
+            prompt_text = (
+                f"Use the registered `machina` MCP server to continue run `{active.id}` "
+                f"({run_label}) in `{repo}`.\n\n"
+                f"Ready task(s): {task_list}\n\n"
+                "For each ready task:\n"
+                "1. Call `machina_claim_task` (pass `model_name` and `platform=\"t3-code\"`).\n"
+                "2. Stream concise progress via `machina_report_status`.\n"
+                "3. Implement and commit inside the isolated worktree.\n"
+                "4. Verify in Docker via `machina_verify_task` and merge via `machina_merge_task`."
+            )
+            self._pending_handoff = (active.profile, f"Continue {run_label}", prompt_text)
+            await self._handle_handoff_action("ho-send-t3", repo_override=repo, title_override=title)
+            return True
+        if widget_id in ("act-grant-retries", "act-manual-fix", "act-abort"):
+            _, task_id = self._action_context
+            if not task_id:
+                return False
+            action_map = {
+                "act-grant-retries": "grant_retries",
+                "act-manual-fix": "manual_fix",
+                "act-abort": "abort",
+            }
+            await self._handle_slash_command(f"/resume {task_id} {action_map[widget_id]}")
+            return True
+        return False
+
+    async def on_click(self, event: events.Click) -> None:
+        """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
+        wid = event.widget.id if event.widget is not None else None
+        if wid == "prompt-send":
+            prompt = self.query_one("#prompt-input", Input)
+            await prompt.action_submit()
+            self._focus_prompt()
+            return
+        if wid is not None and wid.startswith("slash-opt-"):
+            try:
+                idx = int(wid.removeprefix("slash-opt-"))
+            except ValueError:
+                return
+            if 0 <= idx < len(self._slash_matches):
+                cmd, _, needs_args = self._slash_matches[idx]
+                prompt = self.query_one("#prompt-input", Input)
+                self._hide_slash_menu()
+                if needs_args:
+                    prompt.value = f"{cmd} "
+                    prompt.cursor_position = len(prompt.value)
+                    self._focus_prompt()
+                else:
+                    prompt.value = ""
+                    await self._handle_slash_command(cmd)
+                    self._focus_prompt()
+            return
+        if wid is not None and wid.startswith("prof-"):
+            raw_prof = wid.removeprefix("prof-")
+            try:
+                prof = RunProfile(raw_prof)
+            except ValueError:
+                return
+            self._set_guided_profile(None if self._selected_profile == prof else prof)
+            return
+        if wid is not None and wid.startswith("ho-"):
+            if wid in ("ho-provider", "ho-model"):
+                return
+            await self._handle_handoff_action(wid)
+            return
+        if wid is not None and wid.startswith("act-"):
+            await self._run_contextual_action(wid)
+            return
+        if self._click_hits_prompt(event):
+            self._focus_prompt()
+
+    async def on_event(self, event: events.Event) -> None:
+        """Handle slash-menu navigation, Esc cancel, and auto-focus `#prompt-input`."""
+        if isinstance(event, events.Key) and not event.is_forwarded:
+            if self._slash_matches:
+                if event.key == "down":
+                    self._slash_idx = (self._slash_idx + 1) % len(self._slash_matches)
+                    self._render_slash_menu()
+                    event.stop()
+                    event.prevent_default()
+                    return
+                if event.key == "up":
+                    self._slash_idx = (self._slash_idx - 1) % len(self._slash_matches)
+                    self._render_slash_menu()
+                    event.stop()
+                    event.prevent_default()
+                    return
+                if event.key == "escape":
+                    self._hide_slash_menu()
+                    event.stop()
+                    event.prevent_default()
+                    return
+            elif event.key == "escape" and self._pending_handoff is not None:
+                self._hide_handoff()
+                event.stop()
+                event.prevent_default()
+                return
+            elif event.key == "escape" and self._selected_profile is not None:
+                self._set_guided_profile(None)
+                event.stop()
+                event.prevent_default()
+                return
+            if self.focused is None and event.is_printable and event.character:
+                self._focus_prompt()
+        await super().on_event(event)
+
+    def _active_run(self) -> RunRecord | None:
+        if not self.runs:
+            return None
+        if self.active_run_id is not None:
+            for r in self.runs:
+                if r.id == self.active_run_id:
+                    return r
+        self.active_run_id = self.runs[0].id
+        return self.runs[0]
+
+    @staticmethod
+    def _is_completed_run(run: RunRecord) -> bool:
+        return run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED)
+
+    def _partition_runs(self) -> tuple[list[RunRecord], list[RunRecord]]:
+        ongoing = [r for r in self.runs if not self._is_completed_run(r)]
+        completed = [r for r in self.runs if self._is_completed_run(r)]
+        return ongoing, completed
+
+    def _update_sidebar(self) -> None:
+        txt = Text()
+        txt.append("SYSTEM\n", style="bold #71717a")
+        txt.append("● ", style="#a6e3a1" if self.pg_online else "#f38ba8")
+        txt.append("Postgres ", style="#e4e4e7")
+        txt.append("online\n" if self.pg_online else "offline\n", style="#71717a")
+
+        txt.append("● ", style="#a6e3a1" if self.docker_version else "#f38ba8")
+        txt.append("Docker ", style="#e4e4e7")
+        txt.append("online\n" if self.docker_version else "offline\n", style="#71717a")
+
+        ongoing, completed = self._partition_runs()
+        active = self._active_run()
+        self._sidebar_run_lines = []
+
+        def _append_group(heading: str, items: list[RunRecord], limit: int) -> None:
+            txt.append(f"\n{heading} ({len(items)})\n", style="bold #71717a")
+            if not items:
+                txt.append("  none\n", style="#52525b")
+                return
+            for r in items[:limit]:
+                start_line = txt.plain.count("\n")
+                is_active = active is not None and r.id == active.id
+                label = r.title or r.id
+                short_label = (label[:20] + "…") if len(label) > 21 else label
+                if is_active:
+                    txt.append("▶ ", style=_BRAND_PURPLE)
+                    txt.append(f"{short_label}\n", style="bold #f4f4f5")
+                    txt.append(f"  {r.profile.value} · {r.status.value}\n", style=_BRAND_PURPLE)
+                else:
+                    txt.append("  ", style="#52525b")
+                    txt.append(f"{short_label}\n", style="#a1a1aa")
+                    txt.append(f"  {r.profile.value} · {r.status.value}\n", style="#52525b")
+                self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
+
+        _append_group("ONGOING", ongoing, limit=6)
+        _append_group("COMPLETED", completed, limit=6)
+
+        txt.append("\nSHORTCUTS\n", style="bold #71717a")
+        txt.append("tab   switch tab\n", style="#71717a")
+        txt.append("^n    switch run\n", style="#71717a")
+        txt.append("^b    toggle sidebar\n", style="#71717a")
+        txt.append("^l    clear output\n", style="#71717a")
+        txt.append("^c    quit\n", style="#71717a")
+        self.query_one("#sidebar-content", Static).update(txt)
+
+    _TAB_ORDER: ClassVar[tuple[str, ...]] = ("overview", "stories", "gates", "events", "report")
+
+    def action_set_tab(self, tab: str) -> None:
+        if tab not in self._TAB_ORDER:
+            return
+        self.active_tab = tab
+        for name in self._TAB_ORDER:
+            widget = self.query_one(f"#tab-{name}", Static)
+            widget.set_class(name == tab, "-active")
+        self._render_live_board()
+
+    def action_cycle_tab(self, step: int = 1) -> None:
+        idx = self._TAB_ORDER.index(self.active_tab) if self.active_tab in self._TAB_ORDER else 0
+        self.action_set_tab(self._TAB_ORDER[(idx + step) % len(self._TAB_ORDER)])
+
+    def action_toggle_sidebar(self) -> None:
+        sb = self.query_one("#sidebar")
+        sb.display = not sb.display
+        self._update_responsive_logo()
+
+    async def _with_store(self, fn: Any) -> Any:
+        if self._injected_store is not None:
+            return await fn(self._injected_store)
+        async with MachinaStore() as managed:
+            return await fn(managed)
+
+    def _pipeline_stages(self, active: RunRecord) -> tuple[int, list[tuple[str, str]]]:
+        """Return (overall_pct, [(stage_label, state)]) where state is done|active|fail|pending."""
+        dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
+        dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
+        total = len(self.active_tasks)
+        merged = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
+        verified_or_merged = sum(
+            1 for t in self.active_tasks if t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED)
+        )
+        in_flight = any(
+            t.status in (TaskStatus.READY, TaskStatus.IN_PROGRESS) for t in self.active_tasks
+        )
+        any_failed = any(
+            t.status in (TaskStatus.ESCALATED, TaskStatus.FAILED) for t in self.active_tasks
+        )
+
+        plan_st = "done" if total > 0 else "active"
+
+        if any(g.passed for g in dor_gates):
+            dor_st = "done"
+        elif dor_gates and not dor_gates[0].passed:
+            dor_st = "fail"
+        elif active.status == RunStatus.DOR_PENDING:
+            dor_st = "active"
+        else:
+            dor_st = "pending"
+
+        if active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED):
+            approve_st = "done"
+        elif active.status == RunStatus.AWAITING_APPROVAL:
+            approve_st = "active"
+        elif active.status == RunStatus.ABORTED:
+            approve_st = "fail"
+        else:
+            approve_st = "pending"
+
+        if total > 0 and verified_or_merged == total:
+            sprint_st = "done"
+        elif any_failed:
+            sprint_st = "fail"
+        elif in_flight or approve_st == "done":
+            sprint_st = "active"
+        else:
+            sprint_st = "pending"
+
+        if total > 0 and verified_or_merged == total:
+            dod_st = "done"
+        elif dod_gates and not dod_gates[0].passed:
+            dod_st = "fail"
+        elif dod_gates:
+            dod_st = "active"
+        else:
+            dod_st = "pending"
+
+        if total > 0 and merged == total:
+            merge_st = "done"
+        elif merged > 0 or active.status == RunStatus.INTEGRATING:
+            merge_st = "active"
+        else:
+            merge_st = "pending"
+
+        report_st = "done" if active.status == RunStatus.COMPLETED else "pending"
+
+        stages = [
+            ("PLAN", plan_st),
+            ("DoR", dor_st),
+            ("APPROVE", approve_st),
+            ("SPRINT", sprint_st),
+            ("DoD", dod_st),
+            ("MERGE", merge_st),
+            ("DONE", report_st),
+        ]
+
+        # Smooth overall pipeline percentage
+        if active.status == RunStatus.COMPLETED:
+            pct = 100
+        else:
+            score = 0.0
+            if plan_st == "done":
+                score += 12.0
+            if dor_st == "done":
+                score += 15.0
+            if approve_st == "done":
+                score += 13.0
+            if total > 0:
+                score += 30.0 * (verified_or_merged / total)
+                score += 25.0 * (merged / total)
+            pct = min(99, int(score))
+        return pct, stages
+
+    def _render_live_board(self) -> None:
+        """Render the active inspection tab (`overview`, `stories`, `gates`, `events`, `report`)."""
+        board = self.query_one("#live-board", Static)
+        tab_bar = self.query_one("#tab-bar")
+        active = self._active_run()
+        if active is None:
+            tab_bar.display = False
+            board.update("")
+            return
+        tab_bar.display = True
+
+        if self.active_tab == "stories":
+            board.update(self._build_stories_tab(active))
+        elif self.active_tab == "gates":
+            board.update(self._build_gates_tab(active))
+        elif self.active_tab == "events":
+            board.update(self._build_events_tab(active))
+        elif self.active_tab == "report":
+            md = render_report(
+                run=active,
+                stories=self.active_stories,
+                tasks=self.active_tasks,
+                gate_runs=self.active_gates,
+            )
+            board.update(Markdown(md))
+        else:
+            board.update(self._build_overview_tab(active))
+
+        self._update_action_bar(active)
+
+    def _update_action_bar(self, active: RunRecord | None) -> None:
+        bar = self.query_one("#action-bar", Horizontal)
+        if active is None or self.active_tab != "overview":
+            self._action_context = ("", None)
+            bar.display = False
+            return
+
+        escalated = next(
+            (t for t in self.active_tasks if t.status == TaskStatus.ESCALATED),
+            None,
+        )
+        ready_tasks = [t for t in self.active_tasks if t.status == TaskStatus.READY]
+        if active.status == RunStatus.AWAITING_APPROVAL:
+            new_ctx: tuple[str, str | None] = ("approval", active.id)
+        elif escalated is not None:
+            new_ctx = ("escalated", escalated.id)
+        elif active.status == RunStatus.RUNNING and ready_tasks:
+            new_ctx = ("ready", ",".join(t.id for t in ready_tasks))
+        else:
+            new_ctx = ("", None)
+
+        if new_ctx == self._action_context:
+            return
+        self._action_context = new_ctx
+        kind, ref_id = new_ctx
+        label = self.query_one("#action-label", Static)
+        btn_approve = self.query_one("#act-approve", Static)
+        btn_reject = self.query_one("#act-reject", Static)
+        btn_run_t3 = self.query_one("#act-run-t3", Static)
+        btn_grant = self.query_one("#act-grant-retries", Static)
+        btn_manual = self.query_one("#act-manual-fix", Static)
+        btn_abort = self.query_one("#act-abort", Static)
+
+        if kind == "approval":
+            label.update("Action:")
+            btn_approve.display = True
+            btn_reject.display = True
+            btn_run_t3.display = False
+            btn_grant.display = False
+            btn_manual.display = False
+            btn_abort.display = False
+            bar.display = True
+        elif kind == "ready" and ref_id is not None:
+            label.update(f"{ref_id} ready:")
+            btn_approve.display = False
+            btn_reject.display = False
+            btn_run_t3.display = True
+            btn_grant.display = False
+            btn_manual.display = False
+            btn_abort.display = False
+            bar.display = True
+        elif kind == "escalated" and ref_id is not None:
+            label.update(f"{ref_id} escalated:")
+            btn_approve.display = False
+            btn_reject.display = False
+            btn_run_t3.display = False
+            btn_grant.display = True
+            btn_manual.display = True
+            btn_abort.display = True
+            bar.display = True
+        else:
+            bar.display = False
+
+    @staticmethod
+    def _model_icon(model_name: str | None) -> str:
+        if not model_name:
+            return "◈"
+        low = model_name.lower()
+        if "gemini" in low:
+            return "✦"
+        if "claude" in low:
+            return "◆"
+        if any(k in low for k in ("gpt", "codex", "o1", "o3", "o4")):
+            return "◎"
+        return "◈"
+
+    @staticmethod
+    def _shimmer_text(label: str, frame: int) -> Text:
+        """Render an active stage label with a smooth, even purple-to-white shimmer sweep."""
+        dots = "." * ((frame // 4) % 3 + 1)
+        full = f"{label}{dots}"
+        # Keep sweep length constant (independent of dot count) so the wave never jumps
+        base_len = len(label) + 3
+        span = base_len + 8
+        peak = (frame % span) - 3
+        txt = Text()
+        for i, ch in enumerate(full):
+            dist = abs(i - peak)
+            if dist == 0:
+                style = "#f4f4f5"
+            elif dist == 1:
+                style = "#ddd6fe"
+            elif dist == 2:
+                style = "#a78bfa"
+            elif dist == 3:
+                style = _BRAND_PURPLE
+            else:
+                style = "#71717a"
+            txt.append(ch, style=style)
+        return txt
+
+    @staticmethod
+    def _format_elapsed(
+        start: datetime | None,
+        end: datetime | None = None,
+    ) -> str:
+        if start is None:
+            return "—"
+        if end is None:
+            now = datetime.now(UTC) if start.tzinfo is not None else datetime.now()
+            end = now
+        secs = max(0, int((end - start).total_seconds()))
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem = divmod(secs, 60)
+        if mins < 60:
+            return f"{mins}m {rem:02d}s"
+        hrs, mins = divmod(mins, 60)
+        return f"{hrs}h {mins:02d}m"
+
+    def _stage_seconds(self, active: RunRecord) -> dict[str, int | None]:
+        """Estimate per-stage duration in seconds from gates, events, and task timestamps."""
+        events_asc = list(reversed(self.active_events))
+
+        def _first_ts(types: tuple[str, ...]) -> datetime | None:
+            for ev in events_asc:
+                if ev.event_type in types and ev.created_at is not None:
+                    return ev.created_at
+            return None
+
+        def _last_ts(types: tuple[str, ...]) -> datetime | None:
+            for ev in self.active_events:
+                if ev.event_type in types and ev.created_at is not None:
+                    return ev.created_at
+            return None
+
+        def _diff_secs(start: datetime | None, end: datetime | None) -> int | None:
+            if start is None:
+                return None
+            if end is None:
+                end = datetime.now(UTC) if start.tzinfo is not None else datetime.now()
+            return max(0, int((end - start).total_seconds()))
+
+        dor_ms = sum(g.duration_ms for g in self.active_gates if g.gate_type == GateType.DOR)
+        dod_ms = sum(g.duration_ms for g in self.active_gates if g.gate_type == GateType.DOD)
+        int_ms = sum(g.duration_ms for g in self.active_gates if g.gate_type == GateType.INTEGRATION)
+
+        t_plan = _first_ts(("plan_submitted",)) or active.created_at
+        t_dor = _first_ts(("dor_passed", "dor_failed", "dor_evaluated"))
+        t_approve = _first_ts(("run_approved", "dor_approved"))
+        t_claim = _first_ts(("task_claimed",))
+        t_merge = _last_ts(("task_merged",))
+        t_done = _last_ts(("run_completed",)) or (
+            active.updated_at if self._is_completed_run(active) else None
+        )
+
+        # Sprint duration: sum of task durations or claim→merge span
+        task_secs = 0
+        for t in self.active_tasks:
+            if t.started_at is not None:
+                end_t = None if t.status == TaskStatus.IN_PROGRESS else t.updated_at
+                d = _diff_secs(t.started_at, end_t)
+                if d is not None:
+                    task_secs += d
+        sprint_secs: int | None
+        if task_secs > 0:
+            sprint_secs = task_secs
+        elif t_claim is not None:
+            sprint_secs = _diff_secs(t_claim, t_merge)
+        elif dod_ms > 0:
+            sprint_secs = max(1, round(dod_ms / 1000))
+        else:
+            sprint_secs = None
+
+        return {
+            "PLAN": _diff_secs(active.created_at, t_plan) if t_plan else 0,
+            "DoR": max(1, round(dor_ms / 1000)) if dor_ms > 0 else _diff_secs(t_plan, t_dor),
+            "APPROVE": _diff_secs(t_dor or t_plan, t_approve),
+            "SPRINT": sprint_secs,
+            "DoD": max(1, round(dod_ms / 1000)) if dod_ms > 0 else None,
+            "MERGE": max(1, round(int_ms / 1000)) if int_ms > 0 else _diff_secs(t_merge, t_done),
+            "DONE": _diff_secs(t_merge or active.created_at, t_done),
+        }
+
+    def _build_overview_tab(self, active: RunRecord) -> RenderableType:
+        pct, stages = self._pipeline_stages(active)
+        run_heading = active.title or active.id
+        stage_secs = self._stage_seconds(active)
+
+        stage_copy: dict[str, tuple[str, str, str, str]] = {
+            "PLAN": ("Plan", "Planning", "Planned", "Planning failed"),
+            "DoR": ("Check DoR", "Checking DoR", "Checked DoR", "DoR check failed"),
+            "APPROVE": ("Approve", "Awaiting approval", "Approved", "Approval aborted"),
+            "SPRINT": ("Run sprint", "Running sprint", "Built sprint", "Sprint failed"),
+            "DoD": ("Verify DoD", "Verifying DoD", "Verified DoD", "DoD verification failed"),
+            "MERGE": ("Merge", "Merging", "Merged", "Merge failed"),
+            "DONE": ("Complete", "Completing", "Completed", "Run failed"),
+        }
+
+        # Determine current activity stage label for the title row
+        current_stage_lbl = "Completed" if active.status == RunStatus.COMPLETED else "Pending"
+        current_stage_style = "#a6e3a1" if active.status == RunStatus.COMPLETED else "#71717a"
+        for key, st in stages:
+            _, active_lbl, _, fail_lbl = stage_copy.get(key, (key, key, key, f"{key} failed"))
+            if st == "fail":
+                current_stage_lbl = fail_lbl
+                current_stage_style = "#f38ba8"
+                break
+            if st == "active":
+                dots = "." * ((self._shimmer_frame // 2) % 3 + 1)
+                current_stage_lbl = f"{active_lbl}{dots}"
+                current_stage_style = "#c4b5fd"
+                break
+
+        # 1. Clean typographic title row: title + percentage + current activity stage
+        header_txt = Text()
+        header_txt.append(run_heading, style="bold #f4f4f5")
+        header_txt.append("  ·  ", style="#52525b")
+        header_txt.append(f"{pct}%", style=f"bold {_BRAND_PURPLE}")
+        header_txt.append("  ·  ", style="#52525b")
+        header_txt.append(current_stage_lbl, style=current_stage_style)
+
+        # 2. Vertical Activity list (shimmer present-continuous → ✓ past tense + seconds)
+        run_elapsed = self._format_elapsed(
+            active.created_at,
+            active.updated_at if self._is_completed_run(active) else None,
+        )
+        activity_hdr = Text()
+        activity_hdr.append("Activity", style="bold #71717a")
+        activity_hdr.append("  ·  ", style="#3f3f46")
+        activity_hdr.append(
+            run_elapsed,
+            style="#a1a1aa" if not self._is_completed_run(active) else "#52525b",
+        )
+        pipeline_lines: list[RenderableType] = [activity_hdr]
+        col_w = 24
+        for key, st in stages:
+            pending_lbl, active_lbl, done_lbl, fail_lbl = stage_copy.get(
+                key, (key, f"{key}", key, f"{key} failed")
+            )
+            secs = stage_secs.get(key)
+            sec_str = f"{secs}s" if secs is not None else ""
+            line = Text()
+            if st == "done":
+                line.append("  ✓ ", style="#a6e3a1")
+                line.append(done_lbl.ljust(col_w), style="#d4d4d8")
+                if sec_str:
+                    line.append(sec_str, style="#52525b")
+            elif st == "active":
+                line.append("  ✦ ", style=f"bold {_BRAND_PURPLE}")
+                shimmer = self._shimmer_text(active_lbl, self._shimmer_frame)
+                line.append_text(shimmer)
+                pad = max(1, col_w - len(shimmer.plain))
+                if sec_str:
+                    line.append(" " * pad + sec_str, style="#a1a1aa")
+            elif st == "fail":
+                line.append("  ✗ ", style="bold #f38ba8")
+                line.append(fail_lbl.ljust(col_w), style="bold #f38ba8")
+                if sec_str:
+                    line.append(sec_str, style="#52525b")
+            else:
+                line.append("  · ", style="#3f3f46")
+                line.append(pending_lbl, style="#52525b")
+            pipeline_lines.append(line)
+
+        rail_tbl = Group(*pipeline_lines)
+
+        # 3. Clean borderless TASKS list — task heading + indented agent/model/platform/status sub-line
+        gate_ms_by_task: dict[str, int] = {}
+        for g in self.active_gates:
+            if g.task_id:
+                gate_ms_by_task[g.task_id] = gate_ms_by_task.get(g.task_id, 0) + g.duration_ms
+
+        task_blocks: list[RenderableType] = [Text("Tasks", style="bold #71717a")]
+        for idx_t, task in enumerate(self.active_tasks):
+            if task.status == TaskStatus.MERGED:
+                glyph, color, state_label = "✓", "#a6e3a1", "merged"
+            elif task.status == TaskStatus.VERIFIED:
+                glyph, color, state_label = "✓", _BRAND_PURPLE, "verified"
+            elif task.status == TaskStatus.IN_PROGRESS:
+                glyph, color, state_label = "●", "#c4b5fd", "working"
+            elif task.status == TaskStatus.READY:
+                glyph, color, state_label = "◐", "#c4b5fd", "ready"
+            elif task.status in (TaskStatus.ESCALATED, TaskStatus.FAILED):
+                glyph, color, state_label = "!", "#f38ba8", task.status.value
+            else:
+                glyph, color, state_label = "○", "#52525b", task.status.value
+
+            # Elapsed duration (live while working, final when completed, gate fallback for older runs)
+            if task.started_at is not None:
+                end_ts = None if task.status == TaskStatus.IN_PROGRESS else task.updated_at
+                elapsed_str = self._format_elapsed(task.started_at, end_ts)
+            elif task.id in gate_ms_by_task:
+                elapsed_str = f"{max(1, round(gate_ms_by_task[task.id] / 1000))}s"
+            else:
+                elapsed_str = "—"
+
+            # Row 1: Full-width task heading + right-aligned elapsed & state
+            row_tbl = Table.grid(expand=True)
+            row_tbl.add_column(ratio=1, justify="left", no_wrap=True)
+            row_tbl.add_column(justify="right", no_wrap=True)
+
+            t_left = Text()
+            t_left.append(f"{glyph} ", style=color)
+            t_left.append(f"{task.id} ", style="bold #e4e4e7")
+            t_left.append(task.title, style="#f4f4f5")
+
+            t_right = Text()
+            t_right.append(
+                f"{elapsed_str}   ",
+                style="bold #e4e4e7" if task.status == TaskStatus.IN_PROGRESS else "#71717a",
+            )
+            t_right.append(
+                state_label,
+                style=color if task.status != TaskStatus.PENDING else "#71717a",
+            )
+            row_tbl.add_row(t_left, t_right)
+            task_blocks.append(row_tbl)
+
+            # Row 2: Indented agent/model + platform + live single-line status update
+            agent_name = task.claimed_by
+            model_name = task.model_name
+            platform = task.platform
+            if agent_name and not model_name and ":" in agent_name:
+                agent_name, model_name = agent_name.split(":", 1)
+            if not platform and agent_name:
+                platform = "t3-code" if "t3" in agent_name.lower() else agent_name
+
+            sub = Text(no_wrap=True, overflow="ellipsis")
+            sub.append("  ╰ ", style="#3f3f46")
+            if model_name or agent_name:
+                icon = self._model_icon(model_name)
+                primary_label = model_name or f"@{agent_name}"
+                sub.append(f"{icon} {primary_label}", style=_BRAND_PURPLE)
+                if platform:
+                    sub.append(f" · {platform}", style="#71717a")
+            else:
+                sub.append("unassigned", style="#52525b")
+
+            status_msg = task.status_message.strip()
+            if not status_msg:
+                if task.status == TaskStatus.MERGED:
+                    status_msg = "Verified in Docker & merged to integration"
+                elif task.status == TaskStatus.VERIFIED:
+                    status_msg = "Passed DoD & holdout checks"
+                elif task.status == TaskStatus.IN_PROGRESS:
+                    status_msg = "Working in isolated git worktree..."
+                elif task.status == TaskStatus.READY:
+                    status_msg = "Waiting for agent to claim"
+            if status_msg:
+                sub.append("   ", style="#52525b")
+                sub.append(
+                    status_msg,
+                    style="#e4e4e7" if task.status == TaskStatus.IN_PROGRESS else "#a1a1aa",
+                )
+
+            task_blocks.append(sub)
+            if idx_t < len(self.active_tasks) - 1:
+                task_blocks.append(Text(""))
+
+        return Group(
+            header_txt,
+            Rule(style="#8b5cf6"),
+            rail_tbl,
+            Rule(style="#8b5cf6"),
+            *task_blocks,
+        )
+
+    def _build_stories_tab(self, active: RunRecord) -> RenderableType:
+        del active
+        blocks: list[RenderableType] = []
+        if not self.active_stories:
+            return Text("No user stories recorded for this run.", style="#52525b")
+
+        for idx, story in enumerate(self.active_stories):
+            s_hdr = Text()
+            s_hdr.append(f"{story.id}  ", style=f"bold {_BRAND_PURPLE}")
+            s_hdr.append(story.title, style="bold #f4f4f5")
+            blocks.append(s_hdr)
+            blocks.append(Padding(Text(story.story_text, style="#a1a1aa"), (0, 0, 1, 4)))
+
+            if story.acceptance_criteria:
+                tbl = Table(
+                    box=box.ROUNDED,
+                    border_style="#8b5cf6",
+                    header_style="bold #c4b5fd",
+                    show_lines=True,
+                    pad_edge=True,
+                    padding=(0, 1),
+                    expand=True,
+                )
+                tbl.add_column("AC", width=8, no_wrap=True, style="bold #a6e3a1")
+                tbl.add_column("Given", ratio=1, style="#d4d4d8")
+                tbl.add_column("When", ratio=1, style="#d4d4d8")
+                tbl.add_column("Then", ratio=1, style="#f4f4f5")
+                for ac in story.acceptance_criteria:
+                    tbl.add_row(f"✓ {ac.id}", ac.given, ac.when, ac.then)
+                blocks.append(tbl)
+            if idx < len(self.active_stories) - 1:
+                blocks.append(Rule(style="#7c3aed"))
+
+        return Group(*blocks)
+
+    @staticmethod
+    def _fmt_ms(ms: int) -> str:
+        if ms < 1000:
+            return f"{ms}ms"
+        return f"{ms / 1000:.1f}s"
+
+    @staticmethod
+    def _extract_failure_lines(trace: str) -> list[str]:
+        summary_lines: list[str] = []
+        useful = [
+            ln.strip()
+            for ln in trace.splitlines()
+            if ln.strip()
+            and not set(ln.strip()) <= {"=", "-", "^", "."}
+            and not ln.strip().startswith("===")
+            and not ln.strip().startswith("Traceback (most recent call last)")
+        ]
+        for ln in useful:
+            if ln.startswith(("FAIL:", "ERROR:", "FAILED ")):
+                summary_lines.append(ln)
+        for ln in useful:
+            if (
+                "Error:" in ln
+                or ln.startswith(("E ", "AssertionError"))
+                or "Exception:" in ln
+            ) and ln not in summary_lines:
+                summary_lines.append(ln)
+        return (summary_lines or useful[-3:])[:4]
+
+    @staticmethod
+    def _check_statement(name: str, command: str) -> str:
+        """Return a concise human-readable DoR/DoD statement for a check."""
+        statements = {
+            "dag_validation": "Task DAG is acyclic with valid dependencies",
+            "holdouts_present": "Hidden holdout tests exist for verification",
+            "baseline_test": "Baseline repo tests pass inside Docker before work starts",
+            "test": "Repository test suite passes inside Docker",
+            "holdout": "Hidden :ro holdout acceptance tests pass inside Docker",
+            "lint": "Linter checks pass with zero errors",
+            "typecheck": "Static type checks pass",
+            "build": "Project builds cleanly",
+        }
+        return statements.get(name, command.strip() if command.strip() else name.replace("_", " "))
+
+    @staticmethod
+    def _format_check_command(command: str) -> str:
+        cmd = command.strip()
+        if not cmd or cmd == "validate_dag":
+            return ""
+        if cmd.startswith("ls ") and "/holdouts" in cmd:
+            return "ls .machina/runs/<id>/holdouts"
+        return cmd
+
+    def _build_gates_tab(self, active: RunRecord) -> RenderableType:
+        del active
+        blocks: list[RenderableType] = []
+        if not self.active_gates:
+            return Text("No verification gates recorded yet.", style="#52525b")
+
+        dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
+        dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
+        int_gates = [g for g in self.active_gates if g.gate_type == GateType.INTEGRATION]
+
+        def _render_section(title: str, gates: list[GateRunRecord]) -> None:
+            passed_cnt = sum(1 for g in gates if g.passed)
+            sec_hdr = Text()
+            sec_hdr.append(title, style="bold #e4e4e7")
+            if gates:
+                sec_hdr.append("  ·  ", style="#52525b")
+                sec_hdr.append(f"{passed_cnt}/{len(gates)} passed", style="#71717a")
+            blocks.append(sec_hdr)
+
+            if not gates:
+                blocks.append(Padding(Text("none yet", style="#52525b"), (0, 0, 1, 2)))
+                return
+
+            tbl = Table(
+                box=box.ROUNDED,
+                border_style="#8b5cf6",
+                header_style="bold #c4b5fd",
+                show_lines=True,
+                pad_edge=True,
+                padding=(0, 1),
+                expand=True,
+            )
+            tbl.add_column("Target", width=10, no_wrap=True, style="bold #e4e4e7")
+            tbl.add_column("Status", width=10, no_wrap=True)
+            tbl.add_column("Checks & Criteria", ratio=1)
+            tbl.add_column("Time", width=8, justify="right", no_wrap=True, style="#71717a")
+
+            for g in gates:
+                glyph = "✓" if g.passed else "✗"
+                g_style = "#a6e3a1" if g.passed else "#f38ba8"
+                target = g.task_id if g.task_id else "Baseline"
+                status_txt = Text(f"{glyph} {'passed' if g.passed else 'failed'}", style=g_style)
+
+                checks_txt = Text()
+                for i, chk in enumerate(g.checks):
+                    if i > 0:
+                        checks_txt.append("\n")
+                    c_glyph = "✓" if chk.passed else "✗"
+                    c_style = "#a6e3a1" if chk.passed else "#f38ba8"
+                    chk_label = chk.name.replace("_", " ")
+                    checks_txt.append(f"{c_glyph} ", style=c_style)
+                    checks_txt.append(
+                        f"{chk_label}",
+                        style="#d4d4d8" if chk.passed else "bold #f4f4f5",
+                    )
+                    checks_txt.append(f"  {self._fmt_ms(chk.duration_ms)}", style="#52525b")
+                    if not chk.passed:
+                        checks_txt.append(f"  (exit {chk.exit_code})", style="#f38ba8")
+                    stmt = self._check_statement(chk.name, chk.command)
+                    if stmt:
+                        checks_txt.append(f"\n  {stmt}", style="#a1a1aa")
+                    cmd_str = self._format_check_command(chk.command)
+                    if cmd_str and cmd_str != stmt:
+                        checks_txt.append(f"\n  $ {cmd_str}", style="#71717a")
+
+                if g.scope_warnings:
+                    if checks_txt.plain:
+                        checks_txt.append("\n")
+                    checks_txt.append(
+                        f"! scope: {', '.join(g.scope_warnings)}",
+                        style="#f59e0b",
+                    )
+
+                if not g.passed and g.sanitized_trace:
+                    for ln in self._extract_failure_lines(g.sanitized_trace):
+                        checks_txt.append(f"\n╰ {ln[:100]}", style="#f38ba8")
+
+                tbl.add_row(target, status_txt, checks_txt, self._fmt_ms(g.duration_ms))
+
+            blocks.append(tbl)
+            blocks.append(Text(""))
+
+        _render_section("Definition of Ready", dor_gates)
+        _render_section("Definition of Done", dod_gates)
+        if int_gates:
+            _render_section("Integration", int_gates)
+        return Group(*blocks)
+
+    @staticmethod
+    def _summarize_event_payload(payload: dict[str, Any]) -> str:
+        if not payload:
+            return ""
+        if payload.get("message"):
+            return str(payload["message"])[:70]
+        if "merged_sha" in payload:
+            return f"commit {str(payload['merged_sha'])[:7]}"
+        if "ready_tasks" in payload and isinstance(payload["ready_tasks"], list):
+            return f"ready: {', '.join(str(t) for t in payload['ready_tasks'])}"
+        if "branch_name" in payload:
+            return ""
+        if "branch" in payload:
+            return str(payload["branch"]).split("/")[-1]
+        if "profile" in payload and "task_count" in payload:
+            cnt = payload["task_count"]
+            noun = "task" if cnt == 1 else "tasks"
+            return f"{payload['profile']} · {cnt} {noun}"
+        if "report_path" in payload:
+            pr = payload.get("pr_url")
+            return f"PR {pr}" if pr else "report saved"
+        if "attempt" in payload:
+            warns = payload.get("scope_warnings") or []
+            base = f"attempt {payload['attempt']}"
+            if warns:
+                base += f" · {len(warns)} scope warn"
+            return base
+        if "passed" in payload:
+            return "passed" if payload["passed"] else "failed"
+        if "approved" in payload:
+            return "approved" if payload["approved"] else "rejected"
+        if "reason" in payload:
+            return str(payload["reason"])[:70]
+        if "gate_id" in payload:
+            return str(payload["gate_id"])
+        parts = [f"{k}={v}" for k, v in list(payload.items())[:2] if v is not None]
+        return " · ".join(parts)[:70]
+
+    @staticmethod
+    def _format_event_label(event_type: str) -> str:
+        label = event_type.replace("_", " ").capitalize()
+        for raw, fixed in (
+            ("Dor ", "DoR "),
+            ("Dod ", "DoD "),
+            (" dor ", " DoR "),
+            (" dod ", " DoD "),
+            (" ac ", " AC "),
+        ):
+            label = label.replace(raw, fixed)
+        return label
+
+    def _build_events_tab(self, active: RunRecord) -> RenderableType:
+        del active
+        if not self.active_events:
+            return Text("No events recorded yet.", style="#52525b")
+
+        tbl = Table(
+            box=box.ROUNDED,
+            border_style="#8b5cf6",
+            header_style="bold #c4b5fd",
+            show_lines=False,
+            pad_edge=True,
+            padding=(0, 1),
+            expand=True,
+        )
+        tbl.add_column("Time", width=9, no_wrap=True, style="#71717a")
+        tbl.add_column("Task", width=6, no_wrap=True)
+        tbl.add_column("Event", width=20, no_wrap=True, style="#e4e4e7")
+        tbl.add_column("Details", ratio=1, style="#a1a1aa")
+
+        for ev in self.active_events[:20]:
+            ts = ev.created_at.strftime("%H:%M:%S") if getattr(ev, "created_at", None) else "--:--:--"
+            label = self._format_event_label(ev.event_type)
+            note = self._summarize_event_payload(ev.payload or {})
+            task_txt = (
+                Text(ev.task_id, style=f"bold {_BRAND_PURPLE}")
+                if ev.task_id
+                else Text("—", style="#3f3f46")
+            )
+            tbl.add_row(ts, task_txt, label, note or "—")
+
+        return tbl
+
+    async def _refresh_state(self) -> None:
+        def _probe_docker() -> str | None:
+            try:
+                return DockerRunner(DockerConfig()).ensure_available()
+            except DockerUnavailableError:
+                return None
+
+        self.docker_version = await asyncio.to_thread(_probe_docker)
+
+        try:
+            async def _load(s: MachinaStore) -> None:
+                self.runs = await s.list_runs(limit=20)
+                active = self._active_run()
+                if active is not None:
+                    self.active_stories = await s.list_stories(active.id)
+                    self.active_tasks = await s.list_tasks(active.id)
+                    self.active_gates = await s.list_gate_runs(active.id)
+                    self.active_events = await s.list_events(active.id, limit=25)
+                else:
+                    self.active_stories = []
+                    self.active_tasks = []
+                    self.active_gates = []
+                    self.active_events = []
+
+            await self._with_store(_load)
+            self.pg_online = True
+        except (psycopg.Error, OSError, RuntimeError):
+            self.pg_online = False
+            self.runs = []
+            self.active_stories = []
+            self.active_tasks = []
+            self.active_gates = []
+            self.active_events = []
+
+        self._update_sidebar()
+        self._render_live_board()
+
+    def _show(self, content: Text | str) -> None:
+        self.query_one("#command-log", Static).update(content)
+        self.query_one("#stream", VerticalScroll).scroll_end(animate=False)
+
+    def action_clear_log(self) -> None:
+        self._show("")
+
+    async def action_cycle_run(self) -> None:
+        if len(self.runs) > 1:
+            ongoing, completed = self._partition_runs()
+            ordered_ids = [r.id for r in (*ongoing, *completed)]
+            idx = ordered_ids.index(self.active_run_id) if self.active_run_id in ordered_ids else 0
+            self.active_run_id = ordered_ids[(idx + 1) % len(ordered_ids)]
+            await self._refresh_state()
+
+    def _build_handoff_prompt(self, profile: RunProfile, intent: str) -> str:
+        return (
+            f"Use the registered `machina` MCP server to execute a `{profile.value}` run "
+            f"in `{self.repo_path}`.\n\n"
+            f"Request: {intent}\n\n"
+            "Follow all Machina stages strictly:\n"
+            "1. Call `machina_submit_plan` with user stories, Given/When/Then ACs, contract, "
+            "task DAG, and hidden holdout tests.\n"
+            "2. Check `machina_get_dor_status` and pause for approval if awaiting sign-off.\n"
+            "3. For each ready task: `machina_claim_task`, stream concise progress via "
+            "`machina_report_status`, implement inside the isolated worktree, verify with "
+            "`machina_verify_task`, and merge with `machina_merge_task`."
+        )
+
+    def _show_handoff(self, profile: RunProfile, intent: str) -> None:
+        prompt_text = self._build_handoff_prompt(profile, intent)
+        self._pending_handoff = (profile, intent, prompt_text)
+        self._set_guided_profile(None)
+        self.query_one("#handoff-title", Static).update(
+            f"Ready prompt · {profile.value} · {self.repo_path.name}"
+        )
+        self.query_one("#handoff-prompt", Static).update(prompt_text)
+        self.query_one("#handoff-box", Vertical).display = True
+
+    def _hide_handoff(self) -> None:
+        self._pending_handoff = None
+        self.query_one("#handoff-box", Vertical).display = False
+
+    async def _handle_handoff_action(
+        self,
+        widget_id: str,
+        *,
+        repo_override: str | None = None,
+        title_override: str | None = None,
+    ) -> None:
+        if widget_id == "ho-cancel":
+            self._hide_handoff()
+            return
+        if self._pending_handoff is None:
+            return
+        profile, intent, prompt_text = self._pending_handoff
+
+        if widget_id == "ho-copy":
+            pbcopy = shutil.which("pbcopy")
+            if pbcopy:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [pbcopy],
+                    input=prompt_text.encode("utf-8"),
+                    check=False,
+                )
+                self._show(Text("✓ Copied ready prompt to clipboard.", style="#a6e3a1"))
+            else:
+                self._show(Text("pbcopy not available — copy the prompt above.", style="#f38ba8"))
+            return
+
+        if widget_id == "ho-send-t3":
+            prov = self.query_one("#ho-provider", Input).value.strip()
+            model = self.query_one("#ho-model", Input).value.strip()
+            repo = repo_override or str(self.repo_path)
+            title = title_override or f"[{profile.value}] {intent[:48]}"
+            sending = Text()
+            sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
+            sending.append("Sending to T3 Code...", style="bold #c4b5fd")
+            self._show(sending)
+
+            try:
+                if self._injected_t3_launcher is not None:
+                    thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
+                else:
+                    t3_bin = shutil.which("t3")
+                    if not t3_bin:
+                        raise FileNotFoundError(
+                            "`t3` CLI not found on PATH — use Copy and paste into T3 Code."
+                        )
+                    cmd = [t3_bin, "thread", "start", "--title", title]
+                    if prov and model:
+                        cmd.extend(["--provider", prov, "--model", model])
+                    cmd.extend(["--json", repo, prompt_text])
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=30,
+                    )
+                    if proc.returncode != 0:
+                        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+                        raise RuntimeError(detail)
+                    raw_out = proc.stdout.strip()
+                    thread_id = raw_out
+                    try:
+                        parsed = json.loads(raw_out)
+                        thread_id = str(
+                            parsed.get("threadId")
+                            or parsed.get("id")
+                            or parsed.get("thread", {}).get("id")
+                            or raw_out
+                        )
+                    except json.JSONDecodeError:
+                        pass
+
+                self._hide_handoff()
+                ok = Text()
+                ok.append("✓ ", style="#a6e3a1")
+                ok.append("Started in T3 Code", style="bold #f4f4f5")
+                if thread_id:
+                    ok.append(f" ({thread_id})", style=_BRAND_PURPLE)
+                ok.append("\n  Live progress will appear under ONGOING automatically.", style="#71717a")
+                self._show(ok)
+            except Exception as exc:  # noqa: BLE001
+                err = Text()
+                err.append("✗ Could not launch T3 Code thread: ", style="bold #f38ba8")
+                err.append(f"{exc}\n", style="#f38ba8")
+                err.append(
+                    "  Enter Provider & Model above, or click Copy and pick your model in T3 Code.",
+                    style="#71717a",
+                )
+                self._show(err)
+
+    async def _start_guided_run(self, profile: RunProfile, intent: str) -> None:
+        if self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"):
+            await self._start_llm_run(profile, intent)
+            return
+        self._show_handoff(profile, intent)
+
+    async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
+        if self._planning_in_progress:
+            return
+        self._planning_in_progress = True
+        self._set_guided_profile(None)
+        self.query_one("#guided-bar", Horizontal).display = False
+
+        status = Text()
+        status.append("✦ ", style=f"bold {_BRAND_PURPLE}")
+        status.append(f"Planning {profile.value}: ", style="bold #c4b5fd")
+        status.append(f"{intent}\n", style="#e4e4e7")
+        status.append("  Generating stories, ACs, task DAG, holdouts & running DoR...", style="#71717a")
+        self._show(status)
+
+        try:
+            model = os.environ.get("MACHINA_LLM_MODEL", "local-model")
+            planner = self._injected_planner or LLMPlanner(model=model)
+            bundle = await planner.generate_plan(
+                repo_path=self.repo_path,
+                profile=profile,
+                intent=intent,
+            )
+
+            async def _submit(s: MachinaStore) -> dict[str, Any]:
+                return await MachinaEngine(s).submit_plan(
+                    repo_path=self.repo_path,
+                    profile=profile,
+                    intent=intent,
+                    stories=bundle.stories,
+                    contract=bundle.contract,
+                    tasks=bundle.tasks,
+                    holdouts=bundle.holdouts,
+                    run_dor=True,
+                )
+
+            res = await self._with_store(_submit)
+            new_run_id = str(res["run_id"])
+            self.active_run_id = new_run_id
+            self.active_tab = "overview"
+            await self._refresh_state()
+            done_txt = Text()
+            done_txt.append("✓ ", style="#a6e3a1")
+            done_txt.append(f"Started {new_run_id} ", style="bold #f4f4f5")
+            done_txt.append(f"({res.get('status', 'awaiting_approval')})", style=_BRAND_PURPLE)
+            self._show(done_txt)
+        except Exception as exc:  # noqa: BLE001
+            err = Text()
+            err.append("✗ Could not start run: ", style="bold #f38ba8")
+            err.append(f"{exc}\n", style="#f38ba8")
+            err.append(
+                "  Set MACHINA_LLM_BASE_URL and MACHINA_LLM_MODEL (or use T3 Code MCP).",
+                style="#71717a",
+            )
+            self._show(err)
+        finally:
+            self._planning_in_progress = False
+            self.query_one("#guided-bar", Horizontal).display = True
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id in ("ho-provider", "ho-model"):
+            await self._handle_handoff_action("ho-send-t3")
+            return
+        raw = event.value.strip()
+        if self._slash_matches and raw.startswith("/") and " " not in raw:
+            cmd, _, needs_args = self._slash_matches[self._slash_idx]
+            self._hide_slash_menu()
+            if needs_args and raw != cmd:
+                event.input.value = f"{cmd} "
+                event.input.cursor_position = len(event.input.value)
+                return
+            event.input.value = ""
+            await self._handle_slash_command(cmd)
+            return
+        self._hide_slash_menu()
+        event.input.value = ""
+        if not raw:
+            return
+        if raw.startswith("/"):
+            await self._handle_slash_command(raw)
+        elif self._selected_profile is not None:
+            await self._start_guided_run(self._selected_profile, raw)
+        else:
+            # Default gently: highlight Feature and prompt user to pick type or re-submit
+            self._set_guided_profile(RunProfile.FEATURE)
+            event.input.value = raw
+            event.input.cursor_position = len(raw)
+            msg = Text()
+            msg.append("▶ ", style=_BRAND_PURPLE)
+            msg.append("Pick ", style="#a1a1aa")
+            msg.append("Feature", style="bold #c4b5fd")
+            msg.append(", ", style="#71717a")
+            msg.append("Bugfix", style="bold #c4b5fd")
+            msg.append(", or ", style="#71717a")
+            msg.append("Optimize", style="bold #c4b5fd")
+            msg.append(" above, then press Enter to start.", style="#a1a1aa")
+            self._show(msg)
+
+    async def _handle_slash_command(self, raw: str) -> None:
+        parts = raw.split()
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        if cmd in ("/quit", "/exit", "/q"):
+            self.exit()
+            return
+
+        if cmd == "/clear":
+            self._show("")
+            return
+
+        if cmd == "/new":
+            self._set_guided_profile(RunProfile.FEATURE)
+            self._show(
+                Text("Select Feature, Bugfix, or Optimize above and describe what to build.", style="#c4b5fd")
+            )
+            return
+
+        if cmd in ("/overview", "/status"):
+            await self._refresh_state()
+            self.action_set_tab("overview")
+            self._show("")
+            return
+
+        if cmd in ("/stories", "/ac", "/acs"):
+            await self._refresh_state()
+            self.action_set_tab("stories")
+            self._show("")
+            return
+
+        if cmd in ("/gates", "/dor", "/dod"):
+            await self._refresh_state()
+            self.action_set_tab("gates")
+            self._show("")
+            return
+
+        if cmd == "/events":
+            await self._refresh_state()
+            self.action_set_tab("events")
+            self._show("")
+            return
+
+        if cmd == "/report":
+            await self._refresh_state()
+            self.action_set_tab("report")
+            self._show("")
+            return
+
+        if cmd == "/help":
+            txt = Text()
+            for name, desc, _ in self._SLASH_COMMANDS:
+                txt.append(f"{name:<14}", style=_BRAND_PURPLE)
+                txt.append(f"{desc}\n", style="#bac2de")
+            self._show(txt)
+            return
+
+        if cmd == "/runs":
+            await self._refresh_state()
+            txt = Text()
+            if not self.runs:
+                txt.append("No runs recorded yet.", style="#7f849c")
+            else:
+                ongoing, completed = self._partition_runs()
+                active = self._active_run()
+                for heading, group in (("ONGOING", ongoing), ("COMPLETED", completed)):
+                    if not group:
+                        continue
+                    txt.append(f"{heading} ({len(group)})\n", style="bold #71717a")
+                    for r in group:
+                        mark = "▶ " if active and r.id == active.id else "  "
+                        label = r.title or r.id
+                        txt.append(mark, style=_BRAND_PURPLE)
+                        txt.append(f"{label:<28} ", style="#cdd6f4")
+                        txt.append(f"{r.id:<14} ", style="#52525b")
+                        txt.append(f"{r.profile.value:<9}", style=_BRAND_PURPLE)
+                        txt.append(f" {r.status.value}\n", style="#7f849c")
+                    txt.append("\n")
+            self._show(txt)
+            return
+
+        if cmd == "/use" and args:
+            target_id = args[0]
+            if any(r.id == target_id for r in self.runs):
+                self.active_run_id = target_id
+                await self._refresh_state()
+                self._show(Text(f"Active run: {target_id}", style=_BRAND_PURPLE))
+                return
+            self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
+            return
+
+        if cmd == "/approve":
+            target_id = args[0] if args else (self._active_run().id if self._active_run() else "")
+            if not target_id:
+                self._show(Text("No run selected to approve.", style="#f38ba8"))
+                return
+            try:
+                async def _approve(s: MachinaStore) -> dict[str, Any]:
+                    return await MachinaEngine(s).approve_run(target_id, approved=True)
+
+                res = await self._with_store(_approve)
+                await self._refresh_state()
+                run_name = next(
+                    (r.title for r in self.runs if r.id == target_id and r.title),
+                    target_id,
+                )
+                ready = ", ".join(str(t) for t in (res.get("ready_tasks") or [])) or "none"
+                self._show(
+                    Text(
+                        f"✓ Approved {run_name} · {res['status']} (ready: {ready})",
+                        style="#a6e3a1",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._show(Text(f"Approve failed: {exc}", style="#f38ba8"))
+            return
+
+        if cmd == "/resume" and len(args) >= 2:
+            active = self._active_run()
+            if not active:
+                self._show(Text("No active run.", style="#f38ba8"))
+                return
+            task_id, action = args[0], args[1]
+            try:
+                async def _resume(s: MachinaStore) -> dict[str, Any]:
+                    return await MachinaEngine(s).resume_escalated_task(
+                        active.id, task_id, action=action
+                    )
+
+                res = await self._with_store(_resume)
+                await self._refresh_state()
+                self._show(Text(f"✓ Resumed {task_id} · {res['status']}", style="#a6e3a1"))
+            except Exception as exc:  # noqa: BLE001
+                self._show(Text(f"Resume failed: {exc}", style="#f38ba8"))
+            return
+
+        if cmd == "/doctor":
+            await self._refresh_state()
+            txt = Text()
+            txt.append(f"git      : {shutil.which('git') or 'MISSING'}\n", style="#bac2de")
+            txt.append(f"gh       : {shutil.which('gh') or 'MISSING'}\n", style="#bac2de")
+            txt.append(
+                f"Docker   : {self.docker_version or 'UNAVAILABLE'}\n",
+                style="#a6e3a1" if self.docker_version else "#f38ba8",
+            )
+            txt.append(
+                f"Postgres : {get_database_url() if self.pg_online else 'UNAVAILABLE'}\n",
+                style="#a6e3a1" if self.pg_online else "#f38ba8",
+            )
+            self._show(txt)
+            return
+
+        if cmd == "/init":
+            cfg = detect_repo_config(self.repo_path)
+            saved = save_config(self.repo_path, cfg)
+            self._show(Text(f"Initialized {saved} ({cfg.docker.image})", style="#a6e3a1"))
+            return
+
+        self._show(Text(f"Unknown command: {cmd}. Type /help.", style="#f38ba8"))
+
+
+def run_tui(repo_path: Path | None = None) -> None:
+    """Launch the interactive Machina TUI."""
+    MachinaTUI(repo_path=repo_path).run()

@@ -1,0 +1,75 @@
+"""Tests for Git worktree isolation, warn-only scope guard, and branch merging."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from machina.sandbox.worktree import MergeConflictError, WorktreeManager
+
+
+def _init_fixture_repo(repo_path: Path) -> str:
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@machina.local"], cwd=repo_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Machina Test"], cwd=repo_path, check=True)
+    (repo_path / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    (repo_path / "README.md").write_text("# Fixture\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_path, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repo_path, check=True, capture_output=True)
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_path, check=True, capture_output=True, text=True
+    )
+    return proc.stdout.strip()
+
+
+def test_worktree_lifecycle_and_scope_warnings(tmp_path: Path) -> None:
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+
+    integration = mgr.ensure_integration_branch("run-1", base_commit)
+    assert integration == "machina/run-1/integration"
+
+    branch, wt = mgr.create_worktree("run-1", "T1", integration)
+    assert branch == "machina/run-1/task/T1"
+    assert wt.exists()
+    assert (wt / "app.py").exists()
+
+    # Edit an in-scope file and an out-of-scope file
+    (wt / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    (wt / "README.md").write_text("# Updated\n", encoding="utf-8")
+
+    warnings = mgr.check_scope_warnings(wt, integration, allowed_files=["app.py"])
+    assert warnings == ["README.md"]
+
+    assert mgr.commit_all(wt, "feat: update greet")
+    merged_sha = mgr.merge_task_branch("run-1", "T1", branch, integration)
+    assert merged_sha != base_commit
+
+    mgr.remove_worktree(wt, branch_name=branch, delete_branch=True)
+    assert not wt.exists()
+    assert not mgr.branch_exists(branch)
+
+
+def test_merge_conflict_raises_cleanly(tmp_path: Path) -> None:
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+    integration = mgr.ensure_integration_branch("run-2", base_commit)
+
+    b1, wt1 = mgr.create_worktree("run-2", "T1", integration)
+    b2, wt2 = mgr.create_worktree("run-2", "T2", integration)
+
+    (wt1 / "app.py").write_text("def greet():\n    return 'one'\n", encoding="utf-8")
+    mgr.commit_all(wt1, "t1 change")
+    mgr.merge_task_branch("run-2", "T1", b1, integration)
+
+    (wt2 / "app.py").write_text("def greet():\n    return 'two'\n", encoding="utf-8")
+    mgr.commit_all(wt2, "t2 conflicting change")
+
+    with pytest.raises(MergeConflictError) as exc_info:
+        mgr.merge_task_branch("run-2", "T2", b2, integration)
+    assert "app.py" in exc_info.value.conflicting_files
+
+    mgr.remove_worktree(wt1, branch_name=b1, delete_branch=True)
+    mgr.remove_worktree(wt2, branch_name=b2, delete_branch=True)

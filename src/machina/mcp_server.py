@@ -1,0 +1,199 @@
+"""FastMCP server exposing Machina's 8 control-plane tools for T3 Code."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastmcp import FastMCP
+
+from machina.db.store import MachinaStore
+from machina.engine import MachinaEngine
+from machina.models import AcceptanceCriterion, GateType, RunProfile, Story, TaskSpec
+
+mcp = FastMCP("machina")
+
+
+async def _with_engine(fn: Any) -> Any:
+    async with MachinaStore() as store:
+        await store.setup()
+        engine = MachinaEngine(store)
+        return await fn(engine)
+
+
+@mcp.tool()
+async def machina_submit_plan(
+    repo_path: str,
+    profile: str,
+    intent: str,
+    stories: list[dict[str, Any]],
+    contract: str,
+    tasks: list[dict[str, Any]],
+    holdouts: dict[str, str],
+) -> dict[str, Any]:
+    """Create a Machina run, persist artifacts & hidden holdouts outside worktrees, and run DoR."""
+    parsed_profile = RunProfile(profile)
+    parsed_stories = [
+        Story(
+            id=s["id"],
+            run_id="pending",
+            title=s["title"],
+            story_text=s["story_text"],
+            acceptance_criteria=[
+                AcceptanceCriterion.model_validate(ac)
+                for ac in s.get("acceptance_criteria", [])
+            ],
+        )
+        for s in stories
+    ]
+    parsed_tasks = [TaskSpec.model_validate(t) for t in tasks]
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.submit_plan(
+            repo_path=Path(repo_path),
+            profile=parsed_profile,
+            intent=intent,
+            stories=parsed_stories,
+            contract=contract,
+            tasks=parsed_tasks,
+            holdouts=holdouts,
+            run_dor=True,
+        )
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_get_dor_status(run_id: str) -> dict[str, Any]:
+    """Return automated Definition of Ready (DoR) results and whether human approval is pending."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        run = await engine.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        gates = await engine.store.list_gate_runs(run_id)
+        dor_gates = [g for g in gates if g.gate_type == GateType.DOR]
+        latest = dor_gates[0] if dor_gates else None
+        return {
+            "run_id": run.id,
+            "status": run.status.value,
+            "awaiting_approval": run.status.value == "awaiting_approval",
+            "baseline_metrics": run.baseline_metrics,
+            "latest_dor": latest.model_dump(mode="json") if latest else None,
+        }
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_status(run_id: str) -> dict[str, Any]:
+    """Return Task DAG state, unlocked READY tasks, and overall run progress."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        run = await engine.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        tasks = await engine.store.list_tasks(run_id)
+        return {
+            "run": run.model_dump(mode="json"),
+            "ready_tasks": [t.id for t in tasks if t.status.value == "ready"],
+            "tasks": [t.model_dump(mode="json") for t in tasks],
+        }
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_claim_task(
+    run_id: str,
+    task_id: str | None = None,
+    claimed_by: str = "t3-mcp",
+    model_name: str | None = None,
+    platform: str = "t3-code",
+) -> dict[str, Any]:
+    """Claim a READY task, create its isolated git worktree, and return its brief (never holdouts)."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.claim_task(
+            run_id,
+            task_id=task_id,
+            claimed_by=claimed_by,
+            model_name=model_name,
+            platform=platform,
+        )
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_report_status(
+    run_id: str,
+    task_id: str,
+    message: str,
+) -> dict[str, Any]:
+    """Stream a concise one-line status update for the active task to the Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.update_task_status(run_id, task_id, message)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_verify_task(run_id: str, task_id: str) -> dict[str, Any]:
+    """Run the Docker-only DoD gate for a claimed task; returns pass/fail and sanitized trace."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.verify_task(run_id, task_id)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_merge_task(run_id: str, task_id: str) -> dict[str, Any]:
+    """Merge a VERIFIED task into the topological merge queue and unlock downstream tasks."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.merge_task(run_id, task_id)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_get_trace(run_id: str, task_id: str) -> dict[str, Any]:
+    """Fetch the latest gate output, sanitized failure trace, and scope warnings for a task."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        gate = await engine.store.get_latest_gate_run(run_id, task_id=task_id)
+        if gate is None:
+            return {"run_id": run_id, "task_id": task_id, "gate": None}
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "gate_id": gate.id,
+            "passed": gate.passed,
+            "scope_warnings": gate.scope_warnings,
+            "sanitized_trace": gate.sanitized_trace,
+            "duration_ms": gate.duration_ms,
+        }
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_release_task(
+    run_id: str,
+    task_id: str,
+    reason: str = "released by agent",
+) -> dict[str, Any]:
+    """Cleanly release a claimed task back to READY."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.release_task(run_id, task_id, reason=reason)
+
+    return await _with_engine(_run)
+
+
+def run_mcp_server() -> None:
+    """Start the FastMCP stdio server for T3 Code."""
+    mcp.run()

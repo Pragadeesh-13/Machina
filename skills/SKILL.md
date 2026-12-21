@@ -1,0 +1,31 @@
+---
+name: machina
+description: Thin T3 Code playbook for running Machina's deterministic Agile Software Factory via MCP.
+---
+
+# Machina Playbook (T3 Code)
+
+Machina enforces deterministic software-engineering gates in code (LangGraph + PostgreSQL + isolated Git worktrees + Docker-only holdout verification). Follow this two-session protocol to preserve **No Self-Grading**:
+
+## 1. Planner Session (Authoring Stories, DAG & Hidden Holdouts)
+1. Inspect the target repository structure, conventions, and existing tests.
+2. Draft:
+   - **User Stories** (`As a <role>, I want <X>, so that <Y>`)
+   - **Acceptance Criteria** (`Given / When / Then`)
+   - **Interface Contract** (types, signatures, API/error contracts)
+   - **Task DAG** (minimal tasks with `depends_on` and `allowed_files`)
+   - **Hidden Holdout Tests** (compiled 1-to-1 from ACs)
+3. Call `machina_submit_plan(repo_path, profile, intent, stories, contract, tasks, holdouts)`.
+4. Check `machina_get_dor_status(run_id)`.
+5. Ask the human to review and approve with `machina approve <run-id>`.
+
+## 2. Coder Session (Fresh Session / Subagent — Zero Holdout Visibility)
+1. **NEVER** read, list, or inspect `.machina/runs/<id>/holdouts/`.
+2. Call `machina_status(run_id)` to see unlocked `READY` tasks.
+3. Call `machina_claim_task(run_id, task_id?)`. Machina creates an isolated git worktree and returns your brief, interface contract, AC summary, and `worktree_path`.
+4. Implement the task **strictly inside `worktree_path`**, keeping edits aligned with `allowed_files`.
+5. Call `machina_verify_task(run_id, task_id)` to run the Docker DoD gate (lint, typecheck, unit tests, and read-only `:ro` holdouts).
+   - If verification fails, inspect the returned `sanitized_trace` (or call `machina_get_trace`), fix the root cause, and re-verify.
+   - Never claim completion until `machina_verify_task` returns `passed: true`.
+6. Call `machina_merge_task(run_id, task_id)` to land your verified branch into the topological merge queue and unlock downstream tasks.
+7. If blocked or handing off, call `machina_release_task(run_id, task_id, reason)`.

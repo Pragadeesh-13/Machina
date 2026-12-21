@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: machina-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${MACHINA_PG_USER:-machina}
+      POSTGRES_PASSWORD: ${MACHINA_PG_PASSWORD:-machina}
+      POSTGRES_DB: ${MACHINA_PG_DB:-machina}
+    ports:
+      - "${MACHINA_PG_PORT:-5432}:5432"
+    volumes:
+      - machina_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MACHINA_PG_USER:-machina} -d ${MACHINA_PG_DB:-machina}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  machina_pgdata:

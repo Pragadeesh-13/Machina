@@ -1,0 +1,481 @@
+"""Machina CLI (Typer + Rich)."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Annotated
+
+import psycopg
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from machina import __version__
+from machina.config import (
+    config_path,
+    detect_repo_config,
+    load_config,
+    save_config,
+)
+from machina.db.store import MachinaStore, get_database_url
+from machina.engine import MachinaEngine
+from machina.mcp_server import run_mcp_server
+from machina.models import RunProfile
+from machina.reports import render_report, write_report
+from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
+from machina.tui import run_tui
+from machina.workers.autonomous import AutonomousWorker, run_autonomous_sprint
+from machina.workers.planner import LLMPlanner
+
+app = typer.Typer(
+    name="machina",
+    help="Local-first, deterministic Software Factory Control Plane.",
+)
+console = Console()
+
+
+@app.callback(invoke_without_command=True)
+def main(ctx: typer.Context) -> None:
+    """Launch the interactive Machina TUI when invoked with no subcommand."""
+    if ctx.invoked_subcommand is None:
+        run_tui()
+
+
+@app.command()
+def tui(
+    repo_path: Annotated[
+        Path,
+        typer.Argument(help="Target repository path (defaults to current directory)."),
+    ] = Path("."),
+    watch: Annotated[
+        bool,
+        typer.Option("--watch", "-w", help="Auto-reload the TUI whenever Machina source files change."),
+    ] = False,
+) -> None:
+    """Launch the interactive purple & black Machina Terminal UI."""
+    if watch:
+        from watchfiles import watch as watch_dir
+
+        src_dir = Path(__file__).resolve().parent
+        cmd = [sys.executable, "-m", "machina.cli", "tui", str(repo_path.resolve())]
+        proc = subprocess.Popen(cmd)
+        try:
+            for _changes in watch_dir(src_dir):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                proc = subprocess.Popen(cmd)
+        except KeyboardInterrupt:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+        return
+    run_tui(repo_path=repo_path)
+
+
+@app.command()
+def version() -> None:
+    """Print the installed Machina version."""
+    console.print(f"machina {__version__}")
+
+
+@app.command()
+def init(
+    repo_path: Annotated[
+        Path,
+        typer.Argument(
+            help="Target Git repository path (defaults to current directory).",
+        ),
+    ] = Path("."),
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            "-f",
+            help="Overwrite an existing `.machina/config.yaml`.",
+        ),
+    ] = False,
+) -> None:
+    """Inspect a target repository and generate `.machina/config.yaml`."""
+    resolved = repo_path.resolve()
+    target = config_path(resolved)
+    if target.exists() and not force:
+        console.print(
+            f"[yellow]Config already exists at {target}. Use --force to overwrite.[/yellow]"
+        )
+        raise typer.Exit(code=1)
+
+    cfg = detect_repo_config(resolved)
+    saved = save_config(resolved, cfg)
+    console.print(f"[green]Initialized Machina config:[/green] {saved}")
+    console.print(f"  Docker image : {cfg.docker.image}")
+    console.print(f"  Base branch  : {cfg.defaults.base_branch}")
+    console.print(f"  Test command : {cfg.gates.test}")
+    console.print(f"  Holdout cmd  : {cfg.gates.holdout}")
+
+
+@app.command("db-init")
+def db_init(
+    database_url: Annotated[
+        str | None,
+        typer.Option(
+            "--database-url",
+            help="Override MACHINA_DATABASE_URL.",
+        ),
+    ] = None,
+) -> None:
+    """Initialize Machina relational tables and LangGraph checkpoint tables in PostgreSQL."""
+
+    async def _run() -> None:
+        async with MachinaStore(database_url=database_url) as store:
+            await store.setup()
+
+    try:
+        asyncio.run(_run())
+    except (psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Failed to initialize PostgreSQL schema:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]PostgreSQL schema & LangGraph checkpointer initialized[/green] "
+        f"({database_url or get_database_url()})"
+    )
+
+
+@app.command()
+def doctor(
+    repo_path: Annotated[
+        Path,
+        typer.Argument(
+            help="Target repository to validate.",
+        ),
+    ] = Path("."),
+) -> None:
+    """Verify local Machina prerequisites (Docker, PostgreSQL, git, gh, repo config)."""
+    table = Table(title="Machina Environment Check")
+    table.add_column("Check", style="bold")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    git_bin = shutil.which("git")
+    table.add_row("git", "[green]OK[/green]" if git_bin else "[red]MISSING[/red]", git_bin or "")
+
+    gh_bin = shutil.which("gh")
+    table.add_row(
+        "gh CLI",
+        "[green]OK[/green]" if gh_bin else "[yellow]MISSING[/yellow]",
+        gh_bin or "Install GitHub CLI for automatic PR creation",
+    )
+
+    resolved = repo_path.resolve()
+    try:
+        cfg = load_config(resolved)
+        table.add_row(
+            ".machina/config.yaml",
+            "[green]OK[/green]",
+            f"image={cfg.docker.image}, network={cfg.docker.network}",
+        )
+        docker_cfg = cfg.docker
+    except FileNotFoundError:
+        table.add_row(
+            ".machina/config.yaml",
+            "[yellow]NOT FOUND[/yellow]",
+            "Run `machina init` in target repo",
+        )
+        docker_cfg = detect_repo_config(resolved).docker
+
+    try:
+        server_version = DockerRunner(docker_cfg).ensure_available()
+        table.add_row("Docker daemon", "[green]OK[/green]", f"Server {server_version}")
+    except DockerUnavailableError as exc:
+        table.add_row("Docker daemon", "[red]UNAVAILABLE[/red]", str(exc))
+
+    async def _check_pg() -> None:
+        async with await psycopg.AsyncConnection.connect(
+            get_database_url(), connect_timeout=3
+        ) as conn:
+            await conn.execute("SELECT 1")
+
+    try:
+        asyncio.run(_check_pg())
+        table.add_row("PostgreSQL", "[green]OK[/green]", get_database_url())
+    except (psycopg.Error, OSError, RuntimeError) as exc:
+        table.add_row("PostgreSQL", "[red]UNAVAILABLE[/red]", str(exc))
+
+    console.print(table)
+
+
+@app.command()
+def plan(
+    profile: Annotated[
+        RunProfile,
+        typer.Option("--type", "-t", help="Run profile: feature, bugfix, or optimize."),
+    ] = RunProfile.FEATURE,
+    spec: Annotated[
+        str,
+        typer.Option("--spec", "-s", help="Spec text or path to a markdown/text spec file."),
+    ] = "",
+    repo_path: Annotated[
+        Path,
+        typer.Option("--repo", help="Target Git repository path."),
+    ] = Path("."),
+    model: Annotated[
+        str,
+        typer.Option("--model", "-m", help="OpenAI-compatible model name for autonomous planning."),
+    ] = "local-model",
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible API base URL (e.g. LM Studio)."),
+    ] = None,
+) -> None:
+    """Generate Stories, ACs, Contract, Task DAG, and Holdouts via an OpenAI-compatible LLM."""
+    if not spec:
+        console.print("[red]Provide --spec with a feature/bug/optimization description or file.[/red]")
+        raise typer.Exit(code=1)
+
+    spec_path = Path(spec)
+    intent = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else spec
+
+    async def _run() -> dict[str, object]:
+        planner = LLMPlanner(model=model, base_url=base_url)
+        bundle = await planner.generate_plan(
+            repo_path=repo_path.resolve(),
+            profile=profile,
+            intent=intent,
+        )
+        async with MachinaStore() as store:
+            await store.setup()
+            engine = MachinaEngine(store)
+            return await engine.submit_plan(
+                repo_path=repo_path.resolve(),
+                profile=profile,
+                intent=intent,
+                stories=bundle.stories,
+                contract=bundle.contract,
+                tasks=bundle.tasks,
+                holdouts=bundle.holdouts,
+                run_dor=True,
+            )
+
+    res = asyncio.run(_run())
+    console.print(f"[green]Plan submitted:[/green] run_id={res['run_id']} status={res['status']}")
+
+
+@app.command()
+def dor(
+    run_id: Annotated[str, typer.Argument(help="Run ID to evaluate Definition of Ready for.")],
+) -> None:
+    """Run automated Definition of Ready (DoR) checks in Docker."""
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            engine = MachinaEngine(store)
+            return await engine.run_dor(run_id)
+
+    res = asyncio.run(_run())
+    if res.get("dor_passed"):
+        console.print(
+            f"[green]DoR PASSED[/green] for {run_id}. Approve with `machina approve {run_id}`."
+        )
+    else:
+        console.print(f"[red]DoR FAILED[/red] for {run_id}:\n{res.get('dor_trace', '')}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def approve(
+    run_id: Annotated[str, typer.Argument(help="Run ID waiting at DoR human approval.")],
+    reject: Annotated[
+        bool,
+        typer.Option("--reject", help="Reject the plan instead of approving."),
+    ] = False,
+) -> None:
+    """Resume the `dor_human_approval` LangGraph interrupt and unlock root tasks."""
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            engine = MachinaEngine(store)
+            return await engine.approve_run(run_id, approved=not reject)
+
+    res = asyncio.run(_run())
+    console.print(
+        f"[green]Run {run_id}[/green] -> status={res['status']} ready_tasks={res['ready_tasks']}"
+    )
+
+
+@app.command()
+def resume(
+    run_id: Annotated[str, typer.Argument(help="Run ID.")],
+    task_id: Annotated[str, typer.Argument(help="Escalated Task ID.")],
+    action: Annotated[
+        str,
+        typer.Option("--action", "-a", help="grant_retries | manual_fix | abort"),
+    ] = "manual_fix",
+    extra_retries: Annotated[
+        int,
+        typer.Option("--extra-retries", help="Extra retries when action=grant_retries."),
+    ] = 2,
+) -> None:
+    """Resolve a human-escalation interrupt for a task."""
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            engine = MachinaEngine(store)
+            return await engine.resume_escalated_task(
+                run_id, task_id, action=action, extra_retries=extra_retries
+            )
+
+    res = asyncio.run(_run())
+    console.print(
+        f"[green]Resumed {run_id}/{task_id}[/green] action={action} status={res['status']}"
+    )
+
+
+@app.command("run")
+def run_autonomous(
+    run_id: Annotated[str, typer.Argument(help="Approved Run ID to execute.")],
+    autonomous: Annotated[
+        bool,
+        typer.Option("--autonomous", help="Execute unlocked tasks with the autonomous LLM worker."),
+    ] = True,
+    model: Annotated[
+        str,
+        typer.Option("--model", "-m", help="OpenAI-compatible model name."),
+    ] = "local-model",
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible API base URL."),
+    ] = None,
+) -> None:
+    """Execute unlocked tasks unattended via the OpenAI-compatible autonomous worker loop."""
+    if not autonomous:
+        console.print("[yellow]Interactive mode runs via `machina mcp` inside T3 Code.[/yellow]")
+        raise typer.Exit(code=0)
+
+    async def _run() -> dict[str, object]:
+        worker = AutonomousWorker(model=model, base_url=base_url)
+        async with MachinaStore() as store:
+            engine = MachinaEngine(store)
+            return await run_autonomous_sprint(engine, run_id, worker)
+
+    res = asyncio.run(_run())
+    console.print(
+        f"[green]Autonomous sprint finished[/green] run={run_id} status={res['status']} "
+        f"pass@1={res['pass_at_1']:.2f} pass@k={res['pass_at_k']:.2f}"
+    )
+
+
+@app.command()
+def report(
+    run_id: Annotated[str, typer.Argument(help="Run ID to generate report for.")],
+    write: Annotated[
+        bool,
+        typer.Option("--write", "-w", help="Write report to `.machina/runs/<id>/report.md`."),
+    ] = False,
+) -> None:
+    """Print or write the AC Traceability & Telemetry Report (`report.md`)."""
+
+    async def _fetch() -> tuple[str, Path | None]:
+        async with MachinaStore() as store:
+            run = await store.get_run(run_id)
+            if run is None:
+                raise ValueError(f"Run not found: {run_id}")
+            stories = await store.list_stories(run_id)
+            tasks = await store.list_tasks(run_id)
+            gates = await store.list_gate_runs(run_id)
+            md = render_report(run=run, stories=stories, tasks=tasks, gate_runs=gates)
+            out_path = (
+                write_report(
+                    repo_path=Path(run.repo_path),
+                    run=run,
+                    stories=stories,
+                    tasks=tasks,
+                    gate_runs=gates,
+                )
+                if write
+                else None
+            )
+            return md, out_path
+
+    md, out_path = asyncio.run(_fetch())
+    console.print(md)
+    if out_path:
+        console.print(f"[green]Report written to[/green] {out_path}")
+
+
+@app.command()
+def status(
+    run_id: Annotated[
+        str | None,
+        typer.Argument(help="Optional Run ID to inspect."),
+    ] = None,
+) -> None:
+    """Show Machina runs or inspect a specific run's Task DAG."""
+
+    async def _fetch() -> None:
+        async with MachinaStore() as store:
+            if run_id is None:
+                runs = await store.list_runs()
+                table = Table(title="Machina Runs")
+                table.add_column("Run ID", style="bold")
+                table.add_column("Profile")
+                table.add_column("Status")
+                table.add_column("Branch")
+                table.add_column("PR")
+                for run in runs:
+                    table.add_row(
+                        run.id,
+                        run.profile.value,
+                        run.status.value,
+                        run.integration_branch,
+                        run.pr_url or "-",
+                    )
+                console.print(table)
+                return
+
+            run = await store.get_run(run_id)
+            if run is None:
+                console.print(f"[red]Run not found:[/red] {run_id}")
+                raise typer.Exit(code=1)
+
+            tasks = await store.list_tasks(run_id)
+            table = Table(title=f"Run {run.id} ({run.profile.value}) — {run.status.value}")
+            table.add_column("Task ID", style="bold")
+            table.add_column("Title")
+            table.add_column("Depends On")
+            table.add_column("Status")
+            table.add_column("Attempts")
+            for task in tasks:
+                table.add_row(
+                    task.id,
+                    task.title,
+                    ", ".join(task.depends_on) or "-",
+                    task.status.value,
+                    f"{task.attempts}/{task.max_retries}",
+                )
+            console.print(table)
+
+    try:
+        asyncio.run(_fetch())
+    except typer.Exit:
+        raise
+    except (psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Could not read Machina status from PostgreSQL:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def mcp() -> None:
+    """Start the stdio FastMCP server for T3 Code."""
+    run_mcp_server()
+
+
+if __name__ == "__main__":
+    app()

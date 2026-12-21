@@ -19,6 +19,7 @@ build/
 
 # Machina runtime state
 .machina/
+Test_Projects/
 
 # OS & Editors
 .DS_Store

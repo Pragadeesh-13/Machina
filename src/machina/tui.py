@@ -3518,14 +3518,19 @@ class MachinaTUI(App[None]):
     async def _refresh_state(self, force: bool = False) -> None:
         def _probe_docker() -> str | None:
             try:
-                return DockerRunner(DockerConfig()).ensure_available(force_refresh=force)
+                runner = DockerRunner(DockerConfig())
+                if force:
+                    return runner.ensure_available(force_refresh=True)
+                return runner.ensure_available()
             except DockerUnavailableError:
                 return None
 
         db_url = get_database_url()
 
         def _probe_postgres() -> bool:
-            return probe_postgres_ready(db_url, force_refresh=force)
+            if force:
+                return probe_postgres_ready(db_url, force_refresh=True)
+            return probe_postgres_ready(db_url)
 
         self.docker_version = await asyncio.to_thread(_probe_docker)
 
@@ -3846,17 +3851,27 @@ class MachinaTUI(App[None]):
             else f"[plan] {session.intent[:48]}"
         )
         repo = session.repo_path
-        existing_thread_id = session.t3_thread_id or (
-            self._review_t3_thread_id
-            if self._review_draft_id in (None, session.draft_id)
-            else None
+        session_repo = Path(repo) if repo else self.repo_path
+        persisted = load_planning_session(session_repo, session.draft_id)
+        existing_thread_id = (
+            session.t3_thread_id
+            or (persisted.t3_thread_id if persisted is not None else None)
+            or (
+                self._review_t3_thread_id
+                if self._review_draft_id in (None, session.draft_id)
+                else None
+            )
         )
         try:
             if self._injected_t3_launcher is not None:
                 thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
             else:
-                prov = self.query_one("#ho-provider", Input).value.strip()
-                model = self.query_one("#ho-model", Input).value.strip()
+                try:
+                    prov = self.query_one("#ho-provider", Input).value.strip()
+                    model = self.query_one("#ho-model", Input).value.strip()
+                except Exception:  # noqa: BLE001
+                    prov = self._t3_provider.strip()
+                    model = self._t3_model.strip()
                 thought_level = "low" if prov.startswith("antigravity") else None
                 result = await asyncio.to_thread(
                     dispatch_t3_prompt,
@@ -3874,10 +3889,12 @@ class MachinaTUI(App[None]):
                 thread_id = result.thread_id
 
             if thread_id:
-                self._review_t3_thread_id = str(thread_id)
-                latest = load_planning_session(self.repo_path, session.draft_id) or session
-                latest.t3_thread_id = str(thread_id)
-                save_planning_session(self.repo_path, latest)
+                resolved_id = str(thread_id)
+                self._review_t3_thread_id = resolved_id
+                session.t3_thread_id = resolved_id
+                latest = load_planning_session(session_repo, session.draft_id) or session
+                latest.t3_thread_id = resolved_id
+                save_planning_session(session_repo, latest)
             self._sync_planning_session()
         except Exception as exc:  # noqa: BLE001
             self._show(

@@ -415,6 +415,14 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         app._injected_t3_launcher = _fake_t3
         await pilot.press("enter")
         await pilot.pause()
+        assert app._review_active is True
+        assert app._review_stage == "dor"
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app._review_stage == "dod"
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app._review_active is False
         assert app.query_one("#handoff-box").display is True
         assert "machina_submit_plan" in str(app.query_one("#handoff-prompt", Static).render())
 
@@ -547,6 +555,12 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         prompt.value = "Match the mockup"
         await pilot.press("enter")
         await pilot.pause()
+        assert app._review_active is True
+        assert app._attached_images == [img1.resolve()]
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
 
         assert app.query_one("#handoff-box").display is True
         handoff_text = str(app.query_one("#handoff-prompt", Static).render())
@@ -668,6 +682,10 @@ async def test_tui_photo_attachments_hardening(
         prompt.value = "Match screenshot"
         await pilot.press("enter")
         await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
         handoff_text = str(app.query_one("#handoff-prompt", Static).render())
         assert f"Attached images:\n- {bracket_img.resolve()}" in handoff_text
         assert app._attached_images == []
@@ -699,6 +717,10 @@ async def test_tui_photo_attachments_hardening(
         prompt.value = "Fix layout for banner.png"
         await pilot.press("enter")
         await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
         assert app._pending_handoff is not None
         assert "Fix layout for banner.png" in app._pending_handoff[2]
 
@@ -708,6 +730,10 @@ async def test_tui_photo_attachments_hardening(
         await pilot.pause()
         prompt.value = "Fix bug in src/logo.png"
         await pilot.press("enter")
+        await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        await pilot.click("#act-confirm-review")
         await pilot.pause()
         assert app._pending_handoff is not None
         assert "Fix bug in src/logo.png" in app._pending_handoff[2]
@@ -2210,3 +2236,97 @@ def test_gates_tab_retry_history_labels_order_and_signoff() -> None:
     c2.print(single_app._build_gates_tab(run))
     single_out = c2.export_text()
     assert "Attempt 1" not in single_out
+
+
+@pytest.mark.asyncio
+async def test_tui_planning_review_loop_propose_confirm_and_cancel() -> None:
+    from rich.console import Console
+
+    store = InMemoryStore()
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        def _board_text() -> str:
+            c = Console(width=110, record=True)
+            c.print(app.query_one("#live-board", Static).content)
+            return c.export_text()
+
+        # Works even when there are no existing runs in the DB
+        assert app._active_run() is None
+        prompt = app.query_one("#prompt-input", Input)
+        await pilot.click("#prof-bugfix")
+        await pilot.pause()
+        prompt.value = "Fix crash on empty config"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app._review_active is True
+        assert app._review_stage == "dor"
+        assert app.query_one("#tab-bar").display is False
+        assert app.query_one("#action-bar").display is True
+        assert app.query_one("#act-propose-change").display is True
+        assert app.query_one("#act-confirm-review").display is True
+        assert app.query_one("#act-cancel-review").display is True
+        assert app.query_one("#act-approve").display is False
+        assert "DoR review:" in str(app.query_one("#action-label", Static).render())
+
+        dor_v1 = _board_text()
+        assert "Planning Review · Step 1 of 2" in dor_v1
+        assert "Definition of Ready" in dor_v1
+        assert "v1" in dor_v1
+        assert "Fix crash on empty config" in dor_v1
+
+        # Propose Change focuses prompt, shows instruction, and bumps DoR to v2
+        await pilot.click("#act-propose-change")
+        await pilot.pause()
+        assert app._review_proposing_change is True
+        assert "DoR" in prompt.placeholder
+        assert "Type your requested change below" in _board_text()
+
+        prompt.value = "add security review before start"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._review_proposing_change is False
+        assert app._review_dor is not None and app._review_dor.version == 2
+        assert "Updated Definition of Ready to v2" in str(
+            app.query_one("#command-log", Static).render()
+        )
+        dor_v2 = _board_text()
+        assert "v2" in dor_v2
+        assert "Revision history" in dor_v2
+        assert "Security review before start" in dor_v2
+
+        # Confirm DoR -> transitions to DoD Step 2 of 2
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app._review_stage == "dod"
+        assert app._review_dor.confirmed is True
+        assert "DoD review:" in str(app.query_one("#action-label", Static).render())
+        dod_v1 = _board_text()
+        assert "Planning Review · Step 2 of 2" in dod_v1
+        assert "Definition of Done" in dod_v1
+
+        # Confirm DoD -> exits review and shows handoff prompt with confirmed docs
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app._review_active is False
+        assert app.query_one("#handoff-box").display is True
+        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
+        assert "Definition of Ready (v2):" in handoff_text
+        assert "Security review before start" in handoff_text
+        assert "Definition of Done (v1):" in handoff_text
+
+        # Escape cancels an active planning review cleanly
+        await pilot.click("#ho-cancel")
+        await pilot.pause()
+        await pilot.click("#prof-optimize")
+        await pilot.pause()
+        prompt.value = "Speed up indexing"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._review_active is True
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._review_active is False
+        assert app.query_one("#action-bar").display is False

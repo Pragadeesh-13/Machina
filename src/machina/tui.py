@@ -685,13 +685,21 @@ class MachinaTUI(App[None]):
         await self._refresh_state()
 
     def _tick_shimmer(self) -> None:
-        if self.active_tab != "overview":
-            return
+        ongoing, _ = self._partition_runs()
+        has_ongoing = bool(ongoing)
         active = self._active_run()
-        if active is None or self._is_completed_run(active):
+        render_overview = (
+            self.active_tab == "overview"
+            and active is not None
+            and not self._is_completed_run(active)
+        )
+        if not has_ongoing and not render_overview:
             return
         self._shimmer_frame += 1
-        self._render_live_board()
+        if has_ongoing:
+            self._update_sidebar()
+        if render_overview:
+            self._render_live_board()
 
     def _click_hits_prompt(self, event: events.MouseEvent) -> bool:
         """Check whether absolute screen coordinates fall anywhere inside `#prompt-box`."""
@@ -1105,12 +1113,28 @@ class MachinaTUI(App[None]):
             self._starting_postgres = False
             await self._refresh_state()
 
+    @staticmethod
+    def _sidebar_profile_style(profile: RunProfile) -> str:
+        """Return the sidebar accent color for a run profile."""
+        if profile == RunProfile.FEATURE:
+            return "#a78bfa"
+        if profile == RunProfile.BUGFIX:
+            return "#fbbf24"
+        if profile == RunProfile.OPTIMIZE:
+            return "#2dd4bf"
+        return "#71717a"
+
     def _update_sidebar(self) -> None:
+        ongoing_glyphs = ("✦", "✧", "⋆", "✧")
+        ongoing_glyph_styles = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
         txt = Text()
-        txt.append("SYSTEM\n", style="bold #71717a")
+        txt.append("SYSTEM\n", style="bold #a78bfa")
         txt.append("● ", style="#a6e3a1" if self.pg_online else "#f38ba8")
         txt.append("Postgres ", style="#e4e4e7")
-        txt.append("online\n" if self.pg_online else "offline\n", style="#71717a")
+        txt.append(
+            "online\n" if self.pg_online else "offline\n",
+            style="#a6e3a1" if self.pg_online else "#f38ba8",
+        )
 
         self._sidebar_start_pg_line = None
         if not self.pg_online:
@@ -1122,14 +1146,17 @@ class MachinaTUI(App[None]):
 
         txt.append("● ", style="#a6e3a1" if self.docker_version else "#f38ba8")
         txt.append("Docker ", style="#e4e4e7")
-        txt.append("online\n" if self.docker_version else "offline\n", style="#71717a")
+        txt.append(
+            "online\n" if self.docker_version else "offline\n",
+            style="#a6e3a1" if self.docker_version else "#f38ba8",
+        )
 
         ongoing, completed = self._partition_runs()
         active = self._active_run()
         self._sidebar_run_lines = []
 
         def _append_group(heading: str, items: list[RunRecord], limit: int) -> None:
-            txt.append(f"\n{heading} ({len(items)})\n", style="bold #71717a")
+            txt.append(f"\n{heading} ({len(items)})\n", style="bold #a78bfa")
             if not items:
                 txt.append("  none\n", style="#52525b")
                 return
@@ -1138,25 +1165,59 @@ class MachinaTUI(App[None]):
                 is_active = (not self._new_run_page) and active is not None and r.id == active.id
                 label = r.title or r.id
                 short_label = (label[:20] + "…") if len(label) > 21 else label
-                if is_active:
+                is_active_stage = r.status in (
+                    RunStatus.RUNNING,
+                    RunStatus.INTEGRATING,
+                    RunStatus.DOR_PENDING,
+                )
+                if r.status == RunStatus.AWAITING_APPROVAL:
+                    txt.append("◆ ", style="#c4b5fd")
+                elif is_active_stage:
+                    glyph = ongoing_glyphs[self._shimmer_frame % len(ongoing_glyphs)]
+                    g_style = ongoing_glyph_styles[self._shimmer_frame % len(ongoing_glyph_styles)]
+                    txt.append(f"{glyph} ", style=g_style)
+                elif r.status == RunStatus.COMPLETED:
+                    txt.append("✓ ", style="#a6e3a1")
+                elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+                    txt.append("✗ ", style="#f38ba8")
+                elif is_active:
                     txt.append("▶ ", style=_BRAND_PURPLE)
-                    txt.append(f"{short_label}\n", style="bold #f4f4f5")
-                    txt.append(f"  {r.profile.value} · {r.status.value}\n", style=_BRAND_PURPLE)
                 else:
                     txt.append("  ", style="#52525b")
-                    txt.append(f"{short_label}\n", style="#a1a1aa")
-                    txt.append(f"  {r.profile.value} · {r.status.value}\n", style="#52525b")
+
+                txt.append(
+                    f"{short_label}\n",
+                    style="bold #f4f4f5" if is_active else "#a1a1aa",
+                )
+                txt.append("  ", style="#52525b")
+                txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
+                txt.append(" · ", style="#52525b")
+                if is_active_stage:
+                    txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
+                elif r.status == RunStatus.AWAITING_APPROVAL:
+                    txt.append(r.status.value, style="#c4b5fd")
+                elif r.status == RunStatus.COMPLETED:
+                    txt.append(r.status.value, style="#a6e3a1")
+                elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+                    txt.append(r.status.value, style="#f38ba8")
+                else:
+                    txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
+                txt.append("\n")
                 self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
 
         _append_group("ONGOING", ongoing, limit=6)
         _append_group("COMPLETED", completed, limit=6)
 
-        txt.append("\nSHORTCUTS\n", style="bold #71717a")
-        txt.append("tab   switch tab\n", style="#71717a")
-        txt.append("^n    switch run\n", style="#71717a")
-        txt.append("^b    toggle sidebar\n", style="#71717a")
-        txt.append("^l    clear output\n", style="#71717a")
-        txt.append("^c    quit\n", style="#71717a")
+        txt.append("\nSHORTCUTS\n", style="bold #a78bfa")
+        for key, desc in (
+            ("tab", "   switch tab"),
+            ("^n", "    switch run"),
+            ("^b", "    toggle sidebar"),
+            ("^l", "    clear output"),
+            ("^c", "    quit"),
+        ):
+            txt.append(key, style="#8b5cf6")
+            txt.append(f"{desc}\n", style="#a1a1aa")
         self.query_one("#sidebar-content", Static).update(txt)
 
     _TAB_ORDER: ClassVar[tuple[str, ...]] = ("overview", "stories", "gates", "events", "report")

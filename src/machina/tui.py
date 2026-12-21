@@ -1951,23 +1951,50 @@ class MachinaTUI(App[None]):
                 states[str(check_name)] = ("done", bool(payload.get("passed", True)))
         return states
 
+    @staticmethod
+    def _sort_gates_oldest_first(gates: list[GateRunRecord]) -> list[GateRunRecord]:
+        """Sort gates chronologically (oldest first) by `created_at` when present; preserve order otherwise."""
+        if not any(g.created_at is not None for g in gates):
+            return list(gates)
+        return [
+            g
+            for _, g in sorted(
+                enumerate(gates),
+                key=lambda item: (
+                    item[1].created_at is not None,
+                    item[1].created_at.timestamp() if item[1].created_at is not None else 0.0,
+                    item[0],
+                ),
+            )
+        ]
+
     def _resolve_ac_proofs(self) -> dict[str, tuple[str, str]]:
         """Map each AC id to `(status, proof_text)` derived from DoD/integration holdout checks."""
-        relevant_gates = [
-            g for g in self.active_gates if g.gate_type in (GateType.DOD, GateType.INTEGRATION)
-        ]
-        if any(g.created_at is not None for g in relevant_gates):
-            relevant_gates = sorted(
-                relevant_gates,
-                key=lambda g: (
-                    g.created_at is not None,
-                    g.created_at.timestamp() if g.created_at is not None else 0.0,
-                ),
-                reverse=True,
-            )
+        dod_by_task: dict[str, list[GateRunRecord]] = {}
+        int_gates: list[GateRunRecord] = []
+        for g in self.active_gates:
+            if g.gate_type == GateType.DOD:
+                dod_by_task.setdefault(g.task_id or "", []).append(g)
+            elif g.gate_type == GateType.INTEGRATION:
+                int_gates.append(g)
 
+        latest_gates: list[GateRunRecord] = []
+        superseded_gates: list[GateRunRecord] = []
+        for task_gates in dod_by_task.values():
+            ordered = self._sort_gates_oldest_first(task_gates)
+            latest_gates.append(ordered[-1])
+            superseded_gates.extend(ordered[:-1])
+        if int_gates:
+            ordered_int = self._sort_gates_oldest_first(int_gates)
+            latest_gates.append(ordered_int[-1])
+            superseded_gates.extend(ordered_int[:-1])
+
+        latest_gates = list(reversed(self._sort_gates_oldest_first(latest_gates)))
         holdout_checks = [
-            chk for g in relevant_gates for chk in g.checks if chk.name == "holdout"
+            chk for g in latest_gates for chk in g.checks if chk.name == "holdout"
+        ]
+        superseded_holdout_checks = [
+            chk for g in superseded_gates for chk in g.checks if chk.name == "holdout"
         ]
 
         dod_live = self._live_check_states(GateType.DOD)
@@ -1980,6 +2007,27 @@ class MachinaTUI(App[None]):
             or (not has_any_check_started and self._is_verifying_now())
         )
 
+        def _match_ac_in_check(chk: CheckResult, pattern: re.Pattern[str]) -> tuple[str, str] | None:
+            lines = (chk.stdout + "\n" + chk.stderr).splitlines()
+            matched_passed: str | None = None
+            matched_failed: str | None = None
+            for raw_ln in lines:
+                ln = raw_ln.strip()
+                if not ln or not pattern.search(ln.lower()):
+                    continue
+                upper = ln.upper()
+                clean_ln = self._humanize_text(ln)
+                if "FAILED" in upper or "ERROR" in upper:
+                    matched_failed = f"Failed — {clean_ln}" if clean_ln else "Failed acceptance check"
+                    break
+                if "PASSED" in upper and matched_passed is None:
+                    matched_passed = f"Verified — {clean_ln}" if clean_ln else "Verified by acceptance check"
+            if matched_failed is not None:
+                return ("failed", matched_failed)
+            if matched_passed is not None:
+                return ("passed", matched_passed)
+            return None
+
         proofs: dict[str, tuple[str, str]] = {}
         for story in self.active_stories:
             for ac in story.acceptance_criteria:
@@ -1987,25 +2035,8 @@ class MachinaTUI(App[None]):
                 resolved: tuple[str, str] | None = None
 
                 for chk in holdout_checks:
-                    lines = (chk.stdout + "\n" + chk.stderr).splitlines()
-                    matched_passed: str | None = None
-                    matched_failed: str | None = None
-                    for raw_ln in lines:
-                        ln = raw_ln.strip()
-                        if not ln or not pattern.search(ln.lower()):
-                            continue
-                        upper = ln.upper()
-                        clean_ln = self._humanize_text(ln)
-                        if "FAILED" in upper or "ERROR" in upper:
-                            matched_failed = f"Failed — {clean_ln}" if clean_ln else "Failed acceptance check"
-                            break
-                        if "PASSED" in upper and matched_passed is None:
-                            matched_passed = f"Verified — {clean_ln}" if clean_ln else "Verified by acceptance check"
-                    if matched_failed is not None:
-                        resolved = ("failed", matched_failed)
-                        break
-                    if matched_passed is not None:
-                        resolved = ("passed", matched_passed)
+                    resolved = _match_ac_in_check(chk, pattern)
+                    if resolved is not None:
                         break
 
                 if resolved is None:
@@ -2038,6 +2069,15 @@ class MachinaTUI(App[None]):
                             )
                     else:
                         resolved = ("pending", "Waiting for verification")
+
+                if resolved[0] == "passed" and superseded_holdout_checks:
+                    previously_failed = any(
+                        (match := _match_ac_in_check(chk, pattern)) is not None
+                        and match[0] == "failed"
+                        for chk in superseded_holdout_checks
+                    )
+                    if previously_failed:
+                        resolved = ("passed", f"{resolved[1]} (previously failed)")
 
                 proofs[ac.id] = resolved
         return proofs
@@ -2256,46 +2296,64 @@ class MachinaTUI(App[None]):
                 if not completed and st is not None and st[0] == "running":
                     blocks.append(Padding(Text("Checking now…", style="#c4b5fd"), (0, 0, 0, 4)))
 
-        def _append_checklist_items(gates: list[GateRunRecord]) -> None:
-            for g in gates:
-                for chk in g.checks:
-                    c_glyph = "✓" if chk.passed else "✗"
+        def _append_checklist_items(gate: GateRunRecord, *, is_previous: bool = False) -> None:
+            for chk in gate.checks:
+                c_glyph = "✓" if chk.passed else "✗"
+                if is_previous:
+                    c_style = "#71717a" if chk.passed else "#f38ba8"
+                    stmt_style = "#71717a"
+                    note_style = "#71717a"
+                else:
                     c_style = "#a6e3a1" if chk.passed else "#f38ba8"
-                    item_line = Text()
-                    item_line.append(f"{c_glyph} ", style=c_style)
-                    item_line.append(
-                        self._gate_plain_statement(chk),
-                        style="#e4e4e7" if chk.passed else "bold #f4f4f5",
+                    stmt_style = "#e4e4e7" if chk.passed else "bold #f4f4f5"
+                    note_style = "#71717a" if chk.passed else "#f38ba8"
+                item_line = Text()
+                item_line.append(f"{c_glyph} ", style=c_style)
+                item_line.append(self._gate_plain_statement(chk), style=stmt_style)
+                blocks.append(Padding(item_line, (0, 0, 0, 2)))
+                note = self._humanize_check_result(chk)
+                if note:
+                    blocks.append(Padding(Text(note, style=note_style), (0, 0, 0, 4)))
+            if gate.scope_warnings:
+                blocks.append(
+                    Padding(
+                        Text(
+                            f"! scope: {', '.join(gate.scope_warnings)}",
+                            style="#71717a" if is_previous else "#f59e0b",
+                        ),
+                        (0, 0, 0, 2),
                     )
-                    blocks.append(Padding(item_line, (0, 0, 0, 2)))
-                    note = self._humanize_check_result(chk)
-                    if note:
+                )
+            if not gate.passed and gate.sanitized_trace:
+                trace_style = "#71717a" if is_previous else "#f38ba8"
+                for ln in self._extract_failure_lines(gate.sanitized_trace):
+                    clean_ln = self._humanize_text(ln)
+                    if clean_ln:
                         blocks.append(
                             Padding(
-                                Text(note, style="#71717a" if chk.passed else "#f38ba8"),
+                                Text(f"╰ {clean_ln[:100]}", style=trace_style),
                                 (0, 0, 0, 4),
                             )
                         )
-                if g.scope_warnings:
-                    blocks.append(
-                        Padding(
-                            Text(
-                                f"! scope: {', '.join(g.scope_warnings)}",
-                                style="#f59e0b",
-                            ),
-                            (0, 0, 0, 2),
-                        )
-                    )
-                if not g.passed and g.sanitized_trace:
-                    for ln in self._extract_failure_lines(g.sanitized_trace):
-                        clean_ln = self._humanize_text(ln)
-                        if clean_ln:
-                            blocks.append(
-                                Padding(
-                                    Text(f"╰ {clean_ln[:100]}", style="#f38ba8"),
-                                    (0, 0, 0, 4),
-                                )
-                            )
+
+        def _append_attempts(gates: list[GateRunRecord]) -> GateRunRecord:
+            ordered = self._sort_gates_oldest_first(gates)
+            total = len(ordered)
+            if total == 1:
+                _append_checklist_items(ordered[0], is_previous=False)
+                return ordered[0]
+            for idx in range(total - 1, -1, -1):
+                attempt_num = idx + 1
+                is_latest = idx == total - 1
+                label = (
+                    f"Attempt {attempt_num} — Latest"
+                    if is_latest
+                    else f"Attempt {attempt_num} — Previous attempt"
+                )
+                label_style = "bold #e4e4e7" if is_latest else "#71717a"
+                blocks.append(Padding(Text(label, style=label_style), (0, 0, 0, 2)))
+                _append_checklist_items(ordered[idx], is_previous=not is_latest)
+            return ordered[-1]
 
         # 1. Definition of Ready checklist document
         blocks.append(Text("Definition of Ready", style="bold #f4f4f5"))
@@ -2321,9 +2379,8 @@ class MachinaTUI(App[None]):
                 dor_signoff = Text("Sign-off: Waiting for readiness checks", style="#71717a")
             blocks.append(Padding(dor_signoff, (1, 0, 1, 2)))
         else:
-            _append_checklist_items(dor_gates)
-            dor_passed = all(g.passed for g in dor_gates)
-            if not dor_passed:
+            latest_dor = _append_attempts(dor_gates)
+            if not latest_dor.passed:
                 dor_signoff = Text("Sign-off: Blocked — resolve items above before starting", style="#f38ba8")
             elif active.status == RunStatus.AWAITING_APPROVAL:
                 dor_signoff = Text("Sign-off: Waiting for approval", style="#c4b5fd")
@@ -2358,9 +2415,8 @@ class MachinaTUI(App[None]):
             title = task_titles.get(task_id)
             heading = f"{task_id} — {title}" if title else task_id
             blocks.append(Padding(Text(heading, style="bold #c4b5fd"), (0, 0, 0, 2)))
-            _append_checklist_items(gates)
-            task_passed = all(g.passed for g in gates)
-            if task_passed:
+            latest_dod = _append_attempts(gates)
+            if latest_dod.passed:
                 task_signoff = Text("Sign-off: Complete & delivered", style="#a6e3a1")
             else:
                 task_signoff = Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
@@ -2398,11 +2454,10 @@ class MachinaTUI(App[None]):
         blocks.append(Text("Integration", style="bold #f4f4f5"))
         blocks.append(Text("Before opening the pull request, we confirm that:", style="#71717a"))
         if int_gates:
-            _append_checklist_items(int_gates)
-            int_passed = all(g.passed for g in int_gates)
+            latest_int = _append_attempts(int_gates)
             int_signoff = (
                 Text("Sign-off: Integrated cleanly", style="#a6e3a1")
-                if int_passed
+                if latest_int.passed
                 else Text("Sign-off: Integration failed", style="#f38ba8")
             )
             blocks.append(Padding(int_signoff, (1, 0, 0, 2)))

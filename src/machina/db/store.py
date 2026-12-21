@@ -164,6 +164,44 @@ class MachinaStore:
                 await conn.execute(f"DELETE FROM {table} WHERE run_id = %s", (run_id,))
             await conn.execute("DELETE FROM runs WHERE id = %s", (run_id,))
 
+    async def get_run_state_signature(
+        self, run_id: str
+    ) -> tuple[int, int, str, int, str, int, int]:
+        """Return a compact single-query signature for detecting run detail changes."""
+        sql = """
+        SELECT
+            (SELECT COUNT(*) FROM stories WHERE run_id = %s) AS story_count,
+            (SELECT COUNT(*) FROM tasks WHERE run_id = %s) AS task_count,
+            COALESCE(
+                (SELECT MAX(updated_at)::text FROM tasks WHERE run_id = %s),
+                ''
+            ) AS max_task_updated,
+            (SELECT COUNT(*) FROM gate_runs WHERE run_id = %s) AS gate_count,
+            COALESCE(
+                (SELECT MAX(created_at)::text FROM gate_runs WHERE run_id = %s),
+                ''
+            ) AS max_gate_created,
+            (SELECT COUNT(*) FROM events WHERE run_id = %s) AS event_count,
+            COALESCE(
+                (SELECT MAX(id) FROM events WHERE run_id = %s),
+                0
+            ) AS max_event_id
+        """
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(sql, (run_id,) * 7)
+            row = await cur.fetchone()
+        if not row:
+            return (0, 0, "", 0, "", 0, 0)
+        return (
+            int(row["story_count"] or 0),
+            int(row["task_count"] or 0),
+            str(row["max_task_updated"] or ""),
+            int(row["gate_count"] or 0),
+            str(row["max_gate_created"] or ""),
+            int(row["event_count"] or 0),
+            int(row["max_event_id"] or 0),
+        )
+
     # ── Stories ─────────────────────────────────────────────────────────────
 
     async def upsert_stories(self, run_id: str, stories: list[Story]) -> None:

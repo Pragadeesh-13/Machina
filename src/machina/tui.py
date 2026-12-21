@@ -52,11 +52,18 @@ from machina.models import (
     TaskStatus,
 )
 from machina.planning_docs import (
+    PlanningSession,
     ReviewDocument,
     apply_document_feedback,
+    build_planning_agent_prompt,
+    confirm_planning_stage,
+    create_planning_session,
     default_dod_document,
     default_dor_document,
     format_review_docs_for_prompt,
+    load_planning_session,
+    save_planning_session,
+    submit_planning_feedback,
 )
 from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
 from machina.workers.planner import LLMPlanner
@@ -605,6 +612,10 @@ class MachinaTUI(App[None]):
         self._review_dor: ReviewDocument | None = None
         self._review_dod: ReviewDocument | None = None
         self._review_proposing_change: bool = False
+        self._review_draft_id: str | None = None
+        self._review_status: str = "ready_for_review"
+        self._review_via_agent: bool = False
+        self._review_t3_thread_id: str | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -720,12 +731,13 @@ class MachinaTUI(App[None]):
             and active is not None
             and not self._is_completed_run(active)
         )
-        if not has_ongoing and not render_overview:
+        render_review = self._review_active and self._review_status in ("drafting", "revising")
+        if not has_ongoing and not render_overview and not render_review:
             return
         self._shimmer_frame += 1
         if has_ongoing:
             self._update_sidebar()
-        if render_overview:
+        if render_overview or render_review:
             self._render_live_board()
 
     def _click_hits_prompt(self, event: events.MouseEvent) -> bool:
@@ -874,6 +886,10 @@ class MachinaTUI(App[None]):
         self._review_dor = None
         self._review_dod = None
         self._review_proposing_change = False
+        self._review_draft_id = None
+        self._review_status = "ready_for_review"
+        self._review_via_agent = False
+        self._review_t3_thread_id = None
         prompt = self.query_one("#prompt-input", Input)
         prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
         self._render_live_board()
@@ -911,6 +927,16 @@ class MachinaTUI(App[None]):
                 return True
             if widget_id == "act-confirm-review":
                 if self._review_stage == "dor":
+                    if self._review_via_agent and self._review_dor is None:
+                        self._show(
+                            Text(
+                                "Waiting for T3 Code to publish Definition of Ready…",
+                                style="#c4b5fd",
+                            )
+                        )
+                        return True
+                    if self._review_via_agent and self._review_draft_id:
+                        confirm_planning_stage(self.repo_path, self._review_draft_id)
                     if self._review_dor is not None:
                         self._review_dor.confirmed = True
                     self._review_stage = "dod"
@@ -920,6 +946,14 @@ class MachinaTUI(App[None]):
                     self._render_live_board()
                     return True
                 if self._review_stage == "dod":
+                    if self._review_via_agent and self._review_dod is None:
+                        self._show(
+                            Text(
+                                "Waiting for T3 Code to publish Definition of Done…",
+                                style="#c4b5fd",
+                            )
+                        )
+                        return True
                     if (
                         self._review_profile is None
                         or self._review_dor is None
@@ -927,6 +961,8 @@ class MachinaTUI(App[None]):
                     ):
                         self._cancel_planning_review()
                         return False
+                    if self._review_via_agent and self._review_draft_id:
+                        confirm_planning_stage(self.repo_path, self._review_draft_id)
                     self._review_dod.confirmed = True
                     profile = self._review_profile
                     intent = self._review_intent
@@ -939,6 +975,10 @@ class MachinaTUI(App[None]):
                     self._review_intent = ""
                     self._review_dor = None
                     self._review_dod = None
+                    self._review_draft_id = None
+                    self._review_status = "ready_for_review"
+                    self._review_via_agent = False
+                    self._review_t3_thread_id = None
                     prompt = self.query_one("#prompt-input", Input)
                     prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
                     self._render_live_board()
@@ -1504,7 +1544,77 @@ class MachinaTUI(App[None]):
 
         blocks.append(Rule(style="#8b5cf6"))
 
+        if self._review_status == "drafting":
+            drafting_line = Text()
+            drafting_line.append("✦ ", style=f"bold {_BRAND_PURPLE}")
+            drafting_line.append_text(
+                self._shimmer_text(
+                    "Drafting tailored DoR & DoD via T3 Code", self._shimmer_frame
+                )
+            )
+            blocks.append(drafting_line)
+            if self._review_draft_id:
+                id_line = Text()
+                id_line.append("Draft ID: ", style="#71717a")
+                id_line.append(self._review_draft_id, style="#c4b5fd")
+                blocks.append(Padding(id_line, (0, 0, 0, 2)))
+            return Group(*blocks)
+
+        if self._review_status == "revising":
+            revising_line = Text()
+            revising_line.append("✦ ", style=f"bold {_BRAND_PURPLE}")
+            revising_line.append_text(
+                self._shimmer_text(f"Revising {title} via T3 Code", self._shimmer_frame)
+            )
+            blocks.append(revising_line)
+            blocks.append(Text(""))
+
+        has_rich_sections = False
+        if doc is not None:
+            if doc.user_stories:
+                has_rich_sections = True
+                blocks.append(Text("User Stories", style="bold #c4b5fd"))
+                for story in doc.user_stories:
+                    line = Text()
+                    line.append("• ", style=_BRAND_PURPLE)
+                    line.append(story, style="#f4f4f5")
+                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                blocks.append(Text(""))
+
+            if doc.acceptance_criteria:
+                has_rich_sections = True
+                blocks.append(Text("Acceptance Criteria", style="bold #a78bfa"))
+                for ac in doc.acceptance_criteria:
+                    line = Text()
+                    line.append("AC ", style="bold #c4b5fd")
+                    line.append(ac, style="#e4e4e7")
+                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                blocks.append(Text(""))
+
+            if doc.scope:
+                has_rich_sections = True
+                blocks.append(Text("Scope", style="bold #c4b5fd"))
+                for scope_item in doc.scope:
+                    line = Text()
+                    line.append("▸ ", style=_BRAND_PURPLE)
+                    line.append(scope_item, style="#d4d4d8")
+                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                blocks.append(Text(""))
+
+            if doc.risks_and_dependencies:
+                has_rich_sections = True
+                blocks.append(Text("Risks & Dependencies", style="bold #fbbf24"))
+                for risk in doc.risks_and_dependencies:
+                    line = Text()
+                    line.append("! ", style="#fbbf24")
+                    line.append(risk, style="#a1a1aa")
+                    blocks.append(Padding(line, (0, 0, 0, 2)))
+                blocks.append(Text(""))
+
         items = doc.items if doc is not None else []
+        if has_rich_sections and items:
+            checklist_title = "Readiness Checklist" if is_dor else "Done Checklist"
+            blocks.append(Text(checklist_title, style="bold #c4b5fd"))
         for idx, item in enumerate(items, start=1):
             row = Text()
             row.append(f"{idx}. ", style=f"bold {_BRAND_PURPLE}")
@@ -3028,7 +3138,28 @@ class MachinaTUI(App[None]):
             self.active_events = []
 
         self._update_sidebar()
+        self._sync_planning_session()
         self._render_live_board()
+
+    def _sync_planning_session(self) -> None:
+        """Reload persisted planning session drafted/revised by T3 Code via MCP."""
+        if not self._review_active or not self._review_draft_id:
+            return
+        session = load_planning_session(self.repo_path, self._review_draft_id)
+        if session is None:
+            return
+        changed = (
+            session.dor != self._review_dor
+            or session.dod != self._review_dod
+            or session.status != self._review_status
+        )
+        if changed:
+            self._review_dor = session.dor
+            self._review_dod = session.dod
+            self._review_status = session.status
+            if session.t3_thread_id:
+                self._review_t3_thread_id = session.t3_thread_id
+            self._render_live_board()
 
     def _show(self, content: Text | str) -> None:
         self.query_one("#command-log", Static).update(content)
@@ -3247,17 +3378,108 @@ class MachinaTUI(App[None]):
                 )
                 self._show(err)
 
+    async def _launch_planning_agent(
+        self,
+        session: PlanningSession,
+        *,
+        feedback: str | None = None,
+    ) -> None:
+        prompt_text = build_planning_agent_prompt(session, feedback=feedback)
+        title = (
+            f"[plan:{session.stage}] {session.intent[:42]}"
+            if feedback
+            else f"[plan] {session.intent[:48]}"
+        )
+        repo = session.repo_path
+        try:
+            if self._injected_t3_launcher is not None:
+                thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
+            else:
+                t3_bin = shutil.which("t3")
+                if not t3_bin:
+                    raise FileNotFoundError("`t3` CLI not found on PATH.")
+                prov = self.query_one("#ho-provider", Input).value.strip()
+                model = self.query_one("#ho-model", Input).value.strip()
+                cmd = [t3_bin, "thread", "start", "--title", title]
+                if prov and model:
+                    cmd.extend(["--provider", prov, "--model", model])
+                cmd.extend(["--json", repo, prompt_text])
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+                    raise RuntimeError(detail)
+                raw_out = proc.stdout.strip()
+                thread_id = raw_out
+                try:
+                    parsed = json.loads(raw_out)
+                    thread_id = str(
+                        parsed.get("threadId")
+                        or parsed.get("id")
+                        or parsed.get("thread", {}).get("id")
+                        or raw_out
+                    )
+                except json.JSONDecodeError:
+                    pass
+
+            if thread_id:
+                self._review_t3_thread_id = str(thread_id)
+                latest = load_planning_session(self.repo_path, session.draft_id) or session
+                latest.t3_thread_id = str(thread_id)
+                save_planning_session(self.repo_path, latest)
+            self._sync_planning_session()
+        except Exception as exc:  # noqa: BLE001
+            self._show(
+                Text(
+                    f"✗ Could not launch T3 Code planning agent: {exc}",
+                    style="#f38ba8",
+                )
+            )
+            if self._review_profile is not None:
+                if self._review_dor is None:
+                    self._review_dor = default_dor_document(self._review_profile)
+                if self._review_dod is None:
+                    self._review_dod = default_dod_document(self._review_profile)
+            self._review_via_agent = False
+            self._review_status = "ready_for_review"
+            self._render_live_board()
+
     async def _start_guided_run(self, profile: RunProfile, intent: str) -> None:
+        use_t3_agent = self._injected_t3_launcher is not None or (
+            shutil.which("t3") is not None and not self.is_headless
+        )
         self._review_active = True
         self._review_stage = "dor"
         self._review_profile = profile
         self._review_intent = intent
-        self._review_dor = default_dor_document(profile)
-        self._review_dod = default_dod_document(profile)
         self._review_proposing_change = False
         self._new_run_page = False
         self._set_guided_profile(None)
-        self._render_live_board()
+
+        if use_t3_agent:
+            session = create_planning_session(self.repo_path, profile=profile, intent=intent)
+            self._review_draft_id = session.draft_id
+            self._review_via_agent = True
+            self._review_status = "drafting"
+            self._review_t3_thread_id = None
+            self._review_dor = None
+            self._review_dod = None
+            self._render_live_board()
+            await self._launch_planning_agent(session)
+        else:
+            self._review_draft_id = None
+            self._review_via_agent = False
+            self._review_status = "ready_for_review"
+            self._review_t3_thread_id = None
+            self._review_dor = default_dor_document(profile)
+            self._review_dod = default_dod_document(profile)
+            self._render_live_board()
 
     async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
         if self._planning_in_progress:
@@ -3349,23 +3571,33 @@ class MachinaTUI(App[None]):
             await self._handle_slash_command(raw)
         elif self._review_active:
             is_dor = self._review_stage == "dor"
-            current_doc = self._review_dor if is_dor else self._review_dod
-            if current_doc is not None:
-                updated_doc = apply_document_feedback(current_doc, raw)
-                if is_dor:
-                    self._review_dor = updated_doc
-                    label = "Definition of Ready"
-                else:
-                    self._review_dod = updated_doc
-                    label = "Definition of Done"
+            label = "Definition of Ready" if is_dor else "Definition of Done"
+            if self._review_via_agent and self._review_draft_id:
+                session = submit_planning_feedback(self.repo_path, self._review_draft_id, raw)
+                self._review_status = "revising"
                 self._review_proposing_change = False
                 event.input.placeholder = (
                     "Pick Feature / Bugfix / Optimize, or type / for commands"
                 )
                 self._render_live_board()
-                self._show(
-                    Text(f"✓ Updated {label} to v{updated_doc.version}", style="#a6e3a1")
-                )
+                self._show(Text(f"✦ Revising {label} via T3 Code…", style="bold #c4b5fd"))
+                await self._launch_planning_agent(session, feedback=raw)
+            else:
+                current_doc = self._review_dor if is_dor else self._review_dod
+                if current_doc is not None:
+                    updated_doc = apply_document_feedback(current_doc, raw)
+                    if is_dor:
+                        self._review_dor = updated_doc
+                    else:
+                        self._review_dod = updated_doc
+                    self._review_proposing_change = False
+                    event.input.placeholder = (
+                        "Pick Feature / Bugfix / Optimize, or type / for commands"
+                    )
+                    self._render_live_board()
+                    self._show(
+                        Text(f"✓ Updated {label} to v{updated_doc.version}", style="#a6e3a1")
+                    )
         elif is_probably_image_path(raw) and (
             await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
             or _looks_like_explicit_image_path(raw)

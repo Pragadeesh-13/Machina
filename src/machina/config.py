@@ -36,6 +36,8 @@ class GateCommands(BaseModel):
 class DefaultsConfig(BaseModel):
     max_retries: int = Field(default=3, ge=1)
     base_branch: str = "main"
+    t3_provider: str | None = None
+    t3_model: str | None = None
 
 
 class DemoConfig(BaseModel):

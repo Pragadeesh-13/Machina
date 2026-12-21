@@ -36,3 +36,26 @@ def test_save_and_load_roundtrip(tmp_path: Path) -> None:
 def test_load_missing_config_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="machina init"):
         load_config(tmp_path)
+
+
+def test_defaults_t3_provider_and_model_roundtrip(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    cfg = detect_repo_config(tmp_path)
+    assert cfg.defaults.t3_provider is None
+    assert cfg.defaults.t3_model is None
+
+    cfg.defaults.t3_provider = "antigravity"
+    cfg.defaults.t3_model = "gemini-4-neon"
+    save_config(tmp_path, cfg)
+
+    loaded = load_config(tmp_path)
+    assert loaded.defaults.t3_provider == "antigravity"
+    assert loaded.defaults.t3_model == "gemini-4-neon"
+
+    loaded.defaults.t3_provider = None
+    loaded.defaults.t3_model = None
+    save_config(tmp_path, loaded)
+
+    cleared = load_config(tmp_path)
+    assert cleared.defaults.t3_provider is None
+    assert cleared.defaults.t3_model is None

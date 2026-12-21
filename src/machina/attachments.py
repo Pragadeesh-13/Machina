@@ -88,20 +88,36 @@ def dedupe_attachments(existing: list[Path], new_path: Path) -> list[Path]:
     return result
 
 
-def remove_attachment(existing: list[Path], selector: str | None = None) -> list[Path]:
-    """Remove matching attachment(s) by all/clear, 1-based index, basename, or resolved path."""
-    sel = (selector or "").strip()
-    if not sel or sel.lower() in ("all", "clear"):
+def remove_attachment(
+    existing: list[Path],
+    selector: str | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> list[Path]:
+    """Remove matching attachment(s) by all/clear, 1-based index, basename, or path selector."""
+    raw_sel = (selector or "").strip()
+    if not raw_sel or raw_sel.lower() in ("all", "clear"):
         return []
-    if sel.isdigit():
-        idx = int(sel) - 1
+    if raw_sel.isdigit():
+        idx = int(raw_sel) - 1
         if 0 <= idx < len(existing):
             return [p for i, p in enumerate(existing) if i != idx]
-        raise ValueError(f"Attachment index out of range: {sel} (1..{len(existing)})")
+        raise ValueError(f"Attachment index out of range: {raw_sel} (1..{len(existing)})")
+    norm_sel = normalize_image_path(raw_sel, base_dir=base_dir)
+    norm_resolved: str | None = None
+    if norm_sel:
+        try:
+            norm_resolved = str(Path(norm_sel).resolve())
+        except OSError:
+            norm_resolved = None
     for idx, p in enumerate(existing):
-        if p.name == sel or str(p.resolve()) == sel:
+        if (
+            (norm_sel and p.name == norm_sel)
+            or p.name == raw_sel
+            or (norm_resolved is not None and str(p.resolve()) == norm_resolved)
+        ):
             return [item for i, item in enumerate(existing) if i != idx]
-    raise ValueError(f"Attachment not found: {sel}")
+    raise ValueError(f"Attachment not found: {raw_sel}")
 
 
 def format_intent_with_attachments(intent: str, attachments: Sequence[Path | str]) -> str:

@@ -120,6 +120,52 @@ def _render_tips() -> Text:
     return txt
 
 
+_KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/quit",
+        "/exit",
+        "/q",
+        "/clear",
+        "/new",
+        "/overview",
+        "/status",
+        "/stories",
+        "/ac",
+        "/acs",
+        "/gates",
+        "/dor",
+        "/dod",
+        "/events",
+        "/report",
+        "/help",
+        "/runs",
+        "/use",
+        "/stop",
+        "/approve",
+        "/resume",
+        "/attach",
+        "/detach",
+        "/doctor",
+        "/init",
+    }
+)
+
+
+def _looks_like_explicit_image_path(raw: str) -> bool:
+    """Return True when input uses explicit path syntax plus a supported image extension."""
+    if not is_probably_image_path(raw):
+        return False
+    s = raw.strip()
+    quoted = len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"')
+    if quoted:
+        s = s[1:-1].strip()
+    if s.startswith(("file://", "~/", "/", "./", "../")):
+        return True
+    if "/" in s or "\\" in s:
+        return quoted or " " not in s.replace(r"\ ", "")
+    return False
+
+
 class MachinaTUI(App[None]):
     """Clean, anchored interactive Terminal UI for Machina."""
 
@@ -557,7 +603,7 @@ class MachinaTUI(App[None]):
                 yield Static("", id="command-log")
             with Vertical(id="handoff-box"):
                 yield Static("", id="handoff-title")
-                yield Static("", id="handoff-prompt")
+                yield Static("", id="handoff-prompt", markup=False)
                 with Horizontal(id="handoff-models"):
                     yield Static("Provider:", classes="ho-field-label")
                     yield Input(
@@ -841,8 +887,16 @@ class MachinaTUI(App[None]):
         wid = event.widget.id if event.widget is not None else None
         if wid == "prompt-attach":
             prompt = self.query_one("#prompt-input", Input)
-            prompt.value = "/attach "
-            prompt.cursor_position = len(prompt.value)
+            if not prompt.value.strip():
+                prompt.value = "/attach "
+                prompt.cursor_position = len(prompt.value)
+            else:
+                self._show(
+                    Text(
+                        "Draft preserved — run /attach <path> or clear the prompt to attach an image.",
+                        style="#a1a1aa",
+                    )
+                )
             self._focus_prompt()
             return
         if wid is not None and wid.startswith("att-chip-"):
@@ -1922,7 +1976,12 @@ class MachinaTUI(App[None]):
             bar.display = False
             return
         chips = [
-            Static(f"🖼 {path.name} ×", id=f"att-chip-{idx}", classes="att-chip")
+            Static(
+                Text(f"🖼 {path.name} ×"),
+                id=f"att-chip-{idx}",
+                classes="att-chip",
+                markup=False,
+            )
             for idx, path in enumerate(self._attached_images)
         ]
         await bar.mount(*chips)
@@ -1943,10 +2002,12 @@ class MachinaTUI(App[None]):
             self._show(Text(f"✓ Attached {validated.name} ({validated})", style="#a6e3a1"))
         return True
 
-    async def _try_auto_attach(self, raw_path: str) -> bool:
+    async def _try_auto_attach(self, raw_path: str, *, report_error: bool = False) -> bool:
         try:
             validated = validate_image_path(raw_path, base_dir=self.repo_path)
-        except ValueError:
+        except ValueError as exc:
+            if report_error:
+                self._show(Text(f"Attach failed: {exc}", style="#f38ba8"))
             return False
         before = len(self._attached_images)
         self._attached_images = dedupe_attachments(self._attached_images, validated)
@@ -1962,7 +2023,7 @@ class MachinaTUI(App[None]):
             self._show(Text("No images attached.", style="#a1a1aa"))
             return
         try:
-            updated = remove_attachment(self._attached_images, selector)
+            updated = remove_attachment(self._attached_images, selector, base_dir=self.repo_path)
         except ValueError as exc:
             self._show(Text(f"Detach failed: {exc}", style="#f38ba8"))
             return
@@ -2000,7 +2061,7 @@ class MachinaTUI(App[None]):
         self.query_one("#handoff-title", Static).update(
             f"Ready prompt · {profile.value} · {self.repo_path.name}"
         )
-        self.query_one("#handoff-prompt", Static).update(prompt_text)
+        self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
         self.query_one("#handoff-box", Vertical).display = True
 
     def _hide_handoff(self) -> None:
@@ -2187,9 +2248,17 @@ class MachinaTUI(App[None]):
         event.input.value = ""
         if not raw:
             return
-        if raw.startswith("/"):
+        first_token = raw.split()[0].lower()
+        is_slash_cmd = first_token.startswith("/") and (
+            first_token in _KNOWN_SLASH_COMMANDS
+            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
+        )
+        if is_slash_cmd:
             await self._handle_slash_command(raw)
-        elif is_probably_image_path(raw) and await self._try_auto_attach(raw):
+        elif is_probably_image_path(raw) and (
+            await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
+            or _looks_like_explicit_image_path(raw)
+        ):
             return
         elif self._selected_profile is not None:
             await self._start_guided_run(self._selected_profile, raw)

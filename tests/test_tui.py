@@ -2199,20 +2199,36 @@ def test_gates_tab_retry_history_labels_order_and_signoff() -> None:
     assert "Sign-off: Integrated cleanly" in out
     assert "Sign-off: Integration failed" not in out
 
-    # Check subtle muted styling on previous attempt heading/text, red X kept on failed check
+    # Check colored attempt headers, dividers, and semantic styling on previous attempts
     texts: list[Text] = []
     for item in renderable.renderables:
         inner = item.renderable if isinstance(item, Padding) else item
         if isinstance(inner, Text):
             texts.append(inner)
 
-    prev_headings = [t for t in texts if t.plain == "Attempt 1 — Previous attempt"]
+    latest_headings = [t for t in texts if t.plain == "Attempt 2 — Latest · ✓ Passed"]
+    assert len(latest_headings) == 3
+    for hdr in latest_headings:
+        span_map = {hdr.plain[s.start : s.end]: s.style for s in hdr.spans}
+        assert span_map["Attempt 2 — Latest"] == "bold #f4f4f5"
+        assert span_map[" · "] == "#52525b"
+        assert span_map["✓ Passed"] == "bold #a6e3a1"
+
+    prev_headings = [t for t in texts if t.plain == "Attempt 1 — Previous attempt · ✗ Failed"]
     assert len(prev_headings) == 3
-    assert all(t.style == "#71717a" for t in prev_headings)
+    for hdr in prev_headings:
+        span_map = {hdr.plain[s.start : s.end]: s.style for s in hdr.spans}
+        assert span_map["Attempt 1 — Previous attempt"] == "bold #a1a1aa"
+        assert span_map[" · "] == "#52525b"
+        assert span_map["✗ Failed"] == "#f38ba8"
+
+    dividers = [t for t in texts if t.plain == "─" * 56]
+    assert len(dividers) == 3
+    assert all(d.style == "#27272a" for d in dividers)
 
     failed_hist_lines = [t for t in texts if "2 failed" in t.plain]
     assert len(failed_hist_lines) == 1
-    assert failed_hist_lines[0].style == "#71717a"
+    assert failed_hist_lines[0].style == "#fca5a5"
 
     failed_glyph_lines = [t for t in texts if t.plain.startswith("✗ ") and "Existing behavior" in t.plain]
     assert any(
@@ -2236,6 +2252,136 @@ def test_gates_tab_retry_history_labels_order_and_signoff() -> None:
     c2.print(single_app._build_gates_tab(run))
     single_out = c2.export_text()
     assert "Attempt 1" not in single_out
+
+
+def test_tui_gates_strips_ansi_and_divides_attempts() -> None:
+    from datetime import UTC, datetime
+
+    from rich.console import Console, Group
+    from rich.padding import Padding
+    from rich.text import Text
+
+    from machina.sandbox.docker_runner import sanitize_trace
+
+    t1 = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC)
+
+    ansi_stdout = "\x1b[31m\x1b[1mFAILED tests/test_app.py::test_calc\x1b[0m\r\n\x1b]0;pytest\x07\x1b[31m1 failed\x1b[0m\r\n"
+    ansi_trace = (
+        "\x1b[1;31m=== test (exit 1) ===\x1b[0m\r\n"
+        "\x1b[31mFAILED tests/test_app.py::test_calc\x1b[0m\r\n"
+        "\x1b[33mAssertionError: expected 2 got 1\x1b[0m\r\n"
+    )
+
+    # sanitize_trace also strips ANSI escapes and carriage returns
+    sanitized = sanitize_trace(
+        [
+            CheckResult(
+                name="test",
+                command="pytest",
+                exit_code=1,
+                passed=False,
+                stdout=ansi_stdout,
+            )
+        ]
+    )
+    assert "\x1b" not in sanitized
+    assert "\r" not in sanitized
+    assert "FAILED tests/test_app.py::test_calc" in sanitized
+
+    # Direct helper checks for ANSI stripping
+    assert "\x1b" not in MachinaTUI._humanize_text(ansi_stdout)
+    assert "\r" not in MachinaTUI._humanize_text(ansi_stdout)
+    proof = MachinaTUI._summarize_check_proof(
+        CheckResult(name="test", command="pytest", exit_code=1, passed=False, stdout=ansi_stdout)
+    )
+    assert "\x1b" not in proof and "\r" not in proof
+    assert "1 failed (exit 1)" in proof
+
+    run = RunRecord(
+        id="run-ansi-gates",
+        title="ANSI gates",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-ansi-gates/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-ansi-gates",
+            title="Fix calc",
+            description="desc",
+            status=TaskStatus.MERGED,
+        )
+    ]
+    app.active_gates = [
+        GateRunRecord(
+            id="dod-1",
+            run_id="run-ansi-gates",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=False,
+            created_at=t1,
+            checks=[
+                CheckResult(
+                    name="test",
+                    command="pytest",
+                    exit_code=1,
+                    passed=False,
+                    stdout=ansi_stdout,
+                ),
+            ],
+            sanitized_trace=ansi_trace,
+            scope_warnings=["extra.py"],
+        ),
+        GateRunRecord(
+            id="dod-2",
+            run_id="run-ansi-gates",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            created_at=t2,
+            checks=[
+                CheckResult(
+                    name="test",
+                    command="pytest",
+                    exit_code=0,
+                    passed=True,
+                    stdout="\x1b[32m4 passed\x1b[0m\r\n",
+                ),
+            ],
+        ),
+    ]
+
+    renderable = app._build_gates_tab(run)
+    assert isinstance(renderable, Group)
+
+    c = Console(width=120, record=True)
+    c.print(renderable)
+    out = c.export_text()
+
+    assert "\x1b" not in out
+    assert "\r" not in out
+    assert "4 passed" in out
+    assert "FAILED tests/test_app.py::test_calc" in out
+    assert "AssertionError: expected 2 got 1" in out
+    assert "─" * 56 in out
+    assert "Attempt 2 — Latest · ✓ Passed" in out
+    assert "Attempt 1 — Previous attempt · ✗ Failed" in out
+
+    # Verify trace & scope warning semantic colors on previous attempt
+    texts: list[Text] = []
+    for item in renderable.renderables:
+        inner = item.renderable if isinstance(item, Padding) else item
+        if isinstance(inner, Text):
+            texts.append(inner)
+    trace_lines = [t for t in texts if t.plain.startswith("╰ ")]
+    assert trace_lines and all(t.style == "#fca5a5" for t in trace_lines)
+    scope_lines = [t for t in texts if t.plain.startswith("! scope:")]
+    assert len(scope_lines) == 1 and scope_lines[0].style == "#fbbf24"
 
 
 @pytest.mark.asyncio

@@ -168,6 +168,9 @@ class DockerRunner:
             )
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
 def sanitize_trace(
     checks: list[CheckResult],
     *,
@@ -181,7 +184,8 @@ def sanitize_trace(
     for check in checks:
         if check.passed:
             continue
-        raw = "\n".join(part for part in (check.stdout, check.stderr) if part).strip()
+        raw = "\n".join(part for part in (check.stdout, check.stderr) if part)
+        raw = _ANSI_ESCAPE_RE.sub("", raw).replace("\r", "").strip()
         if check.name == "holdout":
             # Strip lines that quote holdout source code (e.g. pytest `>   assert ...` lines
             # or numbered source context) while keeping test names and assertion summaries.

@@ -1911,8 +1911,30 @@ class MachinaTUI(App[None]):
         self, gate_type: GateType, task_id: str | None = None
     ) -> dict[str, tuple[str, bool | None]]:
         """Derive real per-check running/done states from audit events (oldest first)."""
+        indexed = list(enumerate(self.active_events))
+        if any(ev.id is not None for _, ev in indexed):
+            ordered = sorted(
+                indexed,
+                key=lambda pair: (
+                    pair[1].id is None,
+                    pair[1].id if pair[1].id is not None else 0,
+                    pair[0],
+                ),
+            )
+        elif any(ev.created_at is not None for _, ev in indexed):
+            ordered = sorted(
+                indexed,
+                key=lambda pair: (
+                    pair[1].created_at is None,
+                    pair[1].created_at.timestamp() if pair[1].created_at is not None else 0.0,
+                    pair[0],
+                ),
+            )
+        else:
+            ordered = indexed
+
         states: dict[str, tuple[str, bool | None]] = {}
-        for ev in reversed(self.active_events):
+        for _, ev in ordered:
             if ev.event_type not in ("gate_check_started", "gate_check_finished"):
                 continue
             payload = ev.payload or {}

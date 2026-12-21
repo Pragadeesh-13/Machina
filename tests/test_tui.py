@@ -1511,29 +1511,34 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     assert "✦ " not in out_dor_idle
     assert "✓ " not in out_dor_idle
 
-    # Events are stored newest-first in active_events
+    # Events can arrive newest-first with monotonic ids
     app.active_events = [
         EventRecord(
+            id=5,
             run_id="run-upfront-1",
             event_type="gate_check_started",
             payload={"gate_type": "dor", "check": "bugfix_red_first"},
         ),
         EventRecord(
+            id=4,
             run_id="run-upfront-1",
             event_type="gate_check_finished",
             payload={"gate_type": "dor", "check": "baseline_test", "passed": False},
         ),
         EventRecord(
+            id=3,
             run_id="run-upfront-1",
             event_type="gate_check_started",
             payload={"gate_type": "dor", "check": "baseline_test"},
         ),
         EventRecord(
+            id=2,
             run_id="run-upfront-1",
             event_type="gate_check_finished",
             payload={"gate_type": "dor", "check": "dag_validation", "passed": True},
         ),
         EventRecord(
+            id=1,
             run_id="run-upfront-1",
             event_type="gate_check_started",
             payload={"gate_type": "dor", "check": "dag_validation"},
@@ -1544,6 +1549,14 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     assert "✗ The app is healthy before changes begin" in out_dor_live
     assert "✦ The issue is confirmed to reproduce before fixing" in out_dor_live
     assert "Checking now…" in out_dor_live
+
+    # Events can also arrive oldest-first (chronological)
+    app.active_events = list(reversed(app.active_events))
+    assert app._live_check_states(GateType.DOR) == {
+        "dag_validation": ("done", True),
+        "baseline_test": ("done", False),
+        "bugfix_red_first": ("running", None),
+    }
 
     # DoD mixed: T1 has real gate, T2 shows real live check events without fake cycling
     app.active_tasks = [
@@ -1576,18 +1589,21 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     ]
     app.active_events = [
         EventRecord(
+            id=12,
             run_id="run-upfront-1",
             task_id="T2",
             event_type="gate_check_started",
             payload={"gate_type": "dod", "check": "test"},
         ),
         EventRecord(
+            id=11,
             run_id="run-upfront-1",
             task_id="T2",
             event_type="gate_check_finished",
             payload={"gate_type": "dod", "check": "lint", "passed": True},
         ),
         EventRecord(
+            id=10,
             run_id="run-upfront-1",
             task_id="T2",
             event_type="gate_check_started",

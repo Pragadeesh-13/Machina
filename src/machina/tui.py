@@ -1948,7 +1948,7 @@ class MachinaTUI(App[None]):
         if "branch_name" in payload:
             return ""
         if "branch" in payload:
-            return str(payload["branch"]).split("/")[-1]
+            return str(payload["branch"])
         if "profile" in payload and "task_count" in payload:
             cnt = payload["task_count"]
             noun = "task" if cnt == 1 else "tasks"
@@ -1970,7 +1970,14 @@ class MachinaTUI(App[None]):
             return str(payload["reason"])[:70]
         if "gate_id" in payload:
             return str(payload["gate_id"])
-        parts = [f"{k}={v}" for k, v in list(payload.items())[:2] if v is not None]
+        parts: list[str] = []
+        for k, v in list(payload.items())[:2]:
+            if v is None:
+                continue
+            if k == "duration_ms" and isinstance(v, (int, float)) and not isinstance(v, bool):
+                parts.append(MachinaTUI._fmt_ms(int(v)))
+            else:
+                parts.append(f"{k}={v}")
         return " · ".join(parts)[:70]
 
     @staticmethod
@@ -2005,8 +2012,29 @@ class MachinaTUI(App[None]):
         tbl.add_column("Event", width=20, no_wrap=True, style="#e4e4e7")
         tbl.add_column("Details", ratio=1, style="#a1a1aa")
 
-        for ev in self.active_events[:20]:
-            ts = ev.created_at.strftime("%H:%M:%S") if getattr(ev, "created_at", None) else "--:--:--"
+        reversed_events = list(reversed(self.active_events))
+        if any(getattr(ev, "created_at", None) is not None for ev in reversed_events):
+            ordered_events = sorted(
+                reversed_events,
+                key=lambda ev: (
+                    getattr(ev, "created_at", None) is not None,
+                    getattr(ev, "created_at", None).timestamp()
+                    if getattr(ev, "created_at", None) is not None
+                    else 0.0,
+                ),
+                reverse=True,
+            )
+        else:
+            ordered_events = reversed_events
+
+        for ev in ordered_events[:20]:
+            created_at = getattr(ev, "created_at", None)
+            if created_at is not None:
+                if created_at.tzinfo is not None:
+                    created_at = created_at.astimezone()
+                ts = created_at.strftime("%H:%M:%S")
+            else:
+                ts = "--:--:--"
             label = self._format_event_label(ev.event_type)
             note = self._summarize_event_payload(ev.payload or {})
             task_txt = (

@@ -333,6 +333,8 @@ class MachinaTUI(App[None]):
 
     #handoff-prompt {
         height: auto;
+        max-height: 6;
+        overflow-y: auto;
         color: #d4d4d8;
         margin: 0 0 1 0;
     }

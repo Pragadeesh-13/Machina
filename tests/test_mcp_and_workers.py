@@ -18,7 +18,13 @@ from machina.models import (
     TaskRecord,
     TaskSpec,
 )
-from machina.workers.planner import LLMPlanner
+from machina.workers.planner import (
+    LLMPlanner,
+    T3DispatchResult,
+    dispatch_t3_prompt,
+    parse_t3_thread_id,
+    scan_repo_tree,
+)
 
 
 class _FakeCompletions:
@@ -194,3 +200,139 @@ async def test_llm_planner_parses_plan_bundle(tmp_path: Path) -> None:
     assert len(bundle.stories) == 1
     assert len(bundle.tasks) == 1
     assert "test_ac_1.py" in bundle.holdouts
+
+
+def test_parse_t3_thread_id_formats() -> None:
+    assert parse_t3_thread_id('{"threadId": "thr-1"}') == "thr-1"
+    assert parse_t3_thread_id('{"id": "thr-2"}') == "thr-2"
+    assert parse_t3_thread_id('{"thread": {"id": "thr-3"}}') == "thr-3"
+    assert parse_t3_thread_id('warning line\n{"threadId": "thr-4"}\n') == "thr-4"
+    assert parse_t3_thread_id("  plain-thread-id \n") == "plain-thread-id"
+    assert parse_t3_thread_id("   ") == ""
+
+
+def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> None:
+    import subprocess
+
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/t3" if name == "t3" else None
+
+    # 1. Fresh thread start with provider, model, and thought_level
+    def _run_start(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"threadId": "thr-new-1"}', stderr="")
+
+    res_start = dispatch_t3_prompt(
+        repo_path=tmp_path,
+        title="[plan] Fast run",
+        prompt_text="Line 1\nLine 2",
+        provider="antigravity",
+        model="gemini-4-neon",
+        thought_level="low",
+        which_fn=_fake_which,
+        run_fn=_run_start,
+    )
+    assert res_start == T3DispatchResult(thread_id="thr-new-1", reused=False, fell_back=False)
+    assert len(calls) == 1
+    assert calls[0][0] == [
+        "/fake/t3",
+        "thread",
+        "start",
+        "--title",
+        "[plan] Fast run",
+        "--provider",
+        "antigravity",
+        "--model",
+        "gemini-4-neon",
+        "--option",
+        "thought_level=low",
+        "--json",
+        str(tmp_path),
+        "-",
+    ]
+    assert calls[0][1]["input"] == "Line 1\nLine 2"
+    assert calls[0][1]["encoding"] == "utf-8"
+
+    # 2. Reuse existing thread via `t3 thread send`
+    calls.clear()
+
+    def _run_reuse(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+    res_reuse = dispatch_t3_prompt(
+        repo_path=tmp_path,
+        title="[plan:dor] Revision",
+        prompt_text="Add AC-5",
+        existing_thread_id="thr-new-1",
+        provider="antigravity",
+        model="gemini-4-neon",
+        thought_level="low",
+        which_fn=_fake_which,
+        run_fn=_run_reuse,
+    )
+    assert res_reuse == T3DispatchResult(thread_id="thr-new-1", reused=True, fell_back=False)
+    assert len(calls) == 1
+    assert calls[0][0] == ["/fake/t3", "thread", "send", "--json", "thr-new-1", "-"]
+    assert calls[0][1]["input"] == "Add AC-5"
+
+    # 3. Stale/expired thread automatically falls back to `t3 thread start`
+    calls.clear()
+
+    def _run_stale(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs)))
+        if cmd[1:3] == ["thread", "send"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="thread not found")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"threadId": "thr-fallback-2"}', stderr="")
+
+    res_fb = dispatch_t3_prompt(
+        repo_path=tmp_path,
+        title="[plan:dor] Revision",
+        prompt_text="Add AC-6",
+        existing_thread_id="thr-expired",
+        provider="codex",
+        model="gpt-6-luna",
+        which_fn=_fake_which,
+        run_fn=_run_stale,
+    )
+    assert res_fb == T3DispatchResult(thread_id="thr-fallback-2", reused=False, fell_back=True)
+    assert len(calls) == 2
+    assert calls[0][0] == ["/fake/t3", "thread", "send", "--json", "thr-expired", "-"]
+    assert calls[1][0][:4] == ["/fake/t3", "thread", "start", "--title"]
+
+    # 4. Missing t3 binary raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        dispatch_t3_prompt(
+            repo_path=tmp_path,
+            title="t",
+            prompt_text="p",
+            which_fn=lambda _: None,
+            run_fn=_run_start,
+        )
+
+
+def test_scan_repo_tree_prunes_ignored_directories(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# hi\n", encoding="utf-8")
+
+    # Create large ignored directories that must be pruned during traversal
+    for ignored in (".git", ".machina", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"):
+        d = tmp_path / ignored / "deep"
+        d.mkdir(parents=True)
+        for i in range(15):
+            (d / f"file_{i}.py").write_text("ignored\n", encoding="utf-8")
+
+    files = scan_repo_tree(tmp_path, max_files=50)
+    assert len(files) == 2
+    assert any(f.endswith("README.md") for f in files)
+    assert any(f.endswith("main.py") for f in files)
+    assert all(
+        not any(part in Path(f).parts for part in (".git", ".machina", ".venv", "node_modules"))
+        for f in files
+    )
+    assert scan_repo_tree(tmp_path, max_files=1) == [files[0]]
+    assert scan_repo_tree(tmp_path, max_files=0) == []
+

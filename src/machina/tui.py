@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
-from urllib.parse import urlparse
 
 import psycopg
 from rich import box
@@ -66,8 +65,13 @@ from machina.planning_docs import (
     save_planning_session,
     submit_planning_feedback,
 )
-from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
-from machina.workers.planner import LLMPlanner
+from machina.sandbox.docker_runner import (
+    DockerRunner,
+    DockerUnavailableError,
+    invalidate_db_probe_cache,
+    probe_postgres_ready,
+)
+from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 
 # Wide (60 cols): 6-row block-letter MACHINA
 LOGO_FULL = [
@@ -642,6 +646,7 @@ class MachinaTUI(App[None]):
         super().__init__()
         self.repo_path = (repo_path or Path.cwd()).resolve()
         self._injected_store = store
+        self._managed_store: MachinaStore | None = None
         self._injected_planner = planner
         self._injected_t3_launcher = t3_launcher
         self.runs: list[RunRecord] = []
@@ -654,6 +659,9 @@ class MachinaTUI(App[None]):
         self.pg_online: bool = False
         self.docker_version: str | None = None
         self._shimmer_frame: int = 0
+        self._last_detail_key: tuple[Any, ...] | None = None
+        self._last_sidebar_key: tuple[Any, ...] | None = None
+        self._last_board_key: tuple[Any, ...] | None = None
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
         self._sidebar_start_pg_line: int | None = None
         self._starting_postgres: bool = False
@@ -777,6 +785,16 @@ class MachinaTUI(App[None]):
             self.set_interval(1.0, self._poll_live)
             self.set_interval(0.12, self._tick_shimmer)
 
+    async def on_unmount(self) -> None:
+        await self._close_managed_store()
+
+    async def _close_managed_store(self) -> None:
+        if self._managed_store is not None:
+            managed = self._managed_store
+            self._managed_store = None
+            with contextlib.suppress(Exception):
+                await managed.close()
+
     def _resolve_initial_t3_model(self) -> tuple[str, str]:
         env_prov = os.environ.get("MACHINA_T3_PROVIDER", "").strip()
         env_model = os.environ.get("MACHINA_T3_MODEL", "").strip()
@@ -873,7 +891,7 @@ class MachinaTUI(App[None]):
     def on_resize(self, event: events.Resize) -> None:
         self._update_responsive_logo(total_width=event.size.width)
         if self._active_run() is not None and self.active_tab == "overview":
-            self._render_live_board()
+            self._render_live_board(force=True)
 
     def _focus_prompt(self) -> None:
         prompt = self.query_one("#prompt-input", Input)
@@ -1416,17 +1434,15 @@ class MachinaTUI(App[None]):
                 self._show(Text(f"docker compose up -d failed: {err}", style="#f38ba8"))
                 return
 
-            parsed = urlparse(get_database_url())
-            host = parsed.hostname or "localhost"
-            port = parsed.port or 5432
+            db_url = get_database_url()
             ready = False
             for _ in range(30):
-                try:
-                    with socket.create_connection((host, port), timeout=0.5):
-                        ready = True
-                        break
-                except OSError:
-                    await asyncio.sleep(0.5)
+                if await asyncio.to_thread(
+                    probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
+                ):
+                    ready = True
+                    break
+                await asyncio.sleep(0.5)
             if not ready:
                 self._show(
                     Text("Postgres container started, but port is not accepting connections yet.", style="#f9e2af")
@@ -1442,7 +1458,7 @@ class MachinaTUI(App[None]):
             self._show(Text(f"Failed to start Postgres: {exc}", style="#f38ba8"))
         finally:
             self._starting_postgres = False
-            await self._refresh_state()
+            await self._refresh_state(force=True)
 
     @staticmethod
     def _sidebar_profile_style(profile: RunProfile) -> str:
@@ -1455,7 +1471,35 @@ class MachinaTUI(App[None]):
             return "#2dd4bf"
         return "#71717a"
 
-    def _update_sidebar(self) -> None:
+    def _sidebar_render_key(self) -> tuple[Any, ...]:
+        ongoing, completed = self._partition_runs()
+        active = self._active_run()
+        active_stages = (
+            RunStatus.RUNNING,
+            RunStatus.INTEGRATING,
+            RunStatus.DOR_PENDING,
+        )
+        has_shimmering = any(r.status in active_stages for r in ongoing[:6])
+        return (
+            self.pg_online,
+            self._starting_postgres,
+            bool(self.docker_version),
+            self._t3_model,
+            self._new_run_page,
+            active.id if active is not None else None,
+            len(ongoing),
+            tuple((r.id, r.title, r.profile.value, r.status.value) for r in ongoing[:6]),
+            len(completed),
+            tuple((r.id, r.title, r.profile.value, r.status.value) for r in completed[:6]),
+            self._shimmer_frame if has_shimmering else None,
+        )
+
+    def _update_sidebar(self, *, force: bool = False) -> None:
+        render_key = self._sidebar_render_key()
+        if not force and render_key == self._last_sidebar_key:
+            return
+        self._last_sidebar_key = render_key
+
         ongoing_glyphs = ("✦", "✧", "⋆", "✧")
         ongoing_glyph_styles = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
         txt = Text()
@@ -1578,8 +1622,20 @@ class MachinaTUI(App[None]):
     async def _with_store(self, fn: Any) -> Any:
         if self._injected_store is not None:
             return await fn(self._injected_store)
-        async with MachinaStore() as managed:
-            return await fn(managed)
+        if self._managed_store is None:
+            managed = MachinaStore()
+            try:
+                await managed.open()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await managed.close()
+                raise
+            self._managed_store = managed
+        try:
+            return await fn(self._managed_store)
+        except Exception:
+            await self._close_managed_store()
+            raise
 
     def _is_verifying_now(self) -> bool:
         """Return True if any in-progress task is actively running quality/DoD verification."""
@@ -1871,8 +1927,125 @@ class MachinaTUI(App[None]):
 
         return Group(*blocks)
 
-    def _render_live_board(self) -> None:
+    @staticmethod
+    def _review_doc_key(doc: ReviewDocument | None) -> tuple[Any, ...] | None:
+        if doc is None:
+            return None
+        return (
+            doc.kind,
+            doc.version,
+            doc.confirmed,
+            doc.source,
+            tuple(doc.user_stories),
+            tuple(doc.acceptance_criteria),
+            tuple(doc.scope),
+            tuple(doc.risks_and_dependencies),
+            tuple(doc.items),
+            tuple(doc.change_notes),
+        )
+
+    def _board_render_key(self) -> tuple[Any, ...]:
+        if self._review_active:
+            return (
+                "review",
+                self._review_stage,
+                self._review_status,
+                self._review_intent,
+                self._review_draft_id,
+                self._review_proposing_change,
+                self._review_doc_key(self._review_dor),
+                self._review_doc_key(self._review_dod),
+                self._shimmer_frame if self._review_status in ("drafting", "revising") else None,
+            )
+        if self._new_run_page:
+            return ("new_run_page",)
+        active = self._active_run()
+        if active is None:
+            return ("empty",)
+        active_key = (
+            active.id,
+            active.title,
+            active.profile.value,
+            active.status.value,
+            active.pr_url,
+            active.created_at,
+            active.updated_at,
+        )
+        stories_key = tuple(
+            (
+                s.id,
+                s.title,
+                s.story_text,
+                tuple((ac.id, ac.given, ac.when, ac.then) for ac in s.acceptance_criteria),
+            )
+            for s in self.active_stories
+        )
+        tasks_key = tuple(
+            (
+                t.id,
+                t.title,
+                t.status.value,
+                t.attempts,
+                t.max_retries,
+                t.claimed_by,
+                t.model_name,
+                t.platform,
+                t.status_message,
+                t.started_at,
+                t.updated_at,
+            )
+            for t in self.active_tasks
+        )
+        gates_key = tuple(
+            (
+                g.id,
+                g.task_id,
+                g.gate_type.value,
+                g.passed,
+                g.duration_ms,
+                g.created_at,
+                g.sanitized_trace,
+                tuple(g.scope_warnings),
+                tuple(
+                    (c.name, c.command, c.exit_code, c.passed, c.stdout, c.stderr, c.duration_ms)
+                    for c in g.checks
+                ),
+            )
+            for g in self.active_gates
+        )
+        events_key = tuple(
+            (
+                getattr(ev, "id", None),
+                getattr(ev, "task_id", None),
+                getattr(ev, "event_type", None),
+                getattr(ev, "created_at", None),
+                json.dumps(getattr(ev, "payload", None) or {}, sort_keys=True, default=str),
+            )
+            for ev in self.active_events
+        )
+        shimmer_key = (
+            self._shimmer_frame
+            if self.active_tab == "overview" and not self._is_completed_run(active)
+            else None
+        )
+        return (
+            "board",
+            self.active_tab,
+            active_key,
+            stories_key,
+            tasks_key,
+            gates_key,
+            events_key,
+            shimmer_key,
+        )
+
+    def _render_live_board(self, *, force: bool = False) -> None:
         """Render the active inspection tab (`overview`, `stories`, `gates`, `events`, `report`)."""
+        render_key = self._board_render_key()
+        if not force and render_key == self._last_board_key:
+            return
+        self._last_board_key = render_key
+
         board = self.query_one("#live-board", Static)
         tab_bar = self.query_one("#tab-bar")
         if self._review_active:
@@ -3316,22 +3489,43 @@ class MachinaTUI(App[None]):
 
         return Group(*blocks)
 
-    async def _refresh_state(self) -> None:
+    async def _compute_detail_key(
+        self, store: Any, active: RunRecord
+    ) -> tuple[Any, ...] | None:
+        sig_fn = getattr(store, "get_run_state_signature", None)
+        if callable(sig_fn):
+            sig = await sig_fn(active.id)
+            return (
+                "sig",
+                active.id,
+                active.status.value,
+                active.title,
+                active.pr_url,
+                str(active.updated_at or ""),
+                sig,
+            )
+        if self._is_completed_run(active):
+            return (
+                "completed",
+                active.id,
+                active.status.value,
+                active.title,
+                active.pr_url,
+                str(active.updated_at or ""),
+            )
+        return None
+
+    async def _refresh_state(self, force: bool = False) -> None:
         def _probe_docker() -> str | None:
             try:
-                return DockerRunner(DockerConfig()).ensure_available()
+                return DockerRunner(DockerConfig()).ensure_available(force_refresh=force)
             except DockerUnavailableError:
                 return None
 
+        db_url = get_database_url()
+
         def _probe_postgres() -> bool:
-            parsed = urlparse(get_database_url())
-            host = parsed.hostname or "localhost"
-            port = parsed.port or 5432
-            try:
-                with socket.create_connection((host, port), timeout=0.25):
-                    return True
-            except OSError:
-                return False
+            return probe_postgres_ready(db_url, force_refresh=force)
 
         self.docker_version = await asyncio.to_thread(_probe_docker)
 
@@ -3343,29 +3537,35 @@ class MachinaTUI(App[None]):
                 self.runs = await s.list_runs(limit=20)
                 active = self._active_run()
                 if active is not None:
-                    self.active_stories = await s.list_stories(active.id)
-                    self.active_tasks = await s.list_tasks(active.id)
-                    self.active_gates = await s.list_gate_runs(active.id)
-                    self.active_events = await s.list_events(active.id, limit=25)
+                    detail_key = await self._compute_detail_key(s, active)
+                    if force or detail_key is None or detail_key != self._last_detail_key:
+                        self.active_stories = await s.list_stories(active.id)
+                        self.active_tasks = await s.list_tasks(active.id)
+                        self.active_gates = await s.list_gate_runs(active.id)
+                        self.active_events = await s.list_events(active.id, limit=25)
+                        self._last_detail_key = detail_key
                 else:
                     self.active_stories = []
                     self.active_tasks = []
                     self.active_gates = []
                     self.active_events = []
+                    self._last_detail_key = None
 
             await self._with_store(_load)
             self.pg_online = True
         except (psycopg.Error, OSError, RuntimeError):
+            invalidate_db_probe_cache(db_url)
             self.pg_online = False
             self.runs = []
             self.active_stories = []
             self.active_tasks = []
             self.active_gates = []
             self.active_events = []
+            self._last_detail_key = None
 
-        self._update_sidebar()
+        self._update_sidebar(force=force)
         self._sync_planning_session()
-        self._render_live_board()
+        self._render_live_board(force=force)
 
     def _sync_planning_session(self) -> None:
         """Reload persisted planning session drafted/revised by T3 Code via MCP."""
@@ -3602,40 +3802,18 @@ class MachinaTUI(App[None]):
                 if self._injected_t3_launcher is not None:
                     thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
                 else:
-                    t3_bin = shutil.which("t3")
-                    if not t3_bin:
-                        raise FileNotFoundError(
-                            "`t3` CLI not found on PATH — use Copy and paste into T3 Code."
-                        )
-                    cmd = [t3_bin, "thread", "start", "--title", title]
-                    if prov and model:
-                        cmd.extend(["--provider", prov, "--model", model])
-                    cmd.extend(["--json", repo, "-"])
-                    proc = await asyncio.to_thread(
-                        subprocess.run,
-                        cmd,
-                        input=prompt_text,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        check=False,
+                    result = await asyncio.to_thread(
+                        dispatch_t3_prompt,
+                        repo_path=repo,
+                        title=title,
+                        prompt_text=prompt_text,
+                        provider=prov,
+                        model=model,
                         timeout=30,
+                        which_fn=shutil.which,
+                        run_fn=subprocess.run,
                     )
-                    if proc.returncode != 0:
-                        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-                        raise RuntimeError(detail)
-                    raw_out = proc.stdout.strip()
-                    thread_id = raw_out
-                    try:
-                        parsed = json.loads(raw_out)
-                        thread_id = str(
-                            parsed.get("threadId")
-                            or parsed.get("id")
-                            or parsed.get("thread", {}).get("id")
-                            or raw_out
-                        )
-                    except json.JSONDecodeError:
-                        pass
+                    thread_id = result.thread_id
 
                 self._hide_handoff()
                 ok = Text()
@@ -3668,46 +3846,32 @@ class MachinaTUI(App[None]):
             else f"[plan] {session.intent[:48]}"
         )
         repo = session.repo_path
+        existing_thread_id = session.t3_thread_id or (
+            self._review_t3_thread_id
+            if self._review_draft_id in (None, session.draft_id)
+            else None
+        )
         try:
             if self._injected_t3_launcher is not None:
                 thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
             else:
-                t3_bin = shutil.which("t3")
-                if not t3_bin:
-                    raise FileNotFoundError("`t3` CLI not found on PATH.")
                 prov = self.query_one("#ho-provider", Input).value.strip()
                 model = self.query_one("#ho-model", Input).value.strip()
-                cmd = [t3_bin, "thread", "start", "--title", title]
-                if prov and model:
-                    cmd.extend(["--provider", prov, "--model", model])
-                    if prov.startswith("antigravity"):
-                        cmd.extend(["--option", "thought_level=low"])
-                cmd.extend(["--json", repo, "-"])
-                proc = await asyncio.to_thread(
-                    subprocess.run,
-                    cmd,
-                    input=prompt_text,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=False,
+                thought_level = "low" if prov.startswith("antigravity") else None
+                result = await asyncio.to_thread(
+                    dispatch_t3_prompt,
+                    repo_path=repo,
+                    title=title,
+                    prompt_text=prompt_text,
+                    existing_thread_id=existing_thread_id,
+                    provider=prov,
+                    model=model,
+                    thought_level=thought_level,
                     timeout=30,
+                    which_fn=shutil.which,
+                    run_fn=subprocess.run,
                 )
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-                    raise RuntimeError(detail)
-                raw_out = proc.stdout.strip()
-                thread_id = raw_out
-                try:
-                    parsed = json.loads(raw_out)
-                    thread_id = str(
-                        parsed.get("threadId")
-                        or parsed.get("id")
-                        or parsed.get("thread", {}).get("id")
-                        or raw_out
-                    )
-                except json.JSONDecodeError:
-                    pass
+                thread_id = result.thread_id
 
             if thread_id:
                 self._review_t3_thread_id = str(thread_id)
@@ -4080,7 +4244,7 @@ class MachinaTUI(App[None]):
             return
 
         if cmd == "/doctor":
-            await self._refresh_state()
+            await self._refresh_state(force=True)
             txt = Text()
             txt.append(f"git      : {shutil.which('git') or 'MISSING'}\n", style="#bac2de")
             txt.append(f"gh       : {shutil.which('gh') or 'MISSING'}\n", style="#bac2de")

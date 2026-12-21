@@ -2928,3 +2928,329 @@ async def test_tui_t3_thread_start_pipes_multiline_prompt_over_stdin(
         assert piped_handoff.startswith(multiline_prompt)
         assert "machina_submit_plan" in piped_handoff
 
+
+@pytest.mark.asyncio
+async def test_tui_planning_revision_reuses_t3_thread_and_falls_back_on_stale(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from machina.planning_docs import create_planning_session, load_planning_session
+
+    t3_calls: list[list[str]] = []
+    fail_send = [False]
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/bin/t3" if name == "t3" else None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if not cmd or cmd[0] != "/fake/bin/t3":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        t3_calls.append(list(cmd))
+        if cmd[1:3] == ["thread", "send"]:
+            if fail_send[0]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="thread expired")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=f'{{"threadId": "thread-plan-{len(t3_calls)}"}}',
+            stderr="",
+        )
+
+    monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
+    monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        session = create_planning_session(
+            tmp_path, profile=RunProfile.OPTIMIZE, intent="Speed up TUI polling"
+        )
+        app._review_draft_id = session.draft_id
+
+        # 1. Initial launch spawns a new thread
+        await app._launch_planning_agent(session)
+        assert len(t3_calls) == 1
+        assert t3_calls[0][1:3] == ["thread", "start"]
+        assert app._review_t3_thread_id == "thread-plan-1"
+        persisted = load_planning_session(tmp_path, session.draft_id)
+        assert persisted is not None and persisted.t3_thread_id == "thread-plan-1"
+
+        # 2. Planning revision reuses existing thread via `t3 thread send`
+        await app._launch_planning_agent(persisted, feedback="Add latency benchmark")
+        assert len(t3_calls) == 2
+        assert t3_calls[1] == ["/fake/bin/t3", "thread", "send", "--json", "thread-plan-1", "-"]
+        assert app._review_t3_thread_id == "thread-plan-1"
+
+        # 3. Stale thread falls back to `t3 thread start` and updates stored thread_id
+        fail_send[0] = True
+        await app._launch_planning_agent(persisted, feedback="Also cover cache eviction")
+        assert len(t3_calls) == 4
+        assert t3_calls[2] == ["/fake/bin/t3", "thread", "send", "--json", "thread-plan-1", "-"]
+        assert t3_calls[3][1:3] == ["thread", "start"]
+        assert app._review_t3_thread_id == "thread-plan-4"
+        persisted_after = load_planning_session(tmp_path, session.draft_id)
+        assert persisted_after is not None and persisted_after.t3_thread_id == "thread-plan-4"
+
+
+@pytest.mark.asyncio
+async def test_tui_refresh_skips_unchanged_db_queries_and_widget_redraws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+
+    class _CountingSignatureStore(InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.counts: dict[str, int] = {
+                "list_runs": 0,
+                "signature": 0,
+                "list_stories": 0,
+                "list_tasks": 0,
+                "list_gates": 0,
+                "list_events": 0,
+            }
+            self.version = 1
+            self.detail_delay = 0.0
+
+        async def list_runs(self, limit: int = 20) -> list[RunRecord]:
+            self.counts["list_runs"] += 1
+            return await super().list_runs(limit=limit)
+
+        async def get_run_state_signature(
+            self, run_id: str
+        ) -> tuple[int, int, str, int, str, int, int]:
+            self.counts["signature"] += 1
+            return (
+                len(self.stories.get(run_id, [])),
+                len(self.tasks.get(run_id, {})),
+                f"v{self.version}",
+                len(self.gates.get(run_id, [])),
+                "",
+                len(self.events.get(run_id, [])),
+                self.version,
+            )
+
+        async def list_stories(self, run_id: str) -> list[Story]:
+            self.counts["list_stories"] += 1
+            if self.detail_delay:
+                await asyncio.sleep(self.detail_delay)
+            return await super().list_stories(run_id)
+
+        async def list_tasks(self, run_id: str) -> list[TaskRecord]:
+            self.counts["list_tasks"] += 1
+            return await super().list_tasks(run_id)
+
+        async def list_gate_runs(
+            self, run_id: str, task_id: str | None = None
+        ) -> list[GateRunRecord]:
+            self.counts["list_gates"] += 1
+            return await super().list_gate_runs(run_id, task_id=task_id)
+
+        async def list_events(self, run_id: str, limit: int = 100) -> list[object]:
+            self.counts["list_events"] += 1
+            return await super().list_events(run_id, limit=limit)
+
+    store = _CountingSignatureStore()
+    store.runs["run-opt-1"] = RunRecord(
+        id="run-opt-1",
+        title="Optimize polling",
+        repo_path="/tmp/demo",
+        profile=RunProfile.OPTIMIZE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-opt-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    store.tasks["run-opt-1"] = {
+        "T1": TaskRecord(
+            run_id="run-opt-1",
+            id="T1",
+            title="Cache probes",
+            status=TaskStatus.IN_PROGRESS,
+        )
+    }
+
+    docker_calls: list[bool] = []
+
+    def _fake_ensure_available(self: object, *, force_refresh: bool = False) -> str:
+        del self
+        docker_calls.append(force_refresh)
+        return "27.3.1"
+
+    monkeypatch.setattr("machina.tui.DockerRunner.ensure_available", _fake_ensure_available)
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        sb_widget = app.query_one("#sidebar-content", Static)
+        board_widget = app.query_one("#live-board", Static)
+        sb_updates = [0]
+        board_updates = [0]
+        orig_sb_update = sb_widget.update
+        orig_board_update = board_widget.update
+
+        def _counted_sb_update(*args: object, **kwargs: object) -> object:
+            sb_updates[0] += 1
+            return orig_sb_update(*args, **kwargs)  # type: ignore[arg-type]
+
+        def _counted_board_update(*args: object, **kwargs: object) -> object:
+            board_updates[0] += 1
+            return orig_board_update(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(sb_widget, "update", _counted_sb_update)
+        monkeypatch.setattr(board_widget, "update", _counted_board_update)
+
+        # Steady-state polls skip detail queries and widget redraws
+        before_details = (
+            store.counts["list_stories"],
+            store.counts["list_tasks"],
+            store.counts["list_gates"],
+            store.counts["list_events"],
+        )
+        for _ in range(5):
+            await app._refresh_state()
+
+        after_details = (
+            store.counts["list_stories"],
+            store.counts["list_tasks"],
+            store.counts["list_gates"],
+            store.counts["list_events"],
+        )
+        assert after_details == before_details
+        assert sb_updates[0] == 0
+        assert board_updates[0] == 0
+
+        # State change immediately fetches details and redraws live widgets
+        store.version = 2
+        store.tasks["run-opt-1"]["T1"] = store.tasks["run-opt-1"]["T1"].model_copy(
+            update={"status_message": "Running benchmark..."}
+        )
+        await app._refresh_state()
+        assert store.counts["list_tasks"] == before_details[1] + 1
+        assert board_updates[0] == 1
+
+        # Shimmer tick immediately redraws ongoing sidebar & live overview board
+        app._tick_shimmer()
+        assert sb_updates[0] == 1
+        assert board_updates[0] == 2
+
+        # /doctor forces fresh probes
+        docker_calls.clear()
+        await app._handle_slash_command("/doctor")
+        assert True in docker_calls
+
+        # Latency reduction: steady-state refresh loop vs forced detail queries
+        store.detail_delay = 0.01
+        t0 = time.perf_counter()
+        for _ in range(6):
+            await app._refresh_state(force=True)
+        forced_elapsed = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        for _ in range(6):
+            await app._refresh_state()
+        steady_elapsed = time.perf_counter() - t1
+
+        assert steady_elapsed < forced_elapsed * 0.5
+
+
+@pytest.mark.asyncio
+async def test_tui_reuses_managed_store_pool_and_closes_on_error_and_unmount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_stores: list[object] = []
+
+    class _FakeManagedStore:
+        def __init__(self) -> None:
+            self.open_count = 0
+            self.close_count = 0
+            self.fail_next = False
+            created_stores.append(self)
+
+        async def open(self) -> None:
+            self.open_count += 1
+
+        async def close(self) -> None:
+            self.close_count += 1
+
+        async def list_runs(self, limit: int = 20) -> list[RunRecord]:
+            del limit
+            if self.fail_next:
+                raise RuntimeError("pool dropped")
+            return []
+
+    monkeypatch.setattr("machina.tui.MachinaStore", _FakeManagedStore)
+    monkeypatch.setattr("machina.tui.probe_postgres_ready", lambda *a, **k: True)
+    monkeypatch.setattr("machina.tui.DockerRunner.ensure_available", lambda self, **k: "27.3.1")
+
+    app = MachinaTUI()
+
+    async with app.run_test(size=(100, 32)) as pilot:
+        await pilot.pause()
+        await app._refresh_state()
+        await app._refresh_state()
+        assert len(created_stores) == 1
+        first_store = created_stores[0]
+        assert first_store.open_count == 1  # type: ignore[attr-defined]
+        assert first_store.close_count == 0  # type: ignore[attr-defined]
+
+        # Error closes and resets the managed store
+        first_store.fail_next = True  # type: ignore[attr-defined]
+        await app._refresh_state()
+        assert first_store.close_count == 1  # type: ignore[attr-defined]
+        assert app._managed_store is None
+
+        # Next healthy poll opens a fresh store
+        await app._refresh_state()
+        assert len(created_stores) == 2
+        second_store = created_stores[1]
+        assert second_store.open_count == 1  # type: ignore[attr-defined]
+
+    # Exiting app (on_unmount) closes the active managed store
+    assert second_store.close_count == 1  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_store_get_run_state_signature_single_query() -> None:
+    from contextlib import asynccontextmanager
+
+    from machina.db.store import MachinaStore
+
+    executed: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeCursor:
+        async def fetchone(self) -> dict[str, object]:
+            return {
+                "story_count": 2,
+                "task_count": 3,
+                "max_task_updated": "2026-12-21 21:00:00+00",
+                "gate_count": 4,
+                "max_gate_created": "2026-12-21 21:05:00+00",
+                "event_count": 9,
+                "max_event_id": 42,
+            }
+
+    class _FakeConn:
+        async def execute(self, sql: str, params: tuple[object, ...]) -> _FakeCursor:
+            executed.append((sql, params))
+            return _FakeCursor()
+
+    class _FakePool:
+        @asynccontextmanager
+        async def connection(self) -> object:
+            yield _FakeConn()
+
+    store = MachinaStore("postgresql://fake/db")
+    store._pool = _FakePool()  # type: ignore[assignment]
+
+    sig = await store.get_run_state_signature("run-sig-1")
+    assert len(executed) == 1
+    assert sig == (2, 3, "2026-12-21 21:00:00+00", 4, "2026-12-21 21:05:00+00", 9, 42)
+
+

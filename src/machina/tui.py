@@ -51,6 +51,13 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
+from machina.planning_docs import (
+    ReviewDocument,
+    apply_document_feedback,
+    default_dod_document,
+    default_dor_document,
+    format_review_docs_for_prompt,
+)
 from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
 from machina.workers.planner import LLMPlanner
 
@@ -583,6 +590,13 @@ class MachinaTUI(App[None]):
         self._pending_handoff: tuple[RunProfile, str, str] | None = None
         self._new_run_page: bool = False
         self._attached_images: list[Path] = []
+        self._review_active: bool = False
+        self._review_stage: str = "dor"
+        self._review_profile: RunProfile | None = None
+        self._review_intent: str = ""
+        self._review_dor: ReviewDocument | None = None
+        self._review_dod: ReviewDocument | None = None
+        self._review_proposing_change: bool = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -606,6 +620,11 @@ class MachinaTUI(App[None]):
                     yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
                     yield Static("Abort", id="act-abort", classes="action-btn -danger")
                     yield Static("Stop & Clear", id="act-stop-clear", classes="action-btn -danger")
+                    yield Static(
+                        "Propose Change", id="act-propose-change", classes="action-btn -neutral"
+                    )
+                    yield Static("Confirm", id="act-confirm-review", classes="action-btn -approve")
+                    yield Static("Cancel", id="act-cancel-review", classes="action-btn -danger")
                 yield Static("", id="command-log")
             with Vertical(id="handoff-box"):
                 yield Static("", id="handoff-title")
@@ -839,7 +858,87 @@ class MachinaTUI(App[None]):
         if self._click_hits_prompt(event):
             self._focus_prompt()
 
+    def _cancel_planning_review(self) -> None:
+        self._review_active = False
+        self._review_stage = "dor"
+        self._review_profile = None
+        self._review_intent = ""
+        self._review_dor = None
+        self._review_dod = None
+        self._review_proposing_change = False
+        prompt = self.query_one("#prompt-input", Input)
+        prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
+        self._render_live_board()
+
+    async def _proceed_after_review(
+        self,
+        profile: RunProfile,
+        intent: str,
+        dor: ReviewDocument,
+        dod: ReviewDocument,
+    ) -> None:
+        review_docs_text = format_review_docs_for_prompt(dor, dod)
+        if self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"):
+            await self._start_llm_run(profile, intent)
+            return
+        await self._show_handoff(profile, intent, review_docs_text=review_docs_text)
+
     async def _run_contextual_action(self, widget_id: str) -> bool:
+        if widget_id in ("act-propose-change", "act-confirm-review", "act-cancel-review"):
+            if not self._review_active:
+                return False
+            if widget_id == "act-cancel-review":
+                self._cancel_planning_review()
+                return True
+            if widget_id == "act-propose-change":
+                self._review_proposing_change = True
+                stage_label = "DoR" if self._review_stage == "dor" else "DoD"
+                prompt = self.query_one("#prompt-input", Input)
+                prompt.placeholder = (
+                    f"Describe the change to {stage_label} "
+                    "(e.g. add security review, remove 2)..."
+                )
+                self._focus_prompt()
+                self._render_live_board()
+                return True
+            if widget_id == "act-confirm-review":
+                if self._review_stage == "dor":
+                    if self._review_dor is not None:
+                        self._review_dor.confirmed = True
+                    self._review_stage = "dod"
+                    self._review_proposing_change = False
+                    prompt = self.query_one("#prompt-input", Input)
+                    prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
+                    self._render_live_board()
+                    return True
+                if self._review_stage == "dod":
+                    if (
+                        self._review_profile is None
+                        or self._review_dor is None
+                        or self._review_dod is None
+                    ):
+                        self._cancel_planning_review()
+                        return False
+                    self._review_dod.confirmed = True
+                    profile = self._review_profile
+                    intent = self._review_intent
+                    dor = self._review_dor
+                    dod = self._review_dod
+                    self._review_active = False
+                    self._review_proposing_change = False
+                    self._review_stage = "dor"
+                    self._review_profile = None
+                    self._review_intent = ""
+                    self._review_dor = None
+                    self._review_dod = None
+                    prompt = self.query_one("#prompt-input", Input)
+                    prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
+                    self._render_live_board()
+                    await self._proceed_after_review(profile, intent, dor, dod)
+                    self._focus_prompt()
+                    return True
+            return False
+
         active = self._active_run()
         if active is None:
             return False
@@ -991,6 +1090,11 @@ class MachinaTUI(App[None]):
                     event.stop()
                     event.prevent_default()
                     return
+            elif event.key == "escape" and self._review_active:
+                self._cancel_planning_review()
+                event.stop()
+                event.prevent_default()
+                return
             elif event.key == "escape" and self._pending_handoff is not None:
                 self._hide_handoff()
                 event.stop()
@@ -1364,10 +1468,74 @@ class MachinaTUI(App[None]):
             pct = min(99, int(score))
         return pct, stages
 
+    def _build_planning_review_view(self) -> RenderableType:
+        is_dor = self._review_stage == "dor"
+        doc = self._review_dor if is_dor else self._review_dod
+        step_label = "Step 1 of 2" if is_dor else "Step 2 of 2"
+        title = "Definition of Ready" if is_dor else "Definition of Done"
+        version = doc.version if doc is not None else 1
+
+        blocks: list[RenderableType] = []
+
+        step_hdr = Text()
+        step_hdr.append("Planning Review · ", style="bold #a78bfa")
+        step_hdr.append(step_label, style="#c4b5fd")
+        blocks.append(step_hdr)
+
+        title_line = Text()
+        title_line.append(title, style="bold #f4f4f5")
+        title_line.append("  ", style="#52525b")
+        title_line.append(f"v{version}", style=f"bold {_BRAND_PURPLE}")
+        blocks.append(title_line)
+
+        if self._review_intent:
+            req_line = Text()
+            req_line.append("Request: ", style="#71717a")
+            req_line.append(self._review_intent, style="#e4e4e7")
+            blocks.append(req_line)
+
+        blocks.append(Rule(style="#8b5cf6"))
+
+        items = doc.items if doc is not None else []
+        for idx, item in enumerate(items, start=1):
+            row = Text()
+            row.append(f"{idx}. ", style=f"bold {_BRAND_PURPLE}")
+            row.append(item, style="#e4e4e7")
+            blocks.append(Padding(row, (0, 0, 0, 2)))
+
+        change_notes = doc.change_notes if doc is not None else []
+        if change_notes:
+            blocks.append(Text(""))
+            blocks.append(Text("Revision history", style="bold #c4b5fd"))
+            last_idx = len(change_notes) - 1
+            for idx, note in enumerate(change_notes):
+                style = "#e4e4e7" if idx == last_idx else "#71717a"
+                prefix = "● " if idx == last_idx else "· "
+                line = Text()
+                line.append(prefix, style=_BRAND_PURPLE if idx == last_idx else "#52525b")
+                line.append(note, style=style)
+                blocks.append(Padding(line, (0, 0, 0, 2)))
+
+        if self._review_proposing_change:
+            blocks.append(Text(""))
+            blocks.append(
+                Text(
+                    "Type your requested change below and press Enter to generate the next version.",
+                    style="bold #c4b5fd",
+                )
+            )
+
+        return Group(*blocks)
+
     def _render_live_board(self) -> None:
         """Render the active inspection tab (`overview`, `stories`, `gates`, `events`, `report`)."""
         board = self.query_one("#live-board", Static)
         tab_bar = self.query_one("#tab-bar")
+        if self._review_active:
+            tab_bar.display = False
+            board.update(self._build_planning_review_view())
+            self._update_action_bar(self._active_run())
+            return
         if self._new_run_page:
             tab_bar.display = False
             self._action_context = ("", None)
@@ -1384,6 +1552,7 @@ class MachinaTUI(App[None]):
         if active is None:
             tab_bar.display = False
             board.update("")
+            self._update_action_bar(None)
             return
         tab_bar.display = True
 
@@ -1458,6 +1627,35 @@ class MachinaTUI(App[None]):
 
     def _update_action_bar(self, active: RunRecord | None) -> None:
         bar = self.query_one("#action-bar", Horizontal)
+        label = self.query_one("#action-label", Static)
+        btn_approve = self.query_one("#act-approve", Static)
+        btn_reject = self.query_one("#act-reject", Static)
+        btn_run_t3 = self.query_one("#act-run-t3", Static)
+        btn_grant = self.query_one("#act-grant-retries", Static)
+        btn_manual = self.query_one("#act-manual-fix", Static)
+        btn_abort = self.query_one("#act-abort", Static)
+        btn_stop = self.query_one("#act-stop-clear", Static)
+        btn_propose = self.query_one("#act-propose-change", Static)
+        btn_confirm = self.query_one("#act-confirm-review", Static)
+        btn_cancel = self.query_one("#act-cancel-review", Static)
+
+        if self._review_active:
+            new_ctx: tuple[str, str | None] = ("review", self._review_stage)
+            self._action_context = new_ctx
+            label.update("DoR review:" if self._review_stage == "dor" else "DoD review:")
+            btn_approve.display = False
+            btn_reject.display = False
+            btn_run_t3.display = False
+            btn_grant.display = False
+            btn_manual.display = False
+            btn_abort.display = False
+            btn_stop.display = False
+            btn_propose.display = True
+            btn_confirm.display = True
+            btn_cancel.display = True
+            bar.display = True
+            return
+
         if active is None or self.active_tab != "overview":
             self._action_context = ("", None)
             bar.display = False
@@ -1470,7 +1668,7 @@ class MachinaTUI(App[None]):
         )
         ready_tasks = [t for t in self.active_tasks if t.status == TaskStatus.READY]
         if active.status == RunStatus.AWAITING_APPROVAL:
-            new_ctx: tuple[str, str | None] = ("approval", active.id)
+            new_ctx = ("approval", active.id)
         elif escalated is not None:
             new_ctx = ("escalated", escalated.id)
         elif active.status == RunStatus.RUNNING and ready_tasks:
@@ -1484,14 +1682,9 @@ class MachinaTUI(App[None]):
             return
         self._action_context = new_ctx
         kind, ref_id = new_ctx
-        label = self.query_one("#action-label", Static)
-        btn_approve = self.query_one("#act-approve", Static)
-        btn_reject = self.query_one("#act-reject", Static)
-        btn_run_t3 = self.query_one("#act-run-t3", Static)
-        btn_grant = self.query_one("#act-grant-retries", Static)
-        btn_manual = self.query_one("#act-manual-fix", Static)
-        btn_abort = self.query_one("#act-abort", Static)
-        btn_stop = self.query_one("#act-stop-clear", Static)
+        btn_propose.display = False
+        btn_confirm.display = False
+        btn_cancel.display = False
 
         if kind == "approval":
             label.update("Action:")
@@ -2896,9 +3089,11 @@ class MachinaTUI(App[None]):
                 Text(f"✓ Detached {selector} ({len(updated)} remaining).", style="#a6e3a1")
             )
 
-    def _build_handoff_prompt(self, profile: RunProfile, intent: str) -> str:
+    def _build_handoff_prompt(
+        self, profile: RunProfile, intent: str, review_docs_text: str = ""
+    ) -> str:
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
-        return (
+        base = (
             f"Use the registered `machina` MCP server to execute a `{profile.value}` run "
             f"in `{self.repo_path}`.\n\n"
             f"Request: {formatted_intent}\n\n"
@@ -2910,9 +3105,16 @@ class MachinaTUI(App[None]):
             "`machina_report_status`, implement inside the isolated worktree, verify with "
             "`machina_verify_task`, and merge with `machina_merge_task`."
         )
+        if review_docs_text.strip():
+            return f"{base}\n\n{review_docs_text.strip()}"
+        return base
 
-    async def _show_handoff(self, profile: RunProfile, intent: str) -> None:
-        prompt_text = self._build_handoff_prompt(profile, intent)
+    async def _show_handoff(
+        self, profile: RunProfile, intent: str, review_docs_text: str = ""
+    ) -> None:
+        prompt_text = self._build_handoff_prompt(
+            profile, intent, review_docs_text=review_docs_text
+        )
         self._pending_handoff = (profile, intent, prompt_text)
         self._attached_images.clear()
         await self._refresh_attachments_bar()
@@ -3021,10 +3223,16 @@ class MachinaTUI(App[None]):
                 self._show(err)
 
     async def _start_guided_run(self, profile: RunProfile, intent: str) -> None:
-        if self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"):
-            await self._start_llm_run(profile, intent)
-            return
-        await self._show_handoff(profile, intent)
+        self._review_active = True
+        self._review_stage = "dor"
+        self._review_profile = profile
+        self._review_intent = intent
+        self._review_dor = default_dor_document(profile)
+        self._review_dod = default_dod_document(profile)
+        self._review_proposing_change = False
+        self._new_run_page = False
+        self._set_guided_profile(None)
+        self._render_live_board()
 
     async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
         if self._planning_in_progress:
@@ -3114,6 +3322,25 @@ class MachinaTUI(App[None]):
         )
         if is_slash_cmd:
             await self._handle_slash_command(raw)
+        elif self._review_active:
+            is_dor = self._review_stage == "dor"
+            current_doc = self._review_dor if is_dor else self._review_dod
+            if current_doc is not None:
+                updated_doc = apply_document_feedback(current_doc, raw)
+                if is_dor:
+                    self._review_dor = updated_doc
+                    label = "Definition of Ready"
+                else:
+                    self._review_dod = updated_doc
+                    label = "Definition of Done"
+                self._review_proposing_change = False
+                event.input.placeholder = (
+                    "Pick Feature / Bugfix / Optimize, or type / for commands"
+                )
+                self._render_live_board()
+                self._show(
+                    Text(f"✓ Updated {label} to v{updated_doc.version}", style="#a6e3a1")
+                )
         elif is_probably_image_path(raw) and (
             await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
             or _looks_like_explicit_image_path(raw)

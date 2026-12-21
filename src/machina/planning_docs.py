@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -21,8 +22,30 @@ class ReviewDocument(BaseModel):
     kind: Literal["dor", "dod"]
     version: int = 1
     items: list[str]
+    user_stories: list[str] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    scope: list[str] = Field(default_factory=list)
+    risks_and_dependencies: list[str] = Field(default_factory=list)
+    source: Literal["default", "agent", "user"] = "default"
     change_notes: list[str] = Field(default_factory=list)
     confirmed: bool = False
+
+
+class PlanningSession(BaseModel):
+    """Persisted interactive planning session coordinated with T3 Code via MCP."""
+
+    draft_id: str
+    repo_path: str
+    profile: RunProfile
+    intent: str
+    stage: Literal["dor", "dod", "confirmed", "cancelled"] = "dor"
+    status: Literal["drafting", "ready_for_review", "revising", "confirmed", "cancelled"] = (
+        "drafting"
+    )
+    dor: ReviewDocument | None = None
+    dod: ReviewDocument | None = None
+    pending_feedback: str | None = None
+    t3_thread_id: str | None = None
 
 
 def default_dor_document(profile: RunProfile) -> ReviewDocument:
@@ -110,6 +133,11 @@ def apply_document_feedback(doc: ReviewDocument, feedback: str) -> ReviewDocumen
         kind=doc.kind,
         version=new_version,
         items=items,
+        user_stories=list(doc.user_stories),
+        acceptance_criteria=list(doc.acceptance_criteria),
+        scope=list(doc.scope),
+        risks_and_dependencies=list(doc.risks_and_dependencies),
+        source=doc.source,
         change_notes=[*doc.change_notes, f"v{new_version}: {cleaned_feedback}"],
         confirmed=False,
     )
@@ -152,11 +180,194 @@ def load_review_docs(
     return dor, dod
 
 
+def _format_doc_for_prompt(title: str, doc: ReviewDocument) -> str:
+    sections: list[str] = [f"{title} (v{doc.version}):"]
+    if doc.user_stories:
+        stories = "\n".join(f"- {item}" for item in doc.user_stories)
+        sections.append(f"User Stories:\n{stories}")
+    if doc.acceptance_criteria:
+        acs = "\n".join(f"- {item}" for item in doc.acceptance_criteria)
+        sections.append(f"Acceptance Criteria:\n{acs}")
+    if doc.scope:
+        scope_lines = "\n".join(f"- {item}" for item in doc.scope)
+        sections.append(f"Scope:\n{scope_lines}")
+    if doc.risks_and_dependencies:
+        risks = "\n".join(f"- {item}" for item in doc.risks_and_dependencies)
+        sections.append(f"Risks & Dependencies:\n{risks}")
+    item_lines = "\n".join(f"{idx}. {item}" for idx, item in enumerate(doc.items, start=1))
+    if item_lines:
+        sections.append(item_lines)
+    return "\n".join(sections)
+
+
 def format_review_docs_for_prompt(dor: ReviewDocument, dod: ReviewDocument) -> str:
     """Format confirmed DoR and DoD documents for inclusion in planner/handoff prompts."""
-    dor_lines = "\n".join(f"{idx}. {item}" for idx, item in enumerate(dor.items, start=1))
-    dod_lines = "\n".join(f"{idx}. {item}" for idx, item in enumerate(dod.items, start=1))
     return (
-        f"Definition of Ready (v{dor.version}):\n{dor_lines}\n\n"
-        f"Definition of Done (v{dod.version}):\n{dod_lines}"
+        f"{_format_doc_for_prompt('Definition of Ready', dor)}\n\n"
+        f"{_format_doc_for_prompt('Definition of Done', dod)}"
+    )
+
+
+def _planning_session_path(repo_path: Path, draft_id: str) -> Path:
+    return repo_path / ".machina" / "planning" / f"{draft_id}.json"
+
+
+def save_planning_session(repo_path: Path, session: PlanningSession) -> Path:
+    """Persist a PlanningSession JSON file under `.machina/planning/<draft_id>.json`."""
+    path = _planning_session_path(repo_path, session.draft_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(session.model_dump_json(indent=2), encoding="utf-8")
+    return path
+
+
+def load_planning_session(repo_path: Path, draft_id: str) -> PlanningSession | None:
+    """Load a persisted PlanningSession if present, else return None."""
+    path = _planning_session_path(repo_path, draft_id)
+    if not path.is_file():
+        return None
+    return PlanningSession.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def create_planning_session(
+    repo_path: Path,
+    *,
+    profile: RunProfile,
+    intent: str,
+    draft_id: str | None = None,
+) -> PlanningSession:
+    """Create and persist a new interactive planning session for T3 Code."""
+    resolved_id = draft_id or f"plan-{uuid.uuid4().hex[:8]}"
+    session = PlanningSession(
+        draft_id=resolved_id,
+        repo_path=str(repo_path.resolve()),
+        profile=profile,
+        intent=intent,
+    )
+    save_planning_session(repo_path, session)
+    return session
+
+
+def publish_planning_doc(
+    repo_path: Path,
+    draft_id: str,
+    kind: Literal["dor", "dod"],
+    *,
+    items: list[str],
+    user_stories: list[str] | None = None,
+    acceptance_criteria: list[str] | None = None,
+    scope: list[str] | None = None,
+    risks_and_dependencies: list[str] | None = None,
+    change_note: str | None = None,
+) -> PlanningSession:
+    """Publish a new version of the DoR or DoD document for a planning session."""
+    session = load_planning_session(repo_path, draft_id)
+    if session is None:
+        raise ValueError(f"Planning session not found: {draft_id}")
+
+    prev = session.dor if kind == "dor" else session.dod
+    new_version = 1 if prev is None else prev.version + 1
+    notes = list(prev.change_notes) if prev is not None else []
+    if change_note and change_note.strip():
+        notes.append(f"v{new_version}: {change_note.strip()}")
+
+    doc = ReviewDocument(
+        kind=kind,
+        version=new_version,
+        items=list(items),
+        user_stories=list(user_stories) if user_stories is not None else [],
+        acceptance_criteria=list(acceptance_criteria) if acceptance_criteria is not None else [],
+        scope=list(scope) if scope is not None else [],
+        risks_and_dependencies=(
+            list(risks_and_dependencies) if risks_and_dependencies is not None else []
+        ),
+        source="agent",
+        change_notes=notes,
+        confirmed=False,
+    )
+    if kind == "dor":
+        session.dor = doc
+    else:
+        session.dod = doc
+    session.pending_feedback = None
+    session.status = "ready_for_review"
+    save_planning_session(repo_path, session)
+    return session
+
+
+def submit_planning_feedback(
+    repo_path: Path,
+    draft_id: str,
+    feedback: str,
+) -> PlanningSession:
+    """Record user revision feedback on a planning session and mark it revising."""
+    session = load_planning_session(repo_path, draft_id)
+    if session is None:
+        raise ValueError(f"Planning session not found: {draft_id}")
+    session.pending_feedback = feedback.strip()
+    session.status = "revising"
+    save_planning_session(repo_path, session)
+    return session
+
+
+def confirm_planning_stage(repo_path: Path, draft_id: str) -> PlanningSession:
+    """Confirm the current planning stage (`dor` -> `dod`, `dod` -> `confirmed`)."""
+    session = load_planning_session(repo_path, draft_id)
+    if session is None:
+        raise ValueError(f"Planning session not found: {draft_id}")
+    if session.stage == "dor":
+        if session.dor is not None:
+            session.dor.confirmed = True
+        session.stage = "dod"
+    elif session.stage == "dod":
+        if session.dod is not None:
+            session.dod.confirmed = True
+        session.stage = "confirmed"
+        session.status = "confirmed"
+    save_planning_session(repo_path, session)
+    return session
+
+
+def build_planning_agent_prompt(
+    session: PlanningSession,
+    *,
+    feedback: str | None = None,
+) -> str:
+    """Build a prompt instructing T3 Code to draft or revise DoR/DoD via Machina MCP."""
+    if feedback and feedback.strip():
+        cleaned = feedback.strip()
+        return (
+            f"You are revising a Machina planning document in `{session.repo_path}`.\n\n"
+            f"Draft ID: `{session.draft_id}`\n"
+            f"Profile: `{session.profile.value}`\n"
+            f"Original request: {session.intent}\n"
+            f"Current stage: `{session.stage}`\n"
+            f"User requested change: {cleaned}\n\n"
+            "Instructions:\n"
+            f"1. Call `machina_get_planning_session(repo_path=\"{session.repo_path}\", "
+            f"draft_id=\"{session.draft_id}\")` to inspect the latest drafted documents.\n"
+            "2. Inspect the repository as needed so your revision is grounded in the codebase.\n"
+            f"3. Call `machina_publish_planning_doc` with `repo_path=\"{session.repo_path}\"`, "
+            f"`draft_id=\"{session.draft_id}\"`, `kind=\"{session.stage}\"`, updated `items`, "
+            "and updated `user_stories`, `acceptance_criteria`, `scope`, `risks_and_dependencies`, "
+            "plus a concise `change_note` summarizing the revision."
+        )
+
+    return (
+        f"You are drafting tailored Agile planning documents for Machina in `{session.repo_path}`.\n\n"
+        f"Draft ID: `{session.draft_id}`\n"
+        f"Profile: `{session.profile.value}`\n"
+        f"Request: {session.intent}\n\n"
+        "Instructions:\n"
+        "1. Inspect the repository structure and relevant files in "
+        f"`{session.repo_path}` to understand the codebase.\n"
+        f"2. Optionally call `machina_get_planning_session(repo_path=\"{session.repo_path}\", "
+        f"draft_id=\"{session.draft_id}\")` to verify session state.\n"
+        "3. Call `machina_publish_planning_doc` with "
+        f"`repo_path=\"{session.repo_path}\"`, `draft_id=\"{session.draft_id}\"`, `kind=\"dor\"` "
+        "to publish a request-specific Definition of Ready including `user_stories`, "
+        "`acceptance_criteria`, `scope`, `risks_and_dependencies`, and `items`.\n"
+        "4. Call `machina_publish_planning_doc` with "
+        f"`repo_path=\"{session.repo_path}\"`, `draft_id=\"{session.draft_id}\"`, `kind=\"dod\"` "
+        "to publish a request-specific Definition of Done including `items` and any relevant "
+        "`acceptance_criteria` or verification checks."
     )

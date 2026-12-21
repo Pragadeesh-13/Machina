@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -40,6 +41,7 @@ from machina.config import DockerConfig, detect_repo_config, save_config
 from machina.db.store import MachinaStore, get_database_url
 from machina.engine import MachinaEngine
 from machina.models import (
+    CheckResult,
     EventRecord,
     GateRunRecord,
     GateType,
@@ -1759,12 +1761,81 @@ class MachinaTUI(App[None]):
             *task_blocks,
         )
 
+    def _resolve_ac_proofs(self) -> dict[str, tuple[str, str]]:
+        """Map each AC id to `(status, proof_text)` derived from DoD/integration holdout checks."""
+        relevant_gates = [
+            g for g in self.active_gates if g.gate_type in (GateType.DOD, GateType.INTEGRATION)
+        ]
+        if any(g.created_at is not None for g in relevant_gates):
+            relevant_gates = sorted(
+                relevant_gates,
+                key=lambda g: (
+                    g.created_at is not None,
+                    g.created_at.timestamp() if g.created_at is not None else 0.0,
+                ),
+                reverse=True,
+            )
+
+        holdout_checks = [
+            chk for g in relevant_gates for chk in g.checks if chk.name == "holdout"
+        ]
+
+        proofs: dict[str, tuple[str, str]] = {}
+        for story in self.active_stories:
+            for ac in story.acceptance_criteria:
+                pattern = re.compile(rf"(?<![a-z0-9]){re.escape(ac.id.lower())}(?![a-z0-9])")
+                resolved: tuple[str, str] | None = None
+
+                for chk in holdout_checks:
+                    lines = (chk.stdout + "\n" + chk.stderr).splitlines()
+                    matched_passed: str | None = None
+                    matched_failed: str | None = None
+                    for raw_ln in lines:
+                        ln = raw_ln.strip()
+                        if not ln or not pattern.search(ln.lower()):
+                            continue
+                        upper = ln.upper()
+                        if "FAILED" in upper or "ERROR" in upper:
+                            matched_failed = f"{ln} (exit {chk.exit_code})"
+                            break
+                        if "PASSED" in upper and matched_passed is None:
+                            matched_passed = f"{ln} (exit {chk.exit_code})"
+                    if matched_failed is not None:
+                        resolved = ("failed", matched_failed)
+                        break
+                    if matched_passed is not None:
+                        resolved = ("passed", matched_passed)
+                        break
+
+                if resolved is None:
+                    if holdout_checks:
+                        latest = holdout_checks[0]
+                        if latest.passed:
+                            summary_lines = [
+                                ln.strip() for ln in latest.stdout.splitlines() if ln.strip()
+                            ]
+                            if summary_lines:
+                                resolved = (
+                                    "passed",
+                                    f"holdout passed (exit {latest.exit_code}): {summary_lines[-1]}",
+                                )
+                            else:
+                                resolved = ("passed", f"holdout passed (exit {latest.exit_code})")
+                        else:
+                            resolved = ("failed", f"holdout failed (exit {latest.exit_code})")
+                    else:
+                        resolved = ("pending", "pending DoD holdout")
+
+                proofs[ac.id] = resolved
+        return proofs
+
     def _build_stories_tab(self, active: RunRecord) -> RenderableType:
         del active
         blocks: list[RenderableType] = []
         if not self.active_stories:
             return Text("No user stories recorded for this run.", style="#52525b")
 
+        proofs = self._resolve_ac_proofs()
         for idx, story in enumerate(self.active_stories):
             s_hdr = Text()
             s_hdr.append(f"{story.id}  ", style=f"bold {_BRAND_PURPLE}")
@@ -1782,12 +1853,23 @@ class MachinaTUI(App[None]):
                     padding=(0, 1),
                     expand=True,
                 )
-                tbl.add_column("AC", width=8, no_wrap=True, style="bold #a6e3a1")
+                tbl.add_column("AC", no_wrap=True)
                 tbl.add_column("Given", ratio=1, style="#d4d4d8")
                 tbl.add_column("When", ratio=1, style="#d4d4d8")
-                tbl.add_column("Then", ratio=1, style="#f4f4f5")
+                tbl.add_column("Then", ratio=2, style="#f4f4f5")
+                tbl.add_column("Proof", ratio=1, style="#a1a1aa")
                 for ac in story.acceptance_criteria:
-                    tbl.add_row(f"✓ {ac.id}", ac.given, ac.when, ac.then)
+                    status, proof = proofs.get(ac.id, ("pending", "pending DoD holdout"))
+                    if status == "passed":
+                        ac_cell = Text(f"✓ {ac.id}", style="bold #a6e3a1")
+                        proof_cell = Text(proof, style="#a6e3a1")
+                    elif status == "failed":
+                        ac_cell = Text(f"✗ {ac.id}", style="bold #f38ba8")
+                        proof_cell = Text(proof, style="#f38ba8")
+                    else:
+                        ac_cell = Text(f"○ {ac.id}", style="#71717a")
+                        proof_cell = Text(proof, style="#71717a")
+                    tbl.add_row(ac_cell, ac.given, ac.when, ac.then, proof_cell)
                 blocks.append(tbl)
             if idx < len(self.active_stories) - 1:
                 blocks.append(Rule(style="#7c3aed"))
@@ -1828,7 +1910,9 @@ class MachinaTUI(App[None]):
         """Return a concise human-readable DoR/DoD statement for a check."""
         statements = {
             "dag_validation": "Task DAG is acyclic with valid dependencies",
+            "parallel_file_overlap": "Parallel tasks have no overlapping allowed_files",
             "holdouts_present": "Hidden holdout tests exist for verification",
+            "bugfix_red_first": "Holdout tests reproduce the bug before the fix is applied",
             "baseline_test": "Baseline repo tests pass inside Docker before work starts",
             "test": "Repository test suite passes inside Docker",
             "holdout": "Hidden :ro holdout acceptance tests pass inside Docker",
@@ -1843,9 +1927,29 @@ class MachinaTUI(App[None]):
         cmd = command.strip()
         if not cmd or cmd == "validate_dag":
             return ""
-        if cmd.startswith("ls ") and "/holdouts" in cmd:
+        normalized = cmd.replace("\\", "/")
+        if cmd.startswith("ls ") and "/holdouts" in normalized:
             return "ls .machina/runs/<id>/holdouts"
         return cmd
+
+    @staticmethod
+    def _summarize_check_proof(chk: CheckResult) -> str:
+        raw = chk.stdout.strip() or chk.stderr.strip()
+        if not raw:
+            return ""
+        meaningful = [
+            ln.strip()
+            for ln in raw.splitlines()
+            if ln.strip() and not set(ln.strip()) <= {"=", "-", "^", "."}
+        ]
+        if not meaningful:
+            return ""
+        last_line = meaningful[-1]
+        if len(last_line) > 90:
+            last_line = last_line[:89] + "…"
+        if chk.exit_code is not None:
+            return f"{last_line} (exit {chk.exit_code})"
+        return last_line
 
     def _build_gates_tab(self, active: RunRecord) -> RenderableType:
         del active
@@ -1911,6 +2015,12 @@ class MachinaTUI(App[None]):
                     cmd_str = self._format_check_command(chk.command)
                     if cmd_str and cmd_str != stmt:
                         checks_txt.append(f"\n  $ {cmd_str}", style="#71717a")
+                    proof = self._summarize_check_proof(chk)
+                    if proof:
+                        checks_txt.append(
+                            f"\n  Proof: {proof}",
+                            style="#71717a" if chk.passed else "#f38ba8",
+                        )
 
                 if g.scope_warnings:
                     if checks_txt.plain:

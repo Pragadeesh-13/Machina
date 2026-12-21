@@ -31,6 +31,7 @@ async def machina_submit_plan(
     contract: str,
     tasks: list[dict[str, Any]],
     holdouts: dict[str, str],
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a Machina run, persist artifacts & hidden holdouts outside worktrees, and run DoR."""
     parsed_profile = RunProfile(profile)
@@ -58,6 +59,7 @@ async def machina_submit_plan(
             contract=contract,
             tasks=parsed_tasks,
             holdouts=holdouts,
+            run_id=run_id,
             run_dor=True,
         )
 

@@ -267,3 +267,25 @@ def test_format_review_docs_for_prompt_includes_rich_sections() -> None:
     assert "Risks & Dependencies:\n- Large datasets may need streaming" in formatted
     assert "1. Task DAG has no overlap" in formatted
     assert "Definition of Done (v1):\n1. All tests pass" in formatted
+
+
+def test_build_planning_agent_prompt_instructs_fast_concise_bullets(tmp_path: Path) -> None:
+    session = create_planning_session(
+        tmp_path,
+        profile=RunProfile.FEATURE,
+        intent="Add webhook retries",
+        draft_id="plan-fast123",
+    )
+    initial = build_planning_agent_prompt(session)
+    assert "1–2 quick lookups" in initial
+    assert "under 15 words" in initial
+    assert "1 short line" in initial
+    assert "2–3 User Stories" in initial
+    assert "3–4" in initial
+    assert "AC-1:" in initial
+
+    revised = build_planning_agent_prompt(session, feedback="Add retry timeout")
+    assert "1–2 quick lookups" in revised
+    assert "under 15 words" in revised
+    assert "1 short line" in revised
+    assert "Add retry timeout" in revised

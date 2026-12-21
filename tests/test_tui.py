@@ -444,6 +444,7 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
                 status=TaskStatus.READY,
             )
         }
+        app.active_run_id = "run-b"
         await app._refresh_state()
         app.action_set_tab("overview")
         await pilot.pause()
@@ -2751,3 +2752,110 @@ async def test_tui_model_picker_slash_command_and_config_preload(
         assert "Model: claude-opus-5-5" in str(
             app3.query_one("#model-picker-btn", Static).render()
         )
+
+
+def test_planning_review_view_renders_compact_rich_tables() -> None:
+    from rich.console import Console, Group
+    from rich.table import Table
+
+    from machina.planning_docs import ReviewDocument
+
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app._review_active = True
+    app._review_stage = "dor"
+    app._review_status = "ready_for_review"
+    app._review_intent = "Add OAuth2 device login"
+    app._review_dor = ReviewDocument(
+        kind="dor",
+        version=1,
+        user_stories=[
+            "As a user, I can sign in via device code",
+            "As an admin, I can revoke active tokens",
+        ],
+        acceptance_criteria=[
+            "AC-1: Device code expires after 10 minutes",
+            "Refresh tokens rotate on every use",
+        ],
+        scope=[
+            "src/auth/device.py — device flow client",
+            "tests/test_device.py — unit tests",
+        ],
+        risks_and_dependencies=[
+            "Provider polling rate limits",
+        ],
+        items=[
+            "OAuth client ID documented",
+            "Error codes agreed",
+        ],
+        source="agent",
+    )
+
+    renderable = app._build_planning_review_view()
+    assert isinstance(renderable, Group)
+    tables = [r for r in renderable.renderables if isinstance(r, Table)]
+    assert len(tables) == 5  # User Stories, ACs, Scope, Risks, Readiness Checklist
+    for tbl in tables:
+        assert tbl.expand is True
+        assert tbl.show_header is False
+        assert tbl.box is None
+        assert tbl.pad_edge is False
+
+    console = Console(width=100, record=True)
+    console.print(renderable)
+    out = console.export_text()
+    assert "S1" in out and "S2" in out
+    assert "AC-1" in out and "Device code expires after 10 minutes" in out
+    assert "AC-2" in out and "Refresh tokens rotate on every use" in out
+    assert "src/auth/device.py — device flow client" in out
+    assert "Provider polling rate limits" in out
+    assert "1." in out and "OAuth client ID documented" in out
+
+
+@pytest.mark.asyncio
+async def test_tui_send_to_t3_immediately_creates_ongoing_planning_run(tmp_path: Path) -> None:
+    store = InMemoryStore()
+    launched: list[tuple[str, str, str]] = []
+
+    async def _fake_t3(repo: str, title: str, msg: str) -> str:
+        launched.append((repo, title, msg))
+        return "thread-instant-1"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+    )
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt.value = "Add instant ongoing run"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # Confirm DoR and DoD to reach handoff box
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        await pilot.click("#act-confirm-review")
+        await pilot.pause()
+        assert app.query_one("#handoff-box").display is True
+
+        app._injected_t3_launcher = _fake_t3
+        await pilot.click("#ho-send-t3")
+        await pilot.pause()
+
+        assert len(store.runs) == 1
+        created_id, created_run = next(iter(store.runs.items()))
+        assert created_id.startswith("run-")
+        assert created_run.status == RunStatus.PLANNING
+        assert created_run.title == "Add instant ongoing run"
+        assert app.active_run_id == created_id
+        assert app.active_tab == "overview"
+        assert app._new_run_page is False
+
+        assert len(launched) == 1
+        assert f'run_id="{created_id}"' in launched[0][2]
+
+        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
+        assert "ONGOING (1)" in sidebar_text
+        assert "planning" in sidebar_text

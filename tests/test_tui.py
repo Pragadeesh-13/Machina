@@ -1440,3 +1440,114 @@ def test_pipeline_stages_and_stories_verifying_and_merging() -> None:
     _, stages = app._pipeline_stages(integrating_run)
     stage_map = dict(stages)
     assert stage_map["MERGE"] == "done"
+
+
+def test_sidebar_profile_style() -> None:
+    assert MachinaTUI._sidebar_profile_style(RunProfile.FEATURE) == "#a78bfa"
+    assert MachinaTUI._sidebar_profile_style(RunProfile.BUGFIX) == "#fbbf24"
+    assert MachinaTUI._sidebar_profile_style(RunProfile.OPTIMIZE) == "#2dd4bf"
+
+
+async def test_sidebar_styling_glyphs_and_tick_shimmer() -> None:
+    from rich.text import Text
+
+    def _mk_run(rid: str, title: str, profile: RunProfile, status: RunStatus) -> RunRecord:
+        return RunRecord(
+            id=rid,
+            title=title,
+            repo_path="/tmp/demo",
+            profile=profile,
+            base_commit="1234567890abcdef",
+            integration_branch=f"machina/{rid}/integration",
+            status=status,
+        )
+
+    runs = [
+        _mk_run("r-run", "Active run", RunProfile.FEATURE, RunStatus.RUNNING),
+        _mk_run("r-int", "Merging run", RunProfile.BUGFIX, RunStatus.INTEGRATING),
+        _mk_run("r-dor", "DoR run", RunProfile.OPTIMIZE, RunStatus.DOR_PENDING),
+        _mk_run("r-app", "Approve run", RunProfile.FEATURE, RunStatus.AWAITING_APPROVAL),
+        _mk_run("r-ok", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED),
+        _mk_run("r-fail", "Fail run", RunProfile.OPTIMIZE, RunStatus.FAILED),
+        _mk_run("r-abt", "Abort run", RunProfile.FEATURE, RunStatus.ABORTED),
+    ]
+
+    store = InMemoryStore()
+    for r in runs:
+        store.runs[r.id] = r
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    def _span_styles(txt: Text, needle: str) -> list[str]:
+        styles: list[str] = []
+        start = 0
+        while True:
+            idx = txt.plain.find(needle, start)
+            if idx == -1:
+                break
+            end = idx + len(needle)
+            for span in txt.spans:
+                if span.start <= idx and span.end >= end:
+                    styles.append(str(span.style))
+            start = idx + 1
+        return styles
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.pg_online = False
+        app.docker_version = "26.0"
+        app.runs = runs
+        app.active_run_id = "r-ok"
+        app.active_tab = "events"
+        app._shimmer_frame = 0
+        app._update_sidebar()
+
+        sb_widget = app.query_one("#sidebar-content", Static)
+        rendered = sb_widget.content
+        assert isinstance(rendered, Text)
+
+        # Section headers
+        for heading in ("SYSTEM", "ONGOING (4)", "COMPLETED (3)", "SHORTCUTS"):
+            assert "bold #a78bfa" in _span_styles(rendered, heading)
+
+        # SYSTEM online/offline
+        assert "#f38ba8" in _span_styles(rendered, "offline")
+        assert "#a6e3a1" in _span_styles(rendered, "online")
+        assert app._sidebar_start_pg_line is not None
+        lines = rendered.plain.split("\n")
+        assert "Start Postgres" in lines[app._sidebar_start_pg_line]
+
+        # Run glyphs & line tracking
+        assert "✦" in rendered.plain
+        assert "#c4b5fd" in _span_styles(rendered, "◆")
+        assert "#a6e3a1" in _span_styles(rendered, "✓")
+        assert "#f38ba8" in _span_styles(rendered, "✗")
+        assert [rid for _, _, rid in app._sidebar_run_lines] == [r.id for r in runs]
+        for start_line, end_line, rid in app._sidebar_run_lines:
+            assert end_line == start_line + 1
+            run = next(r for r in runs if r.id == rid)
+            assert (run.title or rid) in lines[start_line]
+
+        # Profile colors
+        assert "#a78bfa" in _span_styles(rendered, "feature")
+        assert "#fbbf24" in _span_styles(rendered, "bugfix")
+        assert "#2dd4bf" in _span_styles(rendered, "optimize")
+
+        # Shortcut keys and descriptions
+        for key in ("tab", "^n", "^b", "^l", "^c"):
+            assert "#8b5cf6" in _span_styles(rendered, key)
+        assert "#a1a1aa" in _span_styles(rendered, "switch tab")
+
+        # _tick_shimmer advances frame & updates sidebar even when viewing completed run / other tab
+        frame_before = app._shimmer_frame
+        app._tick_shimmer()
+        assert app._shimmer_frame == frame_before + 1
+        rendered_next = sb_widget.content
+        assert isinstance(rendered_next, Text)
+        assert "✧" in rendered_next.plain
+
+        # No ongoing runs -> _tick_shimmer is a no-op
+        app.runs = [_mk_run("r-ok", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED)]
+        app.active_run_id = "r-ok"
+        frame_idle = app._shimmer_frame
+        app._tick_shimmer()
+        assert app._shimmer_frame == frame_idle

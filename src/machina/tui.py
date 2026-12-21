@@ -81,6 +81,12 @@ LOGO_MEDIUM = [
 # Uniform rich violet (`#8b5cf6`) with deep `#2e1065` shadow on obsidian black
 _BRAND_PURPLE = "#8b5cf6"
 _BRAND_SHADOW = "#2e1065"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences and carriage returns from terminal output."""
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
 
 
 def _render_logo(available_width: int = 80) -> Text:
@@ -2045,8 +2051,9 @@ class MachinaTUI(App[None]):
 
     @staticmethod
     def _humanize_text(text: str) -> str:
-        """Strip markdown inline backticks, pytest separator bars, and extra whitespace."""
-        cleaned = re.sub(r"={3,}", " ", text)
+        """Strip ANSI escape sequences, markdown inline backticks, pytest separator bars, and extra whitespace."""
+        cleaned = _strip_ansi(text)
+        cleaned = re.sub(r"={3,}", " ", cleaned)
         cleaned = cleaned.replace("`", "")
         cleaned = re.sub(r"\s+", " ", cleaned)
         return cleaned.strip()
@@ -2065,9 +2072,9 @@ class MachinaTUI(App[None]):
             return passed_messages[chk.name]
 
         raw = (
-            (chk.stdout.strip() or chk.stderr.strip())
+            (_strip_ansi(chk.stdout).strip() or _strip_ansi(chk.stderr).strip())
             if chk.passed
-            else (chk.stdout.strip() + "\n" + chk.stderr.strip()).strip()
+            else (_strip_ansi(chk.stdout).strip() + "\n" + _strip_ansi(chk.stderr).strip()).strip()
         )
         meaningful = [
             ln.strip()
@@ -2343,10 +2350,11 @@ class MachinaTUI(App[None]):
 
     @staticmethod
     def _extract_failure_lines(trace: str) -> list[str]:
+        clean_trace = _strip_ansi(trace)
         summary_lines: list[str] = []
         useful = [
             ln.strip()
-            for ln in trace.splitlines()
+            for ln in clean_trace.splitlines()
             if ln.strip()
             and not set(ln.strip()) <= {"=", "-", "^", "."}
             and not ln.strip().startswith("===")
@@ -2393,7 +2401,7 @@ class MachinaTUI(App[None]):
 
     @staticmethod
     def _summarize_check_proof(chk: CheckResult) -> str:
-        raw = chk.stdout.strip() or chk.stderr.strip()
+        raw = _strip_ansi(chk.stdout).strip() or _strip_ansi(chk.stderr).strip()
         if not raw:
             return ""
         meaningful = [
@@ -2495,9 +2503,9 @@ class MachinaTUI(App[None]):
             for chk in gate.checks:
                 c_glyph = "✓" if chk.passed else "✗"
                 if is_previous:
-                    c_style = "#71717a" if chk.passed else "#f38ba8"
-                    stmt_style = "#71717a"
-                    note_style = "#71717a"
+                    c_style = "#86efac" if chk.passed else "#f38ba8"
+                    stmt_style = "#a1a1aa" if chk.passed else "#e4e4e7"
+                    note_style = "#71717a" if chk.passed else "#fca5a5"
                 else:
                     c_style = "#a6e3a1" if chk.passed else "#f38ba8"
                     stmt_style = "#e4e4e7" if chk.passed else "bold #f4f4f5"
@@ -2514,13 +2522,13 @@ class MachinaTUI(App[None]):
                     Padding(
                         Text(
                             f"! scope: {', '.join(gate.scope_warnings)}",
-                            style="#71717a" if is_previous else "#f59e0b",
+                            style="#fbbf24" if is_previous else "#f59e0b",
                         ),
                         (0, 0, 0, 2),
                     )
                 )
             if not gate.passed and gate.sanitized_trace:
-                trace_style = "#71717a" if is_previous else "#f38ba8"
+                trace_style = "#fca5a5" if is_previous else "#f38ba8"
                 for ln in self._extract_failure_lines(gate.sanitized_trace):
                     clean_ln = self._humanize_text(ln)
                     if clean_ln:
@@ -2540,14 +2548,29 @@ class MachinaTUI(App[None]):
             for idx in range(total - 1, -1, -1):
                 attempt_num = idx + 1
                 is_latest = idx == total - 1
-                label = (
-                    f"Attempt {attempt_num} — Latest"
-                    if is_latest
-                    else f"Attempt {attempt_num} — Previous attempt"
-                )
-                label_style = "bold #e4e4e7" if is_latest else "#71717a"
-                blocks.append(Padding(Text(label, style=label_style), (0, 0, 0, 2)))
-                _append_checklist_items(ordered[idx], is_previous=not is_latest)
+                gate = ordered[idx]
+                if not is_latest:
+                    blocks.append(Padding(Text("─" * 56, style="#27272a"), (1, 0, 0, 2)))
+                hdr = Text()
+                if is_latest:
+                    hdr.append(f"Attempt {attempt_num} — Latest", style="bold #f4f4f5")
+                    hdr.append(" · ", style="#52525b")
+                    if gate.passed:
+                        hdr.append("✓ Passed", style="bold #a6e3a1")
+                    else:
+                        hdr.append("✗ Failed", style="bold #f38ba8")
+                else:
+                    hdr.append(
+                        f"Attempt {attempt_num} — Previous attempt",
+                        style="bold #a1a1aa",
+                    )
+                    hdr.append(" · ", style="#52525b")
+                    if gate.passed:
+                        hdr.append("✓ Passed", style="#86efac")
+                    else:
+                        hdr.append("✗ Failed", style="#f38ba8")
+                blocks.append(Padding(hdr, (0, 0, 0, 2)))
+                _append_checklist_items(gate, is_previous=not is_latest)
             return ordered[-1]
 
         # 1. Definition of Ready checklist document

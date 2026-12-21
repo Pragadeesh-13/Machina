@@ -36,7 +36,7 @@ from machina.attachments import (
     remove_attachment,
     validate_image_path,
 )
-from machina.config import DockerConfig, detect_repo_config, save_config
+from machina.config import DockerConfig, detect_repo_config, load_config, save_config
 from machina.db.store import MachinaStore, get_database_url
 from machina.engine import MachinaEngine
 from machina.models import (
@@ -170,8 +170,17 @@ _KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset(
         "/detach",
         "/doctor",
         "/init",
+        "/model",
     }
 )
+
+_T3_MODEL_PRESETS: list[tuple[str, str, str]] = [
+    ("antigravity", "gemini-4-neon", "Gemini Neon (antigravity)"),
+    ("antigravity", "gemini-helium", "Gemini Helium (antigravity)"),
+    ("antigravity", "claude-sonnet-5-5", "Claude Sonnet 5.5 (antigravity)"),
+    ("antigravity", "claude-opus-5-5", "Claude Opus 5.5 (antigravity)"),
+    ("codex", "gpt-6-luna", "GPT-6 Luna (codex)"),
+]
 
 
 def _looks_like_explicit_image_path(raw: str) -> bool:
@@ -420,6 +429,55 @@ class MachinaTUI(App[None]):
         text-style: bold;
     }
 
+    .model-chip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin: 0 1 0 1;
+        color: #c4b5fd;
+        background: #1e1635;
+    }
+
+    .model-chip:hover {
+        color: #f4f4f5;
+        background: #4c1d95;
+    }
+
+    #model-picker-box {
+        height: auto;
+        max-height: 12;
+        border: round #8b5cf6;
+        background: #0e0b18;
+        padding: 0 1;
+        margin: 0;
+        display: none;
+    }
+
+    #model-picker-header {
+        height: 1;
+        color: #c4b5fd;
+        text-style: bold;
+    }
+
+    .model-opt {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        color: #a1a1aa;
+        background: #0e0b18;
+    }
+
+    .model-opt:hover {
+        background: #1e1635;
+        color: #f4f4f5;
+    }
+
+    .model-opt.-selected {
+        background: #2e1065;
+        color: #f4f4f5;
+        text-style: bold;
+    }
+
     #guided-hint {
         width: auto;
         height: 1;
@@ -563,6 +621,7 @@ class MachinaTUI(App[None]):
         ("/resume", "Resolve escalated task (/resume <task> <action>)", True),
         ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
+        ("/model", "Pick or set T3 Code model (/model [<provider> <model>|clear])", False),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
         ("/start-postgres", "Start Postgres via Docker Compose & init schema", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
@@ -616,6 +675,8 @@ class MachinaTUI(App[None]):
         self._review_status: str = "ready_for_review"
         self._review_via_agent: bool = False
         self._review_t3_thread_id: str | None = None
+        self._t3_provider: str = ""
+        self._t3_model: str = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -672,11 +733,23 @@ class MachinaTUI(App[None]):
             with Vertical(id="slash-menu"):
                 for idx in range(8):
                     yield Static("", id=f"slash-opt-{idx}", classes="slash-item")
+            with Vertical(id="model-picker-box"):
+                yield Static(
+                    "Choose T3 Code model (or /model <provider> <model>)",
+                    id="model-picker-header",
+                )
+                for idx, (_, model, label) in enumerate(_T3_MODEL_PRESETS):
+                    yield Static(
+                        f"  {label} · {model}",
+                        id=f"model-opt-{idx}",
+                        classes="model-opt",
+                    )
             with Horizontal(id="guided-bar"):
                 yield Static("New run:", id="guided-label")
                 yield Static("Feature", id="prof-feature", classes="profile-chip")
                 yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
                 yield Static("Optimize", id="prof-optimize", classes="profile-chip")
+                yield Static("Model: pick…", id="model-picker-btn", classes="model-chip")
                 yield Static("", id="guided-hint")
             with Horizontal(id="attachments-bar"):
                 pass
@@ -694,12 +767,100 @@ class MachinaTUI(App[None]):
     async def on_mount(self) -> None:
         self.query_one("#stream").can_focus = False
         self.query_one("#sidebar").can_focus = False
+        self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
+        self._sync_model_widgets()
         self._update_responsive_logo()
         self._focus_prompt()
         await self._refresh_state()
         if self._injected_store is None:
             self.set_interval(1.0, self._poll_live)
             self.set_interval(0.12, self._tick_shimmer)
+
+    def _resolve_initial_t3_model(self) -> tuple[str, str]:
+        env_prov = os.environ.get("MACHINA_T3_PROVIDER", "").strip()
+        env_model = os.environ.get("MACHINA_T3_MODEL", "").strip()
+        cfg_prov = ""
+        cfg_model = ""
+        try:
+            cfg = load_config(self.repo_path)
+            cfg_prov = (cfg.defaults.t3_provider or "").strip()
+            cfg_model = (cfg.defaults.t3_model or "").strip()
+        except Exception:  # noqa: BLE001
+            cfg_prov = ""
+            cfg_model = ""
+        return (env_prov or cfg_prov, env_model or cfg_model)
+
+    def _model_picker_label(self) -> str:
+        if self._t3_model:
+            return f"Model: {self._t3_model}"
+        return "Model: pick…"
+
+    def _sync_model_widgets(self) -> None:
+        self.query_one("#ho-provider", Input).value = self._t3_provider
+        self.query_one("#ho-model", Input).value = self._t3_model
+        self.query_one("#model-picker-btn", Static).update(self._model_picker_label())
+        for idx, (prov, model, label) in enumerate(_T3_MODEL_PRESETS):
+            opt = self.query_one(f"#model-opt-{idx}", Static)
+            is_active = self._t3_provider == prov and self._t3_model == model
+            prefix = "✓ " if is_active else "  "
+            opt.update(f"{prefix}{label} · {model}")
+            opt.set_class(is_active, "-selected")
+
+    def _toggle_model_picker(self) -> None:
+        box = self.query_one("#model-picker-box", Vertical)
+        if not box.display:
+            if self._slash_matches:
+                self._hide_slash_menu()
+            self._sync_model_widgets()
+            box.display = True
+        else:
+            box.display = False
+
+    def _apply_t3_model(self, provider: str | None, model: str | None) -> None:
+        clean_prov = (provider or "").strip()
+        clean_model = (model or "").strip()
+        self._t3_provider = clean_prov
+        self._t3_model = clean_model
+        self._sync_model_widgets()
+        self.query_one("#model-picker-box", Vertical).display = False
+
+        if clean_prov and clean_model:
+            try:
+                try:
+                    cfg = load_config(self.repo_path)
+                except FileNotFoundError:
+                    cfg = detect_repo_config(self.repo_path)
+                cfg.defaults.t3_provider = clean_prov
+                cfg.defaults.t3_model = clean_model
+                save_config(self.repo_path, cfg)
+                self._show(
+                    Text(
+                        f"✓ Model set to {clean_prov} / {clean_model} (saved)",
+                        style="#a6e3a1",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._show(
+                    Text(
+                        f"Model set to {clean_prov} / {clean_model} (save failed: {exc})",
+                        style="#f9e2af",
+                    )
+                )
+        else:
+            try:
+                cfg = load_config(self.repo_path)
+                cfg.defaults.t3_provider = None
+                cfg.defaults.t3_model = None
+                save_config(self.repo_path, cfg)
+            except FileNotFoundError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                self._show(Text(f"Cleared model (save failed: {exc})", style="#f9e2af"))
+                self._update_sidebar()
+                return
+            self._show(Text("✓ Cleared saved T3 Code model.", style="#a6e3a1"))
+
+        self._update_sidebar()
 
     def _update_responsive_logo(self, total_width: int | None = None) -> None:
         sidebar = self.query_one("#sidebar")
@@ -1098,6 +1259,18 @@ class MachinaTUI(App[None]):
                     await self._handle_slash_command(cmd)
                     self._focus_prompt()
             return
+        if wid == "model-picker-btn":
+            self._toggle_model_picker()
+            return
+        if wid is not None and wid.startswith("model-opt-"):
+            try:
+                idx = int(wid.removeprefix("model-opt-"))
+            except ValueError:
+                return
+            if 0 <= idx < len(_T3_MODEL_PRESETS):
+                prov, model, _ = _T3_MODEL_PRESETS[idx]
+                self._apply_t3_model(prov, model)
+            return
         if wid is not None and wid.startswith("prof-"):
             raw_prof = wid.removeprefix("prof-")
             try:
@@ -1138,6 +1311,11 @@ class MachinaTUI(App[None]):
                     event.stop()
                     event.prevent_default()
                     return
+            elif event.key == "escape" and self.query_one("#model-picker-box", Vertical).display:
+                self.query_one("#model-picker-box", Vertical).display = False
+                event.stop()
+                event.prevent_default()
+                return
             elif event.key == "escape" and self._review_active:
                 self._cancel_planning_review()
                 event.stop()
@@ -1302,6 +1480,10 @@ class MachinaTUI(App[None]):
             "online\n" if self.docker_version else "offline\n",
             style="#a6e3a1" if self.docker_version else "#f38ba8",
         )
+        if self._t3_model:
+            txt.append("• ", style=_BRAND_PURPLE)
+            txt.append("Model  ", style="#e4e4e7")
+            txt.append(f"{self._t3_model}\n", style="#c4b5fd")
 
         ongoing, completed = self._partition_runs()
         active = self._active_run()
@@ -3776,6 +3958,26 @@ class MachinaTUI(App[None]):
         if cmd == "/detach":
             selector = raw[len(parts[0]) :].strip() or None
             await self._detach_image(selector)
+            return
+
+        if cmd == "/model":
+            if not args:
+                self._toggle_model_picker()
+                return
+            if len(args) == 1 and args[0].lower() in ("clear", "reset"):
+                self._apply_t3_model(None, None)
+                return
+            if len(args) >= 2:
+                prov = args[0].strip()
+                model = " ".join(args[1:]).strip()
+                self._apply_t3_model(prov, model)
+                return
+            self._show(
+                Text(
+                    "Usage: /model  |  /model <provider> <model>  |  /model clear",
+                    style="#f38ba8",
+                )
+            )
             return
 
         if cmd == "/doctor":

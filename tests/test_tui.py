@@ -704,3 +704,96 @@ async def test_tui_photo_attachments_hardening(
         await pilot.pause()
         assert app._pending_handoff is not None
         assert "Fix bug in src/logo.png" in app._pending_handoff[2]
+
+
+def test_summarize_event_payload_branch_and_duration() -> None:
+    assert (
+        MachinaTUI._summarize_event_payload({"branch": "feat/add-oauth2-device-login"})
+        == "feat/add-oauth2-device-login"
+    )
+    assert MachinaTUI._summarize_event_payload({"branch": "fix/login"}) == "fix/login"
+    assert MachinaTUI._summarize_event_payload({"duration_ms": 1420}) == "1.4s"
+    assert MachinaTUI._summarize_event_payload({"duration_ms": 420}) == "420ms"
+    assert (
+        MachinaTUI._summarize_event_payload({"duration_ms": 1420.9, "step": "lint"})
+        == "1.4s · step=lint"
+    )
+
+
+def test_build_events_tab_newest_first_and_local_timezone() -> None:
+    from datetime import UTC, datetime
+
+    from rich.console import Console
+
+    from machina.models import EventRecord
+
+    earlier = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
+    later = datetime(2026, 6, 15, 12, 30, 45, tzinfo=UTC)
+
+    run = RunRecord(
+        id="run-ev-1",
+        title="Events ordering",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-ev-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_events = [
+        EventRecord(
+            run_id="run-ev-1",
+            task_id="T1",
+            event_type="task_started",
+            payload={"branch": "feat/add-oauth2-device-login"},
+            created_at=earlier,
+        ),
+        EventRecord(
+            run_id="run-ev-1",
+            task_id="T1",
+            event_type="task_finished",
+            payload={"duration_ms": 1420},
+            created_at=later,
+        ),
+    ]
+
+    console = Console(width=120, record=True)
+    console.print(app._build_events_tab(run))
+    output = console.export_text()
+
+    expected_later = later.astimezone().strftime("%H:%M:%S")
+    expected_earlier = earlier.astimezone().strftime("%H:%M:%S")
+    assert expected_later in output
+    assert expected_earlier in output
+    assert output.index(expected_later) < output.index(expected_earlier)
+    assert "feat/add-oauth2-device-login" in output
+    assert "1.4s" in output
+    assert "duration_ms=1420" not in output
+
+
+def test_build_events_tab_missing_timestamps_reversed_order() -> None:
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-ev-2",
+        title="Events missing ts",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-ev-2/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_events = [  # type: ignore[assignment]
+        SimpleNamespace(task_id="T1", event_type="first_event", payload={}, created_at=None),
+        SimpleNamespace(task_id="T2", event_type="second_event", payload={}, created_at=None),
+    ]
+
+    console = Console(width=120, record=True)
+    console.print(app._build_events_tab(run))
+    output = console.export_text()
+
+    assert "--:--:--" in output
+    assert output.index("Second event") < output.index("First event")

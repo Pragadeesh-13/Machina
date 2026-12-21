@@ -3610,12 +3610,14 @@ class MachinaTUI(App[None]):
                     cmd = [t3_bin, "thread", "start", "--title", title]
                     if prov and model:
                         cmd.extend(["--provider", prov, "--model", model])
-                    cmd.extend(["--json", repo, prompt_text])
+                    cmd.extend(["--json", repo, "-"])
                     proc = await asyncio.to_thread(
                         subprocess.run,
                         cmd,
+                        input=prompt_text,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
                         check=False,
                         timeout=30,
                     )
@@ -3680,12 +3682,14 @@ class MachinaTUI(App[None]):
                     cmd.extend(["--provider", prov, "--model", model])
                     if prov.startswith("antigravity"):
                         cmd.extend(["--option", "thought_level=low"])
-                cmd.extend(["--json", repo, prompt_text])
+                cmd.extend(["--json", repo, "-"])
                 proc = await asyncio.to_thread(
                     subprocess.run,
                     cmd,
+                    input=prompt_text,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     check=False,
                     timeout=30,
                 )

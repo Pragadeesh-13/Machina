@@ -1756,3 +1756,67 @@ async def test_sidebar_styling_glyphs_and_tick_shimmer() -> None:
         frame_idle = app._shimmer_frame
         app._tick_shimmer()
         assert app._shimmer_frame == frame_idle
+
+        # Completed run sidebar second line shows only profile label (no " · completed")
+        app.runs = [
+            _mk_run("r-ok", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED),
+            _mk_run("r-fail", "Fail run", RunProfile.OPTIMIZE, RunStatus.FAILED),
+            _mk_run("r-abt", "Abort run", RunProfile.FEATURE, RunStatus.ABORTED),
+        ]
+        app._update_sidebar()
+        sb_after = sb_widget.content
+        assert isinstance(sb_after, Text)
+        sb_lines = sb_after.plain.split("\n")
+        for start_line, end_line, rid in app._sidebar_run_lines:
+            subline = sb_lines[end_line]
+            if rid == "r-ok":
+                assert subline == "  bugfix"
+                assert " · completed" not in subline
+            elif rid == "r-fail":
+                assert subline == "  optimize · failed"
+                assert "#f38ba8" in _span_styles(sb_after, "failed")
+            elif rid == "r-abt":
+                assert subline == "  feature · aborted"
+                assert "#f38ba8" in _span_styles(sb_after, "aborted")
+
+
+def test_format_stage_duration_and_overview_tab() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from rich.console import Console
+
+    assert MachinaTUI._format_stage_duration(-5) == "0s"
+    assert MachinaTUI._format_stage_duration(0) == "0s"
+    assert MachinaTUI._format_stage_duration(46) == "46s"
+    assert MachinaTUI._format_stage_duration(60) == "1m 00s"
+    assert MachinaTUI._format_stage_duration(223) == "3m 43s"
+
+    now = datetime.now(UTC)
+    run = RunRecord(
+        id="run-dur-1",
+        title="Duration formatting run",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-dur-1/integration",
+        status=RunStatus.COMPLETED,
+        created_at=now,
+        updated_at=now,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_tasks = [
+        TaskRecord(
+            run_id="run-dur-1",
+            id="T1",
+            title="Long sprint task",
+            allowed_files=["src/machina/tui.py"],
+            status=TaskStatus.MERGED,
+            started_at=now - timedelta(seconds=223),
+            updated_at=now,
+        )
+    ]
+    console = Console(width=120, record=True)
+    console.print(app._build_overview_tab(run))
+    out = console.export_text()
+    assert "3m 43s" in out
+    assert "223s" not in out

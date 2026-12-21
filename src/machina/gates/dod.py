@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ def evaluate_dod(
     gate_type: GateType = GateType.DOD,
     docker_runner: DockerRunner | None = None,
     worktree_manager: WorktreeManager | None = None,
+    on_check: Callable[[str, str, CheckResult | None], None] | None = None,
 ) -> GateRunRecord:
     """Execute the deterministic Docker-only DoD gate for a task worktree.
 
@@ -66,6 +68,8 @@ def evaluate_dod(
     for name, command, h_path in ordered_steps:
         if not command:
             continue
+        if on_check is not None:
+            on_check("start", name, None)
         res = runner.run_command(
             name=name,
             command=command,
@@ -74,6 +78,8 @@ def evaluate_dod(
             setup_commands=config.gates.setup,
         )
         checks.append(res)
+        if on_check is not None:
+            on_check("done", name, res)
         if not res.passed:
             break
 
@@ -83,6 +89,8 @@ def evaluate_dod(
         and profile == RunProfile.OPTIMIZE
         and config.gates.benchmark
     ):
+        if on_check is not None:
+            on_check("start", "benchmark", None)
         bench_res = runner.run_command(
             name="benchmark",
             command=config.gates.benchmark,
@@ -112,6 +120,8 @@ def evaluate_dod(
                 timed_out=bench_res.timed_out,
             )
         checks.append(bench_res)
+        if on_check is not None:
+            on_check("done", "benchmark", bench_res)
 
     passed = bool(checks) and all(c.passed for c in checks)
     duration_ms = int((time.monotonic() - start) * 1000)

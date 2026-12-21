@@ -10,6 +10,7 @@ from textual.widgets import Input, Static
 from machina.models import (
     AcceptanceCriterion,
     CheckResult,
+    EventRecord,
     GateRunRecord,
     GateType,
     RunProfile,
@@ -1394,12 +1395,13 @@ def test_pipeline_stages_and_stories_verifying_and_merging() -> None:
     assert stage_map["DoD"] == "active"
     assert stage_map["MERGE"] == "pending"
 
-    assert app._resolve_ac_proofs() == {"AC-1": ("verifying", "Checking now…")}
+    assert app._resolve_ac_proofs() == {"AC-1": ("verifying", "Checking acceptance criteria…")}
     console = Console(width=140, record=True)
     console.print(app._build_stories_tab(run))
     out = console.export_text()
     assert "✦ AC-1" in out
-    assert "Checking now…" in out
+    assert "Checking acceptance" in out
+    assert "criteria…" in out
 
     # Merging state via RunStatus.INTEGRATING
     app.active_tasks = [
@@ -1490,7 +1492,7 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     ]
     assert MachinaTUI._expected_dod_checks() == ["lint", "test", "holdout"]
 
-    # BUGFIX DoR pending advances active ✦ check with _shimmer_frame // 6
+    # BUGFIX DoR pending shows real event-driven check states (no fake shimmer cycling)
     bugfix_run = RunRecord(
         id="run-upfront-1",
         title="Upfront bugfix checklist",
@@ -1501,19 +1503,62 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
         status=RunStatus.DOR_PENDING,
     )
     app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
-    app._shimmer_frame = 0
-    out_dor_0 = _render_gates(app, bugfix_run)
-    assert "The issue is confirmed to reproduce before fixing" in out_dor_0
-    assert "✦ Work is broken into clear, ordered tasks with no conflicts" in out_dor_0
-    assert "○ Parallel tasks cover separate areas (no collisions)" in out_dor_0
-    assert "✓ " not in out_dor_0
+    app._shimmer_frame = 24
+    out_dor_idle = _render_gates(app, bugfix_run)
+    assert "The issue is confirmed to reproduce before fixing" in out_dor_idle
+    assert "○ Work is broken into clear, ordered tasks with no conflicts" in out_dor_idle
+    assert "○ Parallel tasks cover separate areas (no collisions)" in out_dor_idle
+    assert "✦ " not in out_dor_idle
+    assert "✓ " not in out_dor_idle
 
-    app._shimmer_frame = 24  # 24 // 6 == 4 -> bugfix_red_first
-    out_dor_4 = _render_gates(app, bugfix_run)
-    assert "✦ The issue is confirmed to reproduce before fixing" in out_dor_4
-    assert "○ Work is broken into clear, ordered tasks with no conflicts" in out_dor_4
+    # Events can arrive newest-first with monotonic ids
+    app.active_events = [
+        EventRecord(
+            id=5,
+            run_id="run-upfront-1",
+            event_type="gate_check_started",
+            payload={"gate_type": "dor", "check": "bugfix_red_first"},
+        ),
+        EventRecord(
+            id=4,
+            run_id="run-upfront-1",
+            event_type="gate_check_finished",
+            payload={"gate_type": "dor", "check": "baseline_test", "passed": False},
+        ),
+        EventRecord(
+            id=3,
+            run_id="run-upfront-1",
+            event_type="gate_check_started",
+            payload={"gate_type": "dor", "check": "baseline_test"},
+        ),
+        EventRecord(
+            id=2,
+            run_id="run-upfront-1",
+            event_type="gate_check_finished",
+            payload={"gate_type": "dor", "check": "dag_validation", "passed": True},
+        ),
+        EventRecord(
+            id=1,
+            run_id="run-upfront-1",
+            event_type="gate_check_started",
+            payload={"gate_type": "dor", "check": "dag_validation"},
+        ),
+    ]
+    out_dor_live = _render_gates(app, bugfix_run)
+    assert "✓ Work is broken into clear, ordered tasks with no conflicts" in out_dor_live
+    assert "✗ The app is healthy before changes begin" in out_dor_live
+    assert "✦ The issue is confirmed to reproduce before fixing" in out_dor_live
+    assert "Checking now…" in out_dor_live
 
-    # DoD mixed: T1 has real gate, T2 is pending/verifying without a DoD gate yet
+    # Events can also arrive oldest-first (chronological)
+    app.active_events = list(reversed(app.active_events))
+    assert app._live_check_states(GateType.DOR) == {
+        "dag_validation": ("done", True),
+        "baseline_test": ("done", False),
+        "bugfix_red_first": ("running", None),
+    }
+
+    # DoD mixed: T1 has real gate, T2 shows real live check events without fake cycling
     app.active_tasks = [
         TaskRecord(
             id="T1",
@@ -1542,19 +1587,43 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
             ],
         )
     ]
-    app._shimmer_frame = 6  # (6 // 6) % 3 == 1 -> "test" ("Existing behavior is unbroken")
+    app.active_events = [
+        EventRecord(
+            id=12,
+            run_id="run-upfront-1",
+            task_id="T2",
+            event_type="gate_check_started",
+            payload={"gate_type": "dod", "check": "test"},
+        ),
+        EventRecord(
+            id=11,
+            run_id="run-upfront-1",
+            task_id="T2",
+            event_type="gate_check_finished",
+            payload={"gate_type": "dod", "check": "lint", "passed": True},
+        ),
+        EventRecord(
+            id=10,
+            run_id="run-upfront-1",
+            task_id="T2",
+            event_type="gate_check_started",
+            payload={"gate_type": "dod", "check": "lint"},
+        ),
+    ]
+    app._shimmer_frame = 0
     running_run = bugfix_run.model_copy(update={"status": RunStatus.RUNNING})
     out_dod = _render_gates(app, running_run)
     assert "T1 — Done task" in out_dod
     assert "Sign-off: Complete & delivered" in out_dod
     assert "T2 — Verifying task" in out_dod
+    assert "✓ Quality & style standards are met" in out_dod
     assert "✦ Existing behavior is unbroken" in out_dod
     assert "Checking now…" in out_dod
-    assert "○ Quality & style standards are met" in out_dod
     assert "○ Every acceptance criterion is verified" in out_dod
 
-    # Integration states: merging, completed, passed gate, failed gate
+    # Integration states: merging (no fake shimmer cycling), completed, passed gate, failed gate
     app.active_gates = []
+    app.active_events = []
     app.active_tasks = [
         TaskRecord(
             id="T1",
@@ -1564,11 +1633,29 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
             status_message="Merging into integration branch…",
         )
     ]
-    app._shimmer_frame = 6  # (6 // 6) % 2 == 1 -> second integration item
+    app._shimmer_frame = 6
     out_merge = _render_gates(app, running_run)
     assert "○ Changes merge cleanly into the integration branch" in out_merge
-    assert "✦ Quality & style standards hold after integration" in out_merge
+    assert "○ Quality & style standards hold after integration" in out_merge
+    assert "✦ " not in out_merge
     assert "Sign-off: Merging & verifying…" in out_merge
+
+    app.active_events = [
+        EventRecord(
+            run_id="run-upfront-1",
+            event_type="gate_check_started",
+            payload={"gate_type": "integration", "check": "test"},
+        ),
+        EventRecord(
+            run_id="run-upfront-1",
+            event_type="gate_check_finished",
+            payload={"gate_type": "integration", "check": "merge", "passed": True},
+        ),
+    ]
+    out_merge_live = _render_gates(app, running_run)
+    assert "✓ Changes merge cleanly into the integration branch" in out_merge_live
+    assert "✦ Quality & style standards hold after integration" in out_merge_live
+    app.active_events = []
 
     completed_run = running_run.model_copy(update={"status": RunStatus.COMPLETED})
     app.active_tasks = [
@@ -1606,7 +1693,7 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     ]
     assert "Sign-off: Integration failed" in _render_gates(app, running_run)
 
-    # Sequential live AC checking without faking green ✓
+    # Real event-driven AC verification status without fake shimmer cycling
     ac_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
     ac_app.active_stories = [
         Story(
@@ -1638,17 +1725,40 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
             status_message="Checking quality & acceptance tests…",
         )
     ]
+    # When gate_check_started exists for lint (not holdout), do NOT fall back to fake verifying
+    ac_app.active_events = [
+        EventRecord(
+            run_id="run-upfront-1",
+            task_id="T1",
+            event_type="gate_check_started",
+            payload={"gate_type": "dod", "check": "lint"},
+        ),
+    ]
+    assert ac_app._resolve_ac_proofs() == {
+        "AC-1": ("pending", "Waiting for verification"),
+        "AC-2": ("pending", "Waiting for verification"),
+        "AC-3": ("pending", "Waiting for verification"),
+    }
+    # When holdout check is actively running, all pending ACs show verifying (no cycling)
+    ac_app.active_events = [
+        EventRecord(
+            run_id="run-upfront-1",
+            task_id="T1",
+            event_type="gate_check_started",
+            payload={"gate_type": "dod", "check": "holdout"},
+        ),
+    ]
     ac_app._shimmer_frame = 0
     assert ac_app._resolve_ac_proofs() == {
-        "AC-1": ("verifying", "Checking now…"),
-        "AC-2": ("pending", "Waiting to be checked"),
-        "AC-3": ("pending", "Waiting to be checked"),
+        "AC-1": ("verifying", "Checking acceptance criteria…"),
+        "AC-2": ("verifying", "Checking acceptance criteria…"),
+        "AC-3": ("verifying", "Checking acceptance criteria…"),
     }
-    ac_app._shimmer_frame = 12  # (12 // 6) % 3 == 2 -> AC-3
+    ac_app._shimmer_frame = 12
     assert ac_app._resolve_ac_proofs() == {
-        "AC-1": ("pending", "Waiting to be checked"),
-        "AC-2": ("pending", "Waiting to be checked"),
-        "AC-3": ("verifying", "Checking now…"),
+        "AC-1": ("verifying", "Checking acceptance criteria…"),
+        "AC-2": ("verifying", "Checking acceptance criteria…"),
+        "AC-3": ("verifying", "Checking acceptance criteria…"),
     }
     assert all(status != "passed" for status, _ in ac_app._resolve_ac_proofs().values())
 

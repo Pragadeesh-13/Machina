@@ -1907,6 +1907,50 @@ class MachinaTUI(App[None]):
             result = result[: max_len - 1] + "…"
         return result
 
+    def _live_check_states(
+        self, gate_type: GateType, task_id: str | None = None
+    ) -> dict[str, tuple[str, bool | None]]:
+        """Derive real per-check running/done states from audit events (oldest first)."""
+        indexed = list(enumerate(self.active_events))
+        if any(ev.id is not None for _, ev in indexed):
+            ordered = sorted(
+                indexed,
+                key=lambda pair: (
+                    pair[1].id is None,
+                    pair[1].id if pair[1].id is not None else 0,
+                    pair[0],
+                ),
+            )
+        elif any(ev.created_at is not None for _, ev in indexed):
+            ordered = sorted(
+                indexed,
+                key=lambda pair: (
+                    pair[1].created_at is None,
+                    pair[1].created_at.timestamp() if pair[1].created_at is not None else 0.0,
+                    pair[0],
+                ),
+            )
+        else:
+            ordered = indexed
+
+        states: dict[str, tuple[str, bool | None]] = {}
+        for _, ev in ordered:
+            if ev.event_type not in ("gate_check_started", "gate_check_finished"):
+                continue
+            payload = ev.payload or {}
+            if payload.get("gate_type") != gate_type.value:
+                continue
+            if task_id is not None and ev.task_id != task_id:
+                continue
+            check_name = payload.get("check") or payload.get("name")
+            if not check_name:
+                continue
+            if ev.event_type == "gate_check_started":
+                states[str(check_name)] = ("running", None)
+            else:
+                states[str(check_name)] = ("done", bool(payload.get("passed", True)))
+        return states
+
     def _resolve_ac_proofs(self) -> dict[str, tuple[str, str]]:
         """Map each AC id to `(status, proof_text)` derived from DoD/integration holdout checks."""
         relevant_gates = [
@@ -1926,16 +1970,17 @@ class MachinaTUI(App[None]):
             chk for g in relevant_gates for chk in g.checks if chk.name == "holdout"
         ]
 
-        all_ac_ids = [
-            ac.id for story in self.active_stories for ac in story.acceptance_criteria
-        ]
-        verifying_now = not holdout_checks and self._is_verifying_now()
-        active_ac_idx = (
-            (self._shimmer_frame // 6) % len(all_ac_ids) if all_ac_ids else 0
+        dod_live = self._live_check_states(GateType.DOD)
+        has_any_check_started = any(
+            ev.event_type == "gate_check_started" for ev in self.active_events
+        )
+        holdout_live = dod_live.get("holdout")
+        verifying_now = not holdout_checks and (
+            (holdout_live is not None and holdout_live[0] == "running")
+            or (not has_any_check_started and self._is_verifying_now())
         )
 
         proofs: dict[str, tuple[str, str]] = {}
-        ac_pos = 0
         for story in self.active_stories:
             for ac in story.acceptance_criteria:
                 pattern = re.compile(rf"(?<![a-z0-9]){re.escape(ac.id.lower())}(?![a-z0-9])")
@@ -1965,10 +2010,7 @@ class MachinaTUI(App[None]):
 
                 if resolved is None:
                     if verifying_now:
-                        if ac_pos == active_ac_idx:
-                            resolved = ("verifying", "Checking now…")
-                        else:
-                            resolved = ("pending", "Waiting to be checked")
+                        resolved = ("verifying", "Checking acceptance criteria…")
                     elif holdout_checks:
                         latest = holdout_checks[0]
                         if latest.passed:
@@ -1998,7 +2040,6 @@ class MachinaTUI(App[None]):
                         resolved = ("pending", "Waiting for verification")
 
                 proofs[ac.id] = resolved
-                ac_pos += 1
         return proofs
 
     def _build_stories_tab(self, active: RunRecord) -> RenderableType:
@@ -2185,26 +2226,35 @@ class MachinaTUI(App[None]):
         task_titles = {t.id: t.title for t in self.active_tasks}
 
         def _append_planned_items(
-            statements: list[str],
+            check_items: list[tuple[str, str]],
             *,
-            active_idx: int | None = None,
-            active_note: str | None = None,
+            live_states: dict[str, tuple[str, bool | None]] | None = None,
             completed: bool = False,
         ) -> None:
-            for idx, stmt in enumerate(statements):
+            states = live_states or {}
+            for check_name, stmt in check_items:
                 item_line = Text()
+                st: tuple[str, bool | None] | None = None
                 if completed:
                     item_line.append("✓ ", style="#a6e3a1")
                     item_line.append(stmt, style="#e4e4e7")
-                elif active_idx is not None and idx == active_idx:
-                    item_line.append("✦ ", style="#c4b5fd")
-                    item_line.append(stmt, style="bold #c4b5fd")
                 else:
-                    item_line.append("○ ", style="#71717a")
-                    item_line.append(stmt, style="#71717a")
+                    st = states.get(check_name)
+                    if st is not None and st[0] == "running":
+                        item_line.append("✦ ", style="#c4b5fd")
+                        item_line.append(stmt, style="bold #c4b5fd")
+                    elif st is not None and st[0] == "done" and st[1] is True:
+                        item_line.append("✓ ", style="#a6e3a1")
+                        item_line.append(stmt, style="#e4e4e7")
+                    elif st is not None and st[0] == "done" and st[1] is False:
+                        item_line.append("✗ ", style="#f38ba8")
+                        item_line.append(stmt, style="bold #f4f4f5")
+                    else:
+                        item_line.append("○ ", style="#71717a")
+                        item_line.append(stmt, style="#71717a")
                 blocks.append(Padding(item_line, (0, 0, 0, 2)))
-                if not completed and active_idx is not None and idx == active_idx and active_note:
-                    blocks.append(Padding(Text(active_note, style="#c4b5fd"), (0, 0, 0, 4)))
+                if not completed and st is not None and st[0] == "running":
+                    blocks.append(Padding(Text("Checking now…", style="#c4b5fd"), (0, 0, 0, 4)))
 
         def _append_checklist_items(gates: list[GateRunRecord]) -> None:
             for g in gates:
@@ -2252,22 +2302,22 @@ class MachinaTUI(App[None]):
         blocks.append(Text("Before work starts, we confirm that:", style="#71717a"))
         if not dor_gates:
             planned_dor = self._expected_dor_checks(active.profile)
-            dor_stmts = [
-                self._gate_plain_statement(
-                    CheckResult(name=name, command="", exit_code=0, passed=True)
+            dor_items = [
+                (
+                    name,
+                    self._gate_plain_statement(
+                        CheckResult(name=name, command="", exit_code=0, passed=True)
+                    ),
                 )
                 for name in planned_dor
             ]
-            if active.status == RunStatus.DOR_PENDING:
-                dor_active_idx = (self._shimmer_frame // 6) % len(dor_stmts)
-                _append_planned_items(
-                    dor_stmts,
-                    active_idx=dor_active_idx,
-                    active_note="Checking now…",
-                )
+            dor_live = self._live_check_states(GateType.DOR)
+            _append_planned_items(dor_items, live_states=dor_live)
+            if active.status == RunStatus.DOR_PENDING or any(
+                st[0] == "running" for st in dor_live.values()
+            ):
                 dor_signoff = Text("Sign-off: Checking readiness…", style="#c4b5fd")
             else:
-                _append_planned_items(dor_stmts)
                 dor_signoff = Text("Sign-off: Waiting for readiness checks", style="#71717a")
             blocks.append(Padding(dor_signoff, (1, 0, 1, 2)))
         else:
@@ -2285,14 +2335,15 @@ class MachinaTUI(App[None]):
         blocks.append(Text("Definition of Done", style="bold #f4f4f5"))
         blocks.append(Text("Before delivering, we confirm that:", style="#71717a"))
         planned_dod = self._expected_dod_checks()
-        dod_stmts = [
-            self._gate_plain_statement(
-                CheckResult(name=name, command="", exit_code=0, passed=True)
+        dod_items = [
+            (
+                name,
+                self._gate_plain_statement(
+                    CheckResult(name=name, command="", exit_code=0, passed=True)
+                ),
             )
             for name in planned_dod
         ]
-        verifying_now = self._is_verifying_now()
-        dod_active_idx = (self._shimmer_frame // 6) % len(dod_stmts) if verifying_now else None
 
         grouped: dict[str, list[GateRunRecord]] = {}
         for g in dod_gates:
@@ -2323,12 +2374,9 @@ class MachinaTUI(App[None]):
                 blocks.append(Text(""))
             heading = f"{t.id} — {t.title}" if t.title else t.id
             blocks.append(Padding(Text(heading, style="bold #c4b5fd"), (0, 0, 0, 2)))
-            _append_planned_items(
-                dod_stmts,
-                active_idx=dod_active_idx,
-                active_note="Checking now…" if verifying_now else None,
-            )
-            if verifying_now:
+            task_live = self._live_check_states(GateType.DOD, task_id=t.id)
+            _append_planned_items(dod_items, live_states=task_live)
+            if any(st[0] == "running" for st in task_live.values()):
                 pending_signoff = Text("Sign-off: Checking now…", style="#c4b5fd")
             else:
                 pending_signoff = Text("Sign-off: Waiting for verification", style="#71717a")
@@ -2337,12 +2385,9 @@ class MachinaTUI(App[None]):
 
         # If no DoD gates and no tasks exist yet, still show planned checklist upfront
         if rendered_dod_sections == 0:
-            _append_planned_items(
-                dod_stmts,
-                active_idx=dod_active_idx,
-                active_note="Checking now…" if verifying_now else None,
-            )
-            if verifying_now:
+            dod_live = self._live_check_states(GateType.DOD)
+            _append_planned_items(dod_items, live_states=dod_live)
+            if any(st[0] == "running" for st in dod_live.values()):
                 pending_signoff = Text("Sign-off: Checking now…", style="#c4b5fd")
             else:
                 pending_signoff = Text("Sign-off: Waiting for verification", style="#71717a")
@@ -2362,19 +2407,19 @@ class MachinaTUI(App[None]):
             )
             blocks.append(Padding(int_signoff, (1, 0, 0, 2)))
         else:
-            int_stmts = [
-                "Changes merge cleanly into the integration branch",
-                "Quality & style standards hold after integration",
+            int_items = [
+                ("merge", "Changes merge cleanly into the integration branch"),
+                ("test", "Quality & style standards hold after integration"),
             ]
-            if self._is_merging_now(active):
-                int_active_idx = (self._shimmer_frame // 6) % 2
-                _append_planned_items(int_stmts, active_idx=int_active_idx)
-                int_signoff = Text("Sign-off: Merging & verifying…", style="#c4b5fd")
-            elif active.status == RunStatus.COMPLETED:
-                _append_planned_items(int_stmts, completed=True)
+            int_live = self._live_check_states(GateType.INTEGRATION)
+            if active.status == RunStatus.COMPLETED:
+                _append_planned_items(int_items, completed=True)
                 int_signoff = Text("Sign-off: Complete & integrated", style="#a6e3a1")
+            elif self._is_merging_now(active) or int_live:
+                _append_planned_items(int_items, live_states=int_live)
+                int_signoff = Text("Sign-off: Merging & verifying…", style="#c4b5fd")
             else:
-                _append_planned_items(int_stmts)
+                _append_planned_items(int_items, live_states=int_live)
                 int_signoff = Text("Sign-off: Waiting for integration…", style="#71717a")
             blocks.append(Padding(int_signoff, (1, 0, 0, 2)))
 

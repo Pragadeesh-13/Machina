@@ -6,6 +6,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,16 @@ def parse_benchmark_metric(output: str, fallback_duration_ms: int) -> float:
     return float(fallback_duration_ms)
 
 
+def _emit_check(
+    on_check: Callable[[str, str, CheckResult | None], None] | None,
+    phase: str,
+    name: str,
+    result: CheckResult | None = None,
+) -> None:
+    if on_check is not None:
+        on_check(phase, name, result)
+
+
 def evaluate_dor(
     *,
     run_id: str,
@@ -54,6 +65,7 @@ def evaluate_dor(
     config: MachinaConfig,
     docker_runner: DockerRunner | None = None,
     worktree_manager: WorktreeManager | None = None,
+    on_check: Callable[[str, str, CheckResult | None], None] | None = None,
 ) -> tuple[GateRunRecord, dict[str, Any]]:
     """Run all automated Definition of Ready (DoR) checks.
 
@@ -71,27 +83,28 @@ def evaluate_dor(
     repo_path = repo_path.resolve()
 
     # 1. DAG validation
+    _emit_check(on_check, "start", "dag_validation")
     try:
         order = validate_dag(tasks)
-        checks.append(
-            CheckResult(
-                name="dag_validation",
-                command="validate_dag",
-                exit_code=0,
-                passed=True,
-                stdout=f"Valid DAG ({len(order)} tasks): {', '.join(order)}",
-            )
+        dag_res = CheckResult(
+            name="dag_validation",
+            command="validate_dag",
+            exit_code=0,
+            passed=True,
+            stdout=f"Valid DAG ({len(order)} tasks): {', '.join(order)}",
         )
+        checks.append(dag_res)
+        _emit_check(on_check, "done", "dag_validation", dag_res)
     except DAGValidationError as exc:
-        checks.append(
-            CheckResult(
-                name="dag_validation",
-                command="validate_dag",
-                exit_code=1,
-                passed=False,
-                stderr=str(exc),
-            )
+        dag_res = CheckResult(
+            name="dag_validation",
+            command="validate_dag",
+            exit_code=1,
+            passed=False,
+            stderr=str(exc),
         )
+        checks.append(dag_res)
+        _emit_check(on_check, "done", "dag_validation", dag_res)
         duration_ms = int((time.monotonic() - start) * 1000)
         return (
             GateRunRecord(
@@ -108,57 +121,59 @@ def evaluate_dor(
         )
 
     # 1b. Parallel task file-overlap check (prevents intra-run merge conflicts)
+    _emit_check(on_check, "start", "parallel_file_overlap")
     overlaps = find_parallel_file_overlaps(tasks)
     if overlaps:
         details = "; ".join(
             f"{a} & {b} overlap on {', '.join(files)}" for a, b, files in overlaps
         )
-        checks.append(
-            CheckResult(
-                name="parallel_file_overlap",
-                command="find_parallel_file_overlaps",
-                exit_code=1,
-                passed=False,
-                stderr=(
-                    f"Parallel tasks have overlapping allowed_files ({details}). "
-                    "Add a depends_on edge between overlapping tasks to prevent merge conflicts."
-                ),
-            )
+        overlap_res = CheckResult(
+            name="parallel_file_overlap",
+            command="find_parallel_file_overlaps",
+            exit_code=1,
+            passed=False,
+            stderr=(
+                f"Parallel tasks have overlapping allowed_files ({details}). "
+                "Add a depends_on edge between overlapping tasks to prevent merge conflicts."
+            ),
         )
+        checks.append(overlap_res)
+        _emit_check(on_check, "done", "parallel_file_overlap", overlap_res)
     else:
-        checks.append(
-            CheckResult(
-                name="parallel_file_overlap",
-                command="find_parallel_file_overlaps",
-                exit_code=0,
-                passed=True,
-                stdout="No overlapping allowed_files between parallel tasks.",
-            )
+        overlap_res = CheckResult(
+            name="parallel_file_overlap",
+            command="find_parallel_file_overlaps",
+            exit_code=0,
+            passed=True,
+            stdout="No overlapping allowed_files between parallel tasks.",
         )
+        checks.append(overlap_res)
+        _emit_check(on_check, "done", "parallel_file_overlap", overlap_res)
 
     # 2. Holdouts presence check
+    _emit_check(on_check, "start", "holdouts_present")
     h_dir = holdouts_dir(repo_path, run_id)
     has_holdouts = h_dir.exists() and any(p.is_file() for p in h_dir.rglob("*"))
     if config.gates.holdout and not has_holdouts:
-        checks.append(
-            CheckResult(
-                name="holdouts_present",
-                command=f"ls {h_dir}",
-                exit_code=1,
-                passed=False,
-                stderr=f"No holdout test files found in {h_dir}.",
-            )
+        holdouts_res = CheckResult(
+            name="holdouts_present",
+            command=f"ls {h_dir}",
+            exit_code=1,
+            passed=False,
+            stderr=f"No holdout test files found in {h_dir}.",
         )
+        checks.append(holdouts_res)
+        _emit_check(on_check, "done", "holdouts_present", holdouts_res)
     else:
-        checks.append(
-            CheckResult(
-                name="holdouts_present",
-                command=f"ls {h_dir}",
-                exit_code=0,
-                passed=True,
-                stdout="Holdout tests present." if has_holdouts else "No holdout command configured.",
-            )
+        holdouts_res = CheckResult(
+            name="holdouts_present",
+            command=f"ls {h_dir}",
+            exit_code=0,
+            passed=True,
+            stdout="Holdout tests present." if has_holdouts else "No holdout command configured.",
         )
+        checks.append(holdouts_res)
+        _emit_check(on_check, "done", "holdouts_present", holdouts_res)
 
     # 3. Docker baseline checks on an isolated ephemeral worktree at base_commit
     wm = worktree_manager or WorktreeManager(repo_path)
@@ -167,6 +182,7 @@ def evaluate_dor(
     wt_branch, wt_path = wm.create_worktree(run_id, "_dor_baseline", base_commit)
     try:
         if config.gates.test:
+            _emit_check(on_check, "start", "baseline_test")
             res = runner.run_command(
                 name="baseline_test",
                 command=config.gates.test,
@@ -174,9 +190,11 @@ def evaluate_dor(
                 setup_commands=config.gates.setup,
             )
             checks.append(res)
+            _emit_check(on_check, "done", "baseline_test", res)
 
         if profile == RunProfile.BUGFIX and config.gates.holdout and has_holdouts:
             # Red-first gate: repro holdout MUST fail (non-zero exit) on base_commit.
+            _emit_check(on_check, "start", "bugfix_red_first")
             raw_repro = runner.run_command(
                 name="bugfix_red_first",
                 command=config.gates.holdout,
@@ -185,24 +203,25 @@ def evaluate_dor(
                 setup_commands=config.gates.setup,
             )
             repro_failed_as_expected = raw_repro.exit_code != 0 and not raw_repro.timed_out
-            checks.append(
-                CheckResult(
-                    name="bugfix_red_first",
-                    command=raw_repro.command,
-                    exit_code=0 if repro_failed_as_expected else 1,
-                    passed=repro_failed_as_expected,
-                    stdout=raw_repro.stdout,
-                    stderr=(
-                        ""
-                        if repro_failed_as_expected
-                        else "Bugfix red-first gate failed: repro holdout test passed on base commit!"
-                    ),
-                    duration_ms=raw_repro.duration_ms,
-                    timed_out=raw_repro.timed_out,
-                )
+            repro_res = CheckResult(
+                name="bugfix_red_first",
+                command=raw_repro.command,
+                exit_code=0 if repro_failed_as_expected else 1,
+                passed=repro_failed_as_expected,
+                stdout=raw_repro.stdout,
+                stderr=(
+                    ""
+                    if repro_failed_as_expected
+                    else "Bugfix red-first gate failed: repro holdout test passed on base commit!"
+                ),
+                duration_ms=raw_repro.duration_ms,
+                timed_out=raw_repro.timed_out,
             )
+            checks.append(repro_res)
+            _emit_check(on_check, "done", "bugfix_red_first", repro_res)
 
         if profile == RunProfile.OPTIMIZE and config.gates.benchmark:
+            _emit_check(on_check, "start", "baseline_benchmark")
             bench_res = runner.run_command(
                 name="optimize_baseline",
                 command=config.gates.benchmark,
@@ -211,6 +230,7 @@ def evaluate_dor(
                 setup_commands=config.gates.setup,
             )
             checks.append(bench_res)
+            _emit_check(on_check, "done", "baseline_benchmark", bench_res)
             if bench_res.passed:
                 metric = parse_benchmark_metric(
                     f"{bench_res.stdout}\n{bench_res.stderr}",

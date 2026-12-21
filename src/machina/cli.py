@@ -31,6 +31,9 @@ from machina.tui import run_tui
 from machina.workers.autonomous import AutonomousWorker, run_autonomous_sprint
 from machina.workers.planner import LLMPlanner
 
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 app = typer.Typer(
     name="machina",
     help="Local-first, deterministic Software Factory Control Plane.",
@@ -136,9 +139,6 @@ def db_init(
     async def _run() -> None:
         async with MachinaStore(database_url=database_url) as store:
             await store.setup()
-
-    if sys.platform == "win32":
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
     try:
         asyncio.run(_run())

@@ -135,13 +135,16 @@ async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
         assert "API rate limiter" in stories_text
         assert "AC-1" in stories_text and "HTTP 429" in stories_text
 
-        # Switch to Report tab and verify Rich Markdown object is rendered
+        # Switch to Report tab and verify plain Rich Group (not raw Markdown) is rendered
         await pilot.click("#tab-report")
         await pilot.pause()
         assert app.active_tab == "report"
-        from rich.markdown import Markdown
+        from rich.console import Group
 
-        assert isinstance(app.query_one("#live-board", Static).content, Markdown)
+        assert isinstance(app.query_one("#live-board", Static).content, Group)
+        report_text = _board_text()
+        assert "Delivery Summary" in report_text
+        assert "Add rate limiting" in report_text
 
         # Switch to DoR & DoD tab via /gates
         prompt = app.query_one("#prompt-input", Input)
@@ -831,9 +834,9 @@ def test_resolve_ac_proofs_and_stories_tab() -> None:
     # No gates yet -> all pending
     pending = app._resolve_ac_proofs()
     assert pending == {
-        "AC-1": ("pending", "pending DoD holdout"),
-        "AC-10": ("pending", "pending DoD holdout"),
-        "AC-2": ("pending", "pending DoD holdout"),
+        "AC-1": ("pending", "Waiting for verification"),
+        "AC-10": ("pending", "Waiting for verification"),
+        "AC-2": ("pending", "Waiting for verification"),
     }
     console = Console(width=140, record=True)
     console.print(app._build_stories_tab(run))
@@ -841,7 +844,7 @@ def test_resolve_ac_proofs_and_stories_tab() -> None:
     assert "Proof" in pending_out
     assert "○ AC-1" in pending_out
     assert "✓ AC-1" not in pending_out
-    assert "pending DoD holdout" in pending_out
+    assert "Waiting for" in pending_out and "verification" in pending_out
 
     # Add older failing gate and newer passing gate for AC-1; AC-10 fails; AC-2 falls back to summary
     old_ts = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
@@ -883,9 +886,9 @@ def test_resolve_ac_proofs_and_stories_tab() -> None:
         ),
     ]
     resolved = app._resolve_ac_proofs()
-    assert resolved["AC-1"] == ("passed", "test_ac-1_happy PASSED (exit 1)")
-    assert resolved["AC-10"] == ("failed", "test_ac-10_edge FAILED (exit 1)")
-    assert resolved["AC-2"] == ("failed", "holdout failed (exit 1)")
+    assert resolved["AC-1"] == ("passed", "Verified — test_ac-1_happy PASSED")
+    assert resolved["AC-10"] == ("failed", "Failed — test_ac-10_edge FAILED")
+    assert resolved["AC-2"] == ("failed", "Failed — test_ac-10_edge FAILED")
 
     console2 = Console(width=140, record=True)
     console2.print(app._build_stories_tab(run))
@@ -894,7 +897,7 @@ def test_resolve_ac_proofs_and_stories_tab() -> None:
     assert "✗ AC-10" in out2
     assert "✗ AC-2" in out2
 
-    # When latest holdout passes without per-AC lines, fall back to last non-empty stdout line
+    # When latest holdout passes without per-AC lines, fall back to clean summary without banners/exit
     app.active_gates = [
         GateRunRecord(
             id="gate-pass",
@@ -908,13 +911,54 @@ def test_resolve_ac_proofs_and_stories_tab() -> None:
                     command="pytest holdouts",
                     exit_code=0,
                     passed=True,
-                    stdout="collecting...\n3 passed in 0.42s\n\n",
+                    stdout="collecting...\n==== 3 passed in 0.42s ====\n\n",
                 )
             ],
         )
     ]
     resolved_pass = app._resolve_ac_proofs()
-    assert resolved_pass["AC-1"] == ("passed", "holdout passed (exit 0): 3 passed in 0.42s")
+    assert resolved_pass["AC-1"] == ("passed", "Verified — 3 passed in 0.42s")
+    assert "exit 0" not in resolved_pass["AC-1"][1]
+    assert "====" not in resolved_pass["AC-1"][1]
+
+    # Empty stdout fallback
+    app.active_gates = [
+        GateRunRecord(
+            id="gate-pass-empty",
+            run_id="run-ac-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            checks=[
+                CheckResult(name="holdout", command="pytest holdouts", exit_code=0, passed=True)
+            ],
+        )
+    ]
+    assert app._resolve_ac_proofs()["AC-1"] == ("passed", "Verified by acceptance check")
+
+    # Stories tab strips markdown backticks from story text and AC fields
+    app.active_stories = [
+        Story(
+            id="S2",
+            run_id="run-ac-1",
+            title="Clean `report` text",
+            story_text="As a user, I want `clean` summaries.",
+            acceptance_criteria=[
+                AcceptanceCriterion(
+                    id="AC-3",
+                    given="a `passed` check",
+                    when="viewed in `Stories`",
+                    then="shows no `backticks`",
+                )
+            ],
+        )
+    ]
+    console3 = Console(width=140, record=True)
+    console3.print(app._build_stories_tab(run))
+    out3 = console3.export_text()
+    assert "`" not in out3
+    assert "clean summaries" in out3
+    assert "a passed check" in out3
 
 
 def test_check_statement_format_command_and_gates_proof() -> None:
@@ -1000,6 +1044,157 @@ def test_check_statement_format_command_and_gates_proof() -> None:
     console = Console(width=140, record=True)
     console.print(app._build_gates_tab(run))
     out = console.export_text()
-    assert "ls .machina/runs/<id>/holdouts" in out
-    assert "Proof: test_ac1.py (exit 0)" in out
-    assert "Proof: 1 failed, 2 passed in 0.30s (exit 1)" in out
+    assert "$ ls" not in out
+    assert "(exit 0)" not in out
+    assert "Result: Acceptance checks are ready" in out
+    assert "Result: 1 failed, 2 passed in 0.30s" in out
+
+
+def test_humanize_helpers_and_event_payload_agile() -> None:
+    assert MachinaTUI._humanize_text("==== `hello`   world ====") == "hello world"
+
+    assert (
+        MachinaTUI._humanize_check_result(
+            CheckResult(name="dag_validation", command="", exit_code=0, passed=True)
+        )
+        == "Task plan is ordered cleanly with no conflicts"
+    )
+    assert (
+        MachinaTUI._humanize_check_result(
+            CheckResult(name="parallel_file_overlap", command="", exit_code=0, passed=True)
+        )
+        == "Parallel tasks work on separate areas without overlap"
+    )
+    assert (
+        MachinaTUI._humanize_check_result(
+            CheckResult(name="holdouts_present", command="", exit_code=0, passed=True)
+        )
+        == "Acceptance checks are ready"
+    )
+    assert (
+        MachinaTUI._humanize_check_result(
+            CheckResult(name="bugfix_red_first", command="", exit_code=0, passed=True)
+        )
+        == "Confirmed the issue reproduces before applying the fix"
+    )
+    assert (
+        MachinaTUI._humanize_check_result(
+            CheckResult(name="lint", command="ruff check", exit_code=0, passed=True)
+        )
+        == "Code quality checks passed"
+    )
+
+    pytest_pass = CheckResult(
+        name="test",
+        command="pytest",
+        exit_code=0,
+        passed=True,
+        stdout="==== 50 passed, 1 deselected in 23.62s ====\n",
+    )
+    assert MachinaTUI._humanize_check_result(pytest_pass) == "50 passed, 1 deselected in 23.62s"
+
+    pytest_fail = CheckResult(
+        name="test",
+        command="pytest",
+        exit_code=1,
+        passed=False,
+        stdout="==== 1 failed, 3 passed in 1.12s ====\n",
+    )
+    assert MachinaTUI._humanize_check_result(pytest_fail) == "1 failed, 3 passed in 1.12s"
+
+    # Event payload summarization
+    assert (
+        MachinaTUI._summarize_event_payload({"demos": [{"notes": "Walked through `login` flow"}]})
+        == "Walked through login flow"
+    )
+    assert (
+        MachinaTUI._summarize_event_payload({"demos": [{"path": "demo.mp4"}]})
+        == "Walkthrough video recorded"
+    )
+    assert MachinaTUI._summarize_event_payload({"demos": []}) == "No walkthrough video recorded"
+    assert (
+        MachinaTUI._summarize_event_payload({"gate_id": "gate-8efb4f6559"})
+        == "Verification check recorded"
+    )
+    assert (
+        MachinaTUI._summarize_event_payload({"merged_sha": "abcdef123456"})
+        == "Merged commit abcdef1"
+    )
+    assert (
+        MachinaTUI._summarize_event_payload({"merged_sha": ""})
+        == "Merged into integration branch"
+    )
+    generic = MachinaTUI._summarize_event_payload(
+        {"meta": {"a": 1}, "items": [1, 2], "status": "`ok`"}
+    )
+    assert "{" not in generic and "[" not in generic and "}" not in generic
+    assert generic == "status=ok"
+
+
+def test_build_report_tab_agile_group() -> None:
+    from rich.console import Console, Group
+
+    run = RunRecord(
+        id="run-rep-1",
+        title="Deliver `clean` report",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-rep-1/integration",
+        status=RunStatus.COMPLETED,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_stories = [
+        Story(
+            id="S1",
+            run_id="run-rep-1",
+            title="Plain `Agile` view",
+            story_text="Show human-readable report.",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-1", given="g", when="w", then="t")
+            ],
+        )
+    ]
+    app.active_tasks = [
+        TaskRecord(
+            run_id="run-rep-1",
+            id="T1",
+            title="Convert `tabs`",
+            allowed_files=["src/machina/tui.py"],
+            status=TaskStatus.MERGED,
+            claimed_by="t3-mcp",
+        )
+    ]
+    app.active_gates = [
+        GateRunRecord(
+            id="g-1",
+            run_id="run-rep-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest",
+                    exit_code=0,
+                    passed=True,
+                    stdout="==== 4 passed, 1 warning in 2.23s ====\n",
+                )
+            ],
+        )
+    ]
+    renderable = app._build_report_tab(run)
+    assert isinstance(renderable, Group)
+
+    console = Console(width=120, record=True)
+    console.print(renderable)
+    out = console.export_text()
+    assert "Deliver clean report" in out
+    assert "Delivery Summary" in out
+    assert "User Stories" in out
+    assert "Tasks Delivered" in out
+    assert "Quality Checks" in out
+    assert "4 passed, 1 warning in 2.23s" in out
+    assert "`" not in out
+    assert "====" not in out
+    assert "(exit 0)" not in out

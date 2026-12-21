@@ -390,6 +390,8 @@ class MachinaEngine:
 
         # Commit any unstaged worktree edits before merging
         wm.commit_all(wt_path, f"machina({run_id}): complete task {task_id}")
+        await self.store.update_run_status(run_id, RunStatus.INTEGRATING)
+        await self.update_task_status(run_id, task_id, "Merging into integration branch…")
         merged_sha = wm.merge_task_branch(
             run_id, task_id, task.branch_name, run.integration_branch
         )

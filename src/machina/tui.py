@@ -1191,17 +1191,16 @@ class MachinaTUI(App[None]):
                 )
                 txt.append("  ", style="#52525b")
                 txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
-                txt.append(" · ", style="#52525b")
-                if is_active_stage:
-                    txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
-                elif r.status == RunStatus.AWAITING_APPROVAL:
-                    txt.append(r.status.value, style="#c4b5fd")
-                elif r.status == RunStatus.COMPLETED:
-                    txt.append(r.status.value, style="#a6e3a1")
-                elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
-                    txt.append(r.status.value, style="#f38ba8")
-                else:
-                    txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
+                if r.status != RunStatus.COMPLETED:
+                    txt.append(" · ", style="#52525b")
+                    if is_active_stage:
+                        txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
+                    elif r.status == RunStatus.AWAITING_APPROVAL:
+                        txt.append(r.status.value, style="#c4b5fd")
+                    elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+                        txt.append(r.status.value, style="#f38ba8")
+                    else:
+                        txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
                 txt.append("\n")
                 self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
 
@@ -1594,6 +1593,13 @@ class MachinaTUI(App[None]):
         hrs, mins = divmod(mins, 60)
         return f"{hrs}h {mins:02d}m"
 
+    @staticmethod
+    def _format_stage_duration(seconds: int) -> str:
+        seconds = max(0, int(seconds))
+        if seconds >= 60:
+            return f"{seconds // 60}m {seconds % 60:02d}s"
+        return f"{seconds}s"
+
     def _stage_seconds(self, active: RunRecord) -> dict[str, int | None]:
         """Estimate per-stage duration in seconds from gates, events, and task timestamps."""
         events_asc = list(reversed(self.active_events))
@@ -1715,7 +1721,7 @@ class MachinaTUI(App[None]):
                 key, (key, f"{key}", key, f"{key} failed")
             )
             secs = stage_secs.get(key)
-            sec_str = f"{secs}s" if secs is not None else ""
+            sec_str = self._format_stage_duration(secs) if secs is not None else ""
             line = Text()
             if st == "done":
                 line.append("  ✓ ", style="#a6e3a1")

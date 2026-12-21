@@ -2632,3 +2632,122 @@ async def test_tui_dynamic_t3_mcp_planning_flow(tmp_path: Path) -> None:
         assert "PKCE security check verified" in handoff_text
         assert "Definition of Done (v1):" in handoff_text
         assert "All OAuth2 unit & integration tests pass" in handoff_text
+
+
+@pytest.mark.asyncio
+async def test_tui_model_picker_slash_command_and_config_preload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from machina.config import load_config
+
+    monkeypatch.delenv("MACHINA_T3_PROVIDER", raising=False)
+    monkeypatch.delenv("MACHINA_T3_MODEL", raising=False)
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        btn = app.query_one("#model-picker-btn", Static)
+        picker = app.query_one("#model-picker-box")
+        ho_prov = app.query_one("#ho-provider", Input)
+        ho_model = app.query_one("#ho-model", Input)
+        prompt = app.query_one("#prompt-input", Input)
+
+        assert picker.display is False
+        assert "Model: pick…" in str(btn.render())
+        assert ho_prov.value == ""
+        assert ho_model.value == ""
+
+        # Click #model-picker-btn opens picker; Escape closes it
+        await pilot.click("#model-picker-btn")
+        await pilot.pause()
+        assert picker.display is True
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert picker.display is False
+
+        # Click #model-picker-btn -> #model-opt-0 selects and persists preset
+        await pilot.click("#model-picker-btn")
+        await pilot.pause()
+        assert picker.display is True
+
+        await pilot.click("#model-opt-0")
+        await pilot.pause()
+        assert picker.display is False
+        assert ho_prov.value == "antigravity"
+        assert ho_model.value == "gemini-4-neon"
+        assert "Model: gemini-4-neon" in str(btn.render())
+        assert "antigravity / gemini-4-neon" in str(app.query_one("#command-log", Static).render())
+        assert "Model  gemini-4-neon" in str(app.query_one("#sidebar-content", Static).render())
+
+        cfg = load_config(tmp_path)
+        assert cfg.defaults.t3_provider == "antigravity"
+        assert cfg.defaults.t3_model == "gemini-4-neon"
+
+        # /model with no args toggles picker open and closed
+        await pilot.click("#prompt-box")
+        prompt.value = "/model"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert picker.display is True
+
+        prompt.value = "/model"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert picker.display is False
+
+        # /model <provider> <model> updates UI and persists to config
+        prompt.value = "/model codex gpt-6-luna"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert picker.display is False
+        assert ho_prov.value == "codex"
+        assert ho_model.value == "gpt-6-luna"
+        assert "Model: gpt-6-luna" in str(btn.render())
+        assert "Model  gpt-6-luna" in str(app.query_one("#sidebar-content", Static).render())
+
+        cfg2 = load_config(tmp_path)
+        assert cfg2.defaults.t3_provider == "codex"
+        assert cfg2.defaults.t3_model == "gpt-6-luna"
+
+    # Fresh app preloads saved provider/model from .machina/config.yaml
+    app2 = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app2.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        assert app2.query_one("#ho-provider", Input).value == "codex"
+        assert app2.query_one("#ho-model", Input).value == "gpt-6-luna"
+        assert "Model: gpt-6-luna" in str(app2.query_one("#model-picker-btn", Static).render())
+        assert "Model  gpt-6-luna" in str(app2.query_one("#sidebar-content", Static).render())
+
+        # /model clear resets saved provider/model
+        prompt2 = app2.query_one("#prompt-input", Input)
+        prompt2.value = "/model clear"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app2.query_one("#ho-provider", Input).value == ""
+        assert app2.query_one("#ho-model", Input).value == ""
+        assert "Model: pick…" in str(app2.query_one("#model-picker-btn", Static).render())
+
+        cfg_cleared = load_config(tmp_path)
+        assert cfg_cleared.defaults.t3_provider is None
+        assert cfg_cleared.defaults.t3_model is None
+
+    # Env vars take precedence over .machina/config.yaml on startup
+    cfg3 = load_config(tmp_path)
+    cfg3.defaults.t3_provider = "codex"
+    cfg3.defaults.t3_model = "gpt-6-luna"
+    from machina.config import save_config
+
+    save_config(tmp_path, cfg3)
+    monkeypatch.setenv("MACHINA_T3_PROVIDER", "antigravity")
+    monkeypatch.setenv("MACHINA_T3_MODEL", "claude-opus-5-5")
+
+    app3 = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app3.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        assert app3.query_one("#ho-provider", Input).value == "antigravity"
+        assert app3.query_one("#ho-model", Input).value == "claude-opus-5-5"
+        assert "Model: claude-opus-5-5" in str(
+            app3.query_one("#model-picker-btn", Static).render()
+        )

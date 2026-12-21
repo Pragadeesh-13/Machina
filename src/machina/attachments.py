@@ -1,0 +1,113 @@
+"""Pure-stdlib helpers for normalizing, validating, and formatting attached photo paths."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".heic",
+        ".heif",
+        ".tiff",
+        ".tif",
+    }
+)
+
+_ESCAPED_DELIMITERS: tuple[tuple[str, str], ...] = (
+    (r"\ ", " "),
+    (r"\(", "("),
+    (r"\)", ")"),
+    (r"\'", "'"),
+    (r'\"', '"'),
+)
+
+
+def normalize_image_path(raw: str, *, base_dir: Path | None = None) -> str:
+    """Normalize a raw user-supplied image path string."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1]
+    if s.startswith("file://"):
+        parsed = urlparse(s)
+        s = unquote(parsed.path)
+    for escaped, unescaped in _ESCAPED_DELIMITERS:
+        s = s.replace(escaped, unescaped)
+    if not s:
+        return ""
+    p = Path(s).expanduser()
+    if not str(p):
+        return ""
+    if not p.is_absolute() and base_dir is not None:
+        return str((base_dir / p).resolve())
+    return str(p)
+
+
+def is_probably_image_path(raw: str) -> bool:
+    """Return True if the normalized string looks like an image file path."""
+    norm = normalize_image_path(raw)
+    if not norm:
+        return False
+    return Path(norm).suffix.lower() in IMAGE_EXTENSIONS
+
+
+def validate_image_path(raw: str, *, base_dir: Path | None = None) -> Path:
+    """Normalize and validate that `raw` points to an existing supported image file."""
+    norm = normalize_image_path(raw, base_dir=base_dir)
+    if not norm:
+        raise ValueError("Image path cannot be empty.")
+    candidate = Path(norm)
+    if not candidate.exists():
+        raise ValueError(f"Image file not found: {candidate}")
+    if not candidate.is_file():
+        raise ValueError(f"Image path is not a regular file: {candidate}")
+    suffix = candidate.suffix.lower()
+    if suffix not in IMAGE_EXTENSIONS:
+        supported = ", ".join(sorted(IMAGE_EXTENSIONS))
+        raise ValueError(
+            f"Unsupported image extension '{suffix or '(none)'}' for {candidate.name}. "
+            f"Supported: {supported}"
+        )
+    return candidate.resolve()
+
+
+def dedupe_attachments(existing: list[Path], new_path: Path) -> list[Path]:
+    """Return a new list preserving order, appending `new_path` if not already present."""
+    resolved = new_path.resolve()
+    resolved_str = str(resolved)
+    result = list(existing)
+    if not any(str(p.resolve()) == resolved_str for p in result):
+        result.append(resolved)
+    return result
+
+
+def remove_attachment(existing: list[Path], selector: str | None = None) -> list[Path]:
+    """Remove matching attachment(s) by all/clear, 1-based index, basename, or resolved path."""
+    sel = (selector or "").strip()
+    if not sel or sel.lower() in ("all", "clear"):
+        return []
+    if sel.isdigit():
+        idx = int(sel) - 1
+        if 0 <= idx < len(existing):
+            return [p for i, p in enumerate(existing) if i != idx]
+        raise ValueError(f"Attachment index out of range: {sel} (1..{len(existing)})")
+    for idx, p in enumerate(existing):
+        if p.name == sel or str(p.resolve()) == sel:
+            return [item for i, item in enumerate(existing) if i != idx]
+    raise ValueError(f"Attachment not found: {sel}")
+
+
+def format_intent_with_attachments(intent: str, attachments: Sequence[Path | str]) -> str:
+    """Append an 'Attached images:' section when attachments are present."""
+    base = intent.strip()
+    if not attachments:
+        return base
+    lines = "\n".join(f"- {path}" for path in attachments)
+    return f"{base}\n\nAttached images:\n{lines}"

@@ -1930,3 +1930,283 @@ def test_format_stage_duration_and_overview_tab() -> None:
     out = console.export_text()
     assert "3m 43s" in out
     assert "223s" not in out
+
+
+def test_sort_gates_oldest_first() -> None:
+    from datetime import UTC, datetime
+
+    t1 = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC)
+
+    g_none_a = GateRunRecord(id="a", run_id="r", gate_type=GateType.DOD, passed=True, created_at=None)
+    g_none_b = GateRunRecord(id="b", run_id="r", gate_type=GateType.DOD, passed=False, created_at=None)
+    assert [g.id for g in MachinaTUI._sort_gates_oldest_first([g_none_b, g_none_a])] == ["b", "a"]
+
+    g_old = GateRunRecord(id="old", run_id="r", gate_type=GateType.DOD, passed=False, created_at=t1)
+    g_tie_1 = GateRunRecord(id="tie1", run_id="r", gate_type=GateType.DOD, passed=False, created_at=t2)
+    g_tie_2 = GateRunRecord(id="tie2", run_id="r", gate_type=GateType.DOD, passed=True, created_at=t2)
+    assert [
+        g.id for g in MachinaTUI._sort_gates_oldest_first([g_tie_1, g_old, g_tie_2])
+    ] == ["old", "tie1", "tie2"]
+
+
+def test_resolve_ac_proofs_retry_history_and_superseded_failures() -> None:
+    from datetime import UTC, datetime
+
+    t1 = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC)
+
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_stories = [
+        Story(
+            id="S1",
+            run_id="run-retry",
+            title="Retry history",
+            story_text="As a reviewer, I want accurate AC proofs after retries.",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-1", given="g1", when="w1", then="t1"),
+                AcceptanceCriterion(id="AC-2", given="g2", when="w2", then="t2"),
+                AcceptanceCriterion(id="AC-3", given="g3", when="w3", then="t3"),
+            ],
+        )
+    ]
+
+    # DoD attempt 1 failed AC-1 and AC-2; passed AC-3
+    # DoD attempt 2 passed AC-1 (per-AC line), passed AC-2 via summary fallback, failed AC-3
+    # Passed out of order to verify chronological sorting
+    app.active_gates = [
+        GateRunRecord(
+            id="dod-2",
+            run_id="run-retry",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            created_at=t2,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=0,
+                    passed=True,
+                    stdout="test_ac-1_happy PASSED\n==== 2 passed in 0.12s ====\n",
+                )
+            ],
+        ),
+        GateRunRecord(
+            id="dod-1",
+            run_id="run-retry",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=False,
+            created_at=t1,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=1,
+                    passed=False,
+                    stdout="test_ac-1_old FAILED\ntest_ac-2_old ERROR\ntest_ac-3_old PASSED\n",
+                )
+            ],
+        ),
+    ]
+
+    proofs = app._resolve_ac_proofs()
+    assert proofs["AC-1"] == ("passed", "Verified — test_ac-1_happy PASSED (previously failed)")
+    assert proofs["AC-2"] == ("passed", "Verified — 2 passed in 0.12s (previously failed)")
+    assert proofs["AC-3"] == ("passed", "Verified — 2 passed in 0.12s")
+
+    # Integration retry: attempt 1 failed AC-3, attempt 2 passed AC-3
+    app.active_gates = [
+        GateRunRecord(
+            id="int-1",
+            run_id="run-retry",
+            gate_type=GateType.INTEGRATION,
+            passed=False,
+            created_at=t1,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=1,
+                    passed=False,
+                    stdout="test_ac-3_int FAILED\n",
+                )
+            ],
+        ),
+        GateRunRecord(
+            id="int-2",
+            run_id="run-retry",
+            gate_type=GateType.INTEGRATION,
+            passed=True,
+            created_at=t2,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=0,
+                    passed=True,
+                    stdout="test_ac-3_int PASSED\n",
+                )
+            ],
+        ),
+    ]
+    int_proofs = app._resolve_ac_proofs()
+    assert int_proofs["AC-3"] == ("passed", "Verified — test_ac-3_int PASSED (previously failed)")
+
+
+def test_gates_tab_retry_history_labels_order_and_signoff() -> None:
+    from datetime import UTC, datetime
+
+    from rich.console import Console, Group
+    from rich.padding import Padding
+    from rich.text import Text
+
+    t1 = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC)
+
+    run = RunRecord(
+        id="run-retry-gates",
+        title="Retry gates",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-retry-gates/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-retry-gates",
+            title="Retry task",
+            description="desc",
+            status=TaskStatus.MERGED,
+        )
+    ]
+    app.active_gates = [
+        # DoR: attempt 1 failed, attempt 2 passed
+        GateRunRecord(
+            id="dor-1",
+            run_id="run-retry-gates",
+            gate_type=GateType.DOR,
+            passed=False,
+            created_at=t1,
+            checks=[
+                CheckResult(name="baseline_test", command="pytest", exit_code=1, passed=False, stdout="1 failed"),
+            ],
+        ),
+        GateRunRecord(
+            id="dor-2",
+            run_id="run-retry-gates",
+            gate_type=GateType.DOR,
+            passed=True,
+            created_at=t2,
+            checks=[
+                CheckResult(name="baseline_test", command="pytest", exit_code=0, passed=True, stdout="3 passed"),
+            ],
+        ),
+        # DoD T1: provided newest-first to verify chronological attempt numbering (1=old, 2=new)
+        GateRunRecord(
+            id="dod-2",
+            run_id="run-retry-gates",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            created_at=t2,
+            checks=[
+                CheckResult(name="test", command="pytest", exit_code=0, passed=True, stdout="5 passed"),
+            ],
+        ),
+        GateRunRecord(
+            id="dod-1",
+            run_id="run-retry-gates",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=False,
+            created_at=t1,
+            checks=[
+                CheckResult(name="test", command="pytest", exit_code=1, passed=False, stdout="2 failed"),
+                CheckResult(name="lint", command="ruff check", exit_code=0, passed=True),
+            ],
+        ),
+        # Integration: attempt 1 failed, attempt 2 passed
+        GateRunRecord(
+            id="int-1",
+            run_id="run-retry-gates",
+            gate_type=GateType.INTEGRATION,
+            passed=False,
+            created_at=t1,
+            checks=[
+                CheckResult(name="test", command="pytest", exit_code=1, passed=False, stdout="1 failed"),
+            ],
+        ),
+        GateRunRecord(
+            id="int-2",
+            run_id="run-retry-gates",
+            gate_type=GateType.INTEGRATION,
+            passed=True,
+            created_at=t2,
+            checks=[
+                CheckResult(name="test", command="pytest", exit_code=0, passed=True, stdout="8 passed"),
+            ],
+        ),
+    ]
+
+    renderable = app._build_gates_tab(run)
+    assert isinstance(renderable, Group)
+
+    c = Console(width=120, record=True)
+    c.print(renderable)
+    out = c.export_text()
+
+    # All three sections show labeled attempts, latest first
+    assert out.count("Attempt 2 — Latest") == 3
+    assert out.count("Attempt 1 — Previous attempt") == 3
+    assert out.index("Attempt 2 — Latest") < out.index("Attempt 1 — Previous attempt")
+
+    # Sign-off strictly reflects latest attempt (all passed)
+    assert "Sign-off: Approved & ready to start" in out
+    assert "Sign-off: Blocked" not in out
+    assert "Sign-off: Complete & delivered" in out
+    assert "Sign-off: Not ready" not in out
+    assert "Sign-off: Integrated cleanly" in out
+    assert "Sign-off: Integration failed" not in out
+
+    # Check subtle muted styling on previous attempt heading/text, red X kept on failed check
+    texts: list[Text] = []
+    for item in renderable.renderables:
+        inner = item.renderable if isinstance(item, Padding) else item
+        if isinstance(inner, Text):
+            texts.append(inner)
+
+    prev_headings = [t for t in texts if t.plain == "Attempt 1 — Previous attempt"]
+    assert len(prev_headings) == 3
+    assert all(t.style == "#71717a" for t in prev_headings)
+
+    failed_hist_lines = [t for t in texts if "2 failed" in t.plain]
+    assert len(failed_hist_lines) == 1
+    assert failed_hist_lines[0].style == "#71717a"
+
+    failed_glyph_lines = [t for t in texts if t.plain.startswith("✗ ") and "Existing behavior" in t.plain]
+    assert any(
+        span.style == "#f38ba8" and t.plain[span.start : span.end].startswith("✗")
+        for t in failed_glyph_lines
+        for span in t.spans
+    )
+
+    # Single attempt has no extra attempt sub-heading
+    single_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    single_app.active_gates = [
+        GateRunRecord(
+            id="dor-only",
+            run_id="run-retry-gates",
+            gate_type=GateType.DOR,
+            passed=True,
+            checks=[CheckResult(name="baseline_test", command="pytest", exit_code=0, passed=True)],
+        )
+    ]
+    c2 = Console(width=120, record=True)
+    c2.print(single_app._build_gates_tab(run))
+    single_out = c2.export_text()
+    assert "Attempt 1" not in single_out

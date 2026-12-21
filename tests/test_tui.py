@@ -797,3 +797,209 @@ def test_build_events_tab_missing_timestamps_reversed_order() -> None:
 
     assert "--:--:--" in output
     assert output.index("Second event") < output.index("First event")
+
+
+def test_resolve_ac_proofs_and_stories_tab() -> None:
+    from datetime import UTC, datetime
+
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-ac-1",
+        title="AC proof verification",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-ac-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_stories = [
+        Story(
+            id="S1",
+            run_id="run-ac-1",
+            title="Verification proofs",
+            story_text="As a reviewer, I want real AC verification proof.",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-1", given="g1", when="w1", then="t1"),
+                AcceptanceCriterion(id="AC-10", given="g10", when="w10", then="t10"),
+                AcceptanceCriterion(id="AC-2", given="g2", when="w2", then="t2"),
+            ],
+        )
+    ]
+
+    # No gates yet -> all pending
+    pending = app._resolve_ac_proofs()
+    assert pending == {
+        "AC-1": ("pending", "pending DoD holdout"),
+        "AC-10": ("pending", "pending DoD holdout"),
+        "AC-2": ("pending", "pending DoD holdout"),
+    }
+    console = Console(width=140, record=True)
+    console.print(app._build_stories_tab(run))
+    pending_out = console.export_text()
+    assert "Proof" in pending_out
+    assert "○ AC-1" in pending_out
+    assert "✓ AC-1" not in pending_out
+    assert "pending DoD holdout" in pending_out
+
+    # Add older failing gate and newer passing gate for AC-1; AC-10 fails; AC-2 falls back to summary
+    old_ts = datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC)
+    new_ts = datetime(2026, 6, 15, 11, 0, 0, tzinfo=UTC)
+    app.active_gates = [
+        GateRunRecord(
+            id="gate-old",
+            run_id="run-ac-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=False,
+            created_at=old_ts,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=1,
+                    passed=False,
+                    stdout="test_ac-1_old FAILED\n",
+                )
+            ],
+        ),
+        GateRunRecord(
+            id="gate-new",
+            run_id="run-ac-1",
+            task_id="T1",
+            gate_type=GateType.INTEGRATION,
+            passed=False,
+            created_at=new_ts,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=1,
+                    passed=False,
+                    stdout="test_ac-1_happy PASSED\ntest_ac-10_edge FAILED\n",
+                )
+            ],
+        ),
+    ]
+    resolved = app._resolve_ac_proofs()
+    assert resolved["AC-1"] == ("passed", "test_ac-1_happy PASSED (exit 1)")
+    assert resolved["AC-10"] == ("failed", "test_ac-10_edge FAILED (exit 1)")
+    assert resolved["AC-2"] == ("failed", "holdout failed (exit 1)")
+
+    console2 = Console(width=140, record=True)
+    console2.print(app._build_stories_tab(run))
+    out2 = console2.export_text()
+    assert "✓ AC-1" in out2
+    assert "✗ AC-10" in out2
+    assert "✗ AC-2" in out2
+
+    # When latest holdout passes without per-AC lines, fall back to last non-empty stdout line
+    app.active_gates = [
+        GateRunRecord(
+            id="gate-pass",
+            run_id="run-ac-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            checks=[
+                CheckResult(
+                    name="holdout",
+                    command="pytest holdouts",
+                    exit_code=0,
+                    passed=True,
+                    stdout="collecting...\n3 passed in 0.42s\n\n",
+                )
+            ],
+        )
+    ]
+    resolved_pass = app._resolve_ac_proofs()
+    assert resolved_pass["AC-1"] == ("passed", "holdout passed (exit 0): 3 passed in 0.42s")
+
+
+def test_check_statement_format_command_and_gates_proof() -> None:
+    from rich.console import Console
+
+    assert (
+        MachinaTUI._check_statement("parallel_file_overlap", "")
+        == "Parallel tasks have no overlapping allowed_files"
+    )
+    assert (
+        MachinaTUI._check_statement("bugfix_red_first", "")
+        == "Holdout tests reproduce the bug before the fix is applied"
+    )
+
+    assert (
+        MachinaTUI._format_check_command(r"ls D:\Machina\.machina\runs\run-123\holdouts")
+        == "ls .machina/runs/<id>/holdouts"
+    )
+    assert (
+        MachinaTUI._format_check_command("ls /repo/.machina/runs/run-123/holdouts")
+        == "ls .machina/runs/<id>/holdouts"
+    )
+
+    empty_chk = CheckResult(name="test", command="pytest", exit_code=0, passed=True)
+    assert MachinaTUI._summarize_check_proof(empty_chk) == ""
+
+    long_line = "x" * 120
+    long_chk = CheckResult(
+        name="test",
+        command="pytest",
+        exit_code=1,
+        passed=False,
+        stdout=f"header\n{long_line}\n=====\n",
+    )
+    proof_long = MachinaTUI._summarize_check_proof(long_chk)
+    assert proof_long.endswith("(exit 1)")
+    assert "…" in proof_long
+    assert len(proof_long.removesuffix(" (exit 1)")) <= 90
+
+    run = RunRecord(
+        id="run-gate-1",
+        title="Gates proof",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-gate-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_gates = [
+        GateRunRecord(
+            id="g-dor",
+            run_id="run-gate-1",
+            gate_type=GateType.DOR,
+            passed=True,
+            checks=[
+                CheckResult(
+                    name="holdouts_present",
+                    command=r"ls D:\Machina\.machina\runs\run-123\holdouts",
+                    exit_code=0,
+                    passed=True,
+                    stdout="test_ac1.py\n",
+                )
+            ],
+        ),
+        GateRunRecord(
+            id="g-dod",
+            run_id="run-gate-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=False,
+            checks=[
+                CheckResult(
+                    name="test",
+                    command="pytest",
+                    exit_code=1,
+                    passed=False,
+                    stdout="1 failed, 2 passed in 0.30s\n",
+                )
+            ],
+        ),
+    ]
+    console = Console(width=140, record=True)
+    console.print(app._build_gates_tab(run))
+    out = console.export_text()
+    assert "ls .machina/runs/<id>/holdouts" in out
+    assert "Proof: test_ac1.py (exit 0)" in out
+    assert "Proof: 1 failed, 2 passed in 0.30s (exit 1)" in out

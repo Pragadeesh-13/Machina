@@ -437,3 +437,24 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         assert len(launched) == 2
         assert "machina_claim_task" in launched[1][2]
         assert "run-b" in launched[1][2]
+
+        # 6. Stop & Clear removes the active ongoing run and switches away
+        assert app.query_one("#act-stop-clear").display is True
+        await pilot.click("#act-stop-clear")
+        await pilot.pause()
+        assert "run-b" not in store.runs
+        assert "Stopped & cleared Beta fix" in str(app.query_one("#command-log", Static).render())
+
+        # 7. /new opens a clean fresh page (hides tabs & action bar) and Esc returns
+        await pilot.click("#prompt-box")
+        prompt.value = "/new"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._new_run_page is True
+        assert app.query_one("#tab-bar").display is False
+        assert app.query_one("#action-bar").display is False
+        assert app._selected_profile == RunProfile.FEATURE
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._new_run_page is False
+        assert app.query_one("#tab-bar").display is True

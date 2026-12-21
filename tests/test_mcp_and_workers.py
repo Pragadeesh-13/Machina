@@ -65,6 +65,13 @@ class InMemoryStore:
     async def set_run_pr_url(self, run_id: str, pr_url: str) -> None:
         self.runs[run_id] = self.runs[run_id].model_copy(update={"pr_url": pr_url})
 
+    async def delete_run(self, run_id: str) -> None:
+        self.runs.pop(run_id, None)
+        self.stories.pop(run_id, None)
+        self.tasks.pop(run_id, None)
+        self.gates.pop(run_id, None)
+        self.events.pop(run_id, None)
+
     async def upsert_stories(self, run_id: str, stories: list[Story]) -> None:
         self.stories[run_id] = stories
 

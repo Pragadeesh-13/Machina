@@ -447,6 +447,7 @@ class MachinaTUI(App[None]):
         ("/report", "Rendered Markdown delivery report (F5)", False),
         ("/runs", "List ONGOING & COMPLETED runs", False),
         ("/approve", "Approve DoR gate and unlock Wave 0", False),
+        ("/stop", "Stop and clear the active ongoing run", False),
         ("/use", "Switch active run (/use <run-id>)", True),
         ("/resume", "Resolve escalated task (/resume <task> <action>)", True),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
@@ -486,6 +487,7 @@ class MachinaTUI(App[None]):
         self._selected_profile: RunProfile | None = None
         self._planning_in_progress: bool = False
         self._pending_handoff: tuple[RunProfile, str, str] | None = None
+        self._new_run_page: bool = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -508,6 +510,7 @@ class MachinaTUI(App[None]):
                     )
                     yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
                     yield Static("Abort", id="act-abort", classes="action-btn -danger")
+                    yield Static("Stop & Clear", id="act-stop-clear", classes="action-btn -danger")
                 yield Static("", id="command-log")
             with Vertical(id="handoff-box"):
                 yield Static("", id="handoff-title")
@@ -712,7 +715,8 @@ class MachinaTUI(App[None]):
         run_id = self._click_hits_sidebar_run(event)
         if run_id is not None:
             self.screen.set_focus(None)
-            if run_id != self.active_run_id:
+            if run_id != self.active_run_id or self._new_run_page:
+                self._new_run_page = False
                 self.active_run_id = run_id
                 await self._refresh_state()
             return
@@ -770,6 +774,9 @@ class MachinaTUI(App[None]):
             self._pending_handoff = (active.profile, f"Continue {run_label}", prompt_text)
             await self._handle_handoff_action("ho-send-t3", repo_override=repo, title_override=title)
             return True
+        if widget_id == "act-stop-clear":
+            await self._stop_and_clear_run(active)
+            return
         if widget_id in ("act-grant-retries", "act-manual-fix", "act-abort"):
             _, task_id = self._action_context
             if not task_id:
@@ -856,6 +863,10 @@ class MachinaTUI(App[None]):
                 return
             elif event.key == "escape" and self._selected_profile is not None:
                 self._set_guided_profile(None)
+                if self._new_run_page:
+                    self._new_run_page = False
+                    self._update_sidebar()
+                    self._render_live_board()
                 event.stop()
                 event.prevent_default()
                 return
@@ -904,7 +915,7 @@ class MachinaTUI(App[None]):
                 return
             for r in items[:limit]:
                 start_line = txt.plain.count("\n")
-                is_active = active is not None and r.id == active.id
+                is_active = (not self._new_run_page) and active is not None and r.id == active.id
                 label = r.title or r.id
                 short_label = (label[:20] + "…") if len(label) > 21 else label
                 if is_active:
@@ -933,6 +944,7 @@ class MachinaTUI(App[None]):
     def action_set_tab(self, tab: str) -> None:
         if tab not in self._TAB_ORDER:
             return
+        self._new_run_page = False
         self.active_tab = tab
         for name in self._TAB_ORDER:
             widget = self.query_one(f"#tab-{name}", Static)
@@ -1048,6 +1060,18 @@ class MachinaTUI(App[None]):
         """Render the active inspection tab (`overview`, `stories`, `gates`, `events`, `report`)."""
         board = self.query_one("#live-board", Static)
         tab_bar = self.query_one("#tab-bar")
+        if self._new_run_page:
+            tab_bar.display = False
+            self._action_context = ("", None)
+            self.query_one("#action-bar", Horizontal).display = False
+            fresh = Text()
+            fresh.append("New run\n", style="bold #f4f4f5")
+            fresh.append(
+                "Pick Feature, Bugfix, or Optimize below, then describe what you want to build.",
+                style="#71717a",
+            )
+            board.update(fresh)
+            return
         active = self._active_run()
         if active is None:
             tab_bar.display = False
@@ -1074,6 +1098,62 @@ class MachinaTUI(App[None]):
 
         self._update_action_bar(active)
 
+    async def _stop_and_clear_run(self, run: RunRecord) -> None:
+        label = run.title or run.id
+        repo = Path(run.repo_path) if run.repo_path else None
+
+        def _cleanup_git() -> None:
+            if repo is None or not repo.exists():
+                return
+            runs_dir = repo / ".machina" / "runs" / run.id
+            wt_dir = runs_dir / "worktrees"
+            if wt_dir.exists():
+                for child in wt_dir.iterdir():
+                    subprocess.run(
+                        ["git", "worktree", "remove", "--force", str(child)],
+                        cwd=str(repo),
+                        capture_output=True,
+                        check=False,
+                    )
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(repo),
+                capture_output=True,
+                check=False,
+            )
+            if runs_dir.exists():
+                shutil.rmtree(runs_dir, ignore_errors=True)
+            prefix = f"refs/heads/machina/{run.id}/"
+            res = subprocess.run(
+                ["git", "for-each-ref", "--format=%(refname:short)", prefix],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            for branch in res.stdout.splitlines():
+                branch = branch.strip()
+                if branch:
+                    subprocess.run(
+                        ["git", "branch", "-D", branch],
+                        cwd=str(repo),
+                        capture_output=True,
+                        check=False,
+                    )
+
+        try:
+            await asyncio.to_thread(_cleanup_git)
+
+            async def _delete(s: MachinaStore) -> None:
+                await s.delete_run(run.id)
+
+            await self._with_store(_delete)
+            self.active_run_id = None
+            await self._refresh_state()
+            self._show(Text(f"✓ Stopped & cleared {label}", style="#a6e3a1"))
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Stop & Clear failed: {exc}", style="#f38ba8"))
+
     def _update_action_bar(self, active: RunRecord | None) -> None:
         bar = self.query_one("#action-bar", Horizontal)
         if active is None or self.active_tab != "overview":
@@ -1081,6 +1161,7 @@ class MachinaTUI(App[None]):
             bar.display = False
             return
 
+        is_ongoing = not self._is_completed_run(active)
         escalated = next(
             (t for t in self.active_tasks if t.status == TaskStatus.ESCALATED),
             None,
@@ -1092,6 +1173,8 @@ class MachinaTUI(App[None]):
             new_ctx = ("escalated", escalated.id)
         elif active.status == RunStatus.RUNNING and ready_tasks:
             new_ctx = ("ready", ",".join(t.id for t in ready_tasks))
+        elif is_ongoing:
+            new_ctx = ("ongoing", active.id)
         else:
             new_ctx = ("", None)
 
@@ -1106,6 +1189,7 @@ class MachinaTUI(App[None]):
         btn_grant = self.query_one("#act-grant-retries", Static)
         btn_manual = self.query_one("#act-manual-fix", Static)
         btn_abort = self.query_one("#act-abort", Static)
+        btn_stop = self.query_one("#act-stop-clear", Static)
 
         if kind == "approval":
             label.update("Action:")
@@ -1115,6 +1199,7 @@ class MachinaTUI(App[None]):
             btn_grant.display = False
             btn_manual.display = False
             btn_abort.display = False
+            btn_stop.display = True
             bar.display = True
         elif kind == "ready" and ref_id is not None:
             label.update(f"{ref_id} ready:")
@@ -1124,6 +1209,7 @@ class MachinaTUI(App[None]):
             btn_grant.display = False
             btn_manual.display = False
             btn_abort.display = False
+            btn_stop.display = True
             bar.display = True
         elif kind == "escalated" and ref_id is not None:
             label.update(f"{ref_id} escalated:")
@@ -1133,6 +1219,17 @@ class MachinaTUI(App[None]):
             btn_grant.display = True
             btn_manual.display = True
             btn_abort.display = True
+            btn_stop.display = True
+            bar.display = True
+        elif kind == "ongoing":
+            label.update("Ongoing:")
+            btn_approve.display = False
+            btn_reject.display = False
+            btn_run_t3.display = False
+            btn_grant.display = False
+            btn_manual.display = False
+            btn_abort.display = False
+            btn_stop.display = True
             bar.display = True
         else:
             bar.display = False
@@ -1747,6 +1844,7 @@ class MachinaTUI(App[None]):
 
     async def action_cycle_run(self) -> None:
         if len(self.runs) > 1:
+            self._new_run_page = False
             ongoing, completed = self._partition_runs()
             ordered_ids = [r.id for r in (*ongoing, *completed)]
             idx = ordered_ids.index(self.active_run_id) if self.active_run_id in ordered_ids else 0
@@ -1991,10 +2089,12 @@ class MachinaTUI(App[None]):
             return
 
         if cmd == "/new":
+            self._new_run_page = True
+            self._hide_handoff()
+            self._show("")
+            self._update_sidebar()
+            self._render_live_board()
             self._set_guided_profile(RunProfile.FEATURE)
-            self._show(
-                Text("Select Feature, Bugfix, or Optimize above and describe what to build.", style="#c4b5fd")
-            )
             return
 
         if cmd in ("/overview", "/status"):
@@ -2067,6 +2167,14 @@ class MachinaTUI(App[None]):
                 self._show(Text(f"Active run: {target_id}", style=_BRAND_PURPLE))
                 return
             self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
+            return
+
+        if cmd == "/stop":
+            active = self._active_run()
+            if active is None or self._is_completed_run(active):
+                self._show(Text("No ongoing run selected to stop.", style="#f38ba8"))
+                return
+            await self._stop_and_clear_run(active)
             return
 
         if cmd == "/approve":

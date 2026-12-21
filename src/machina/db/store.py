@@ -152,6 +152,12 @@ class MachinaStore:
                 (pr_url, run_id),
             )
 
+    async def delete_run(self, run_id: str) -> None:
+        async with self.pool.connection() as conn:
+            for table in ("events", "gate_runs", "tasks", "stories"):
+                await conn.execute(f"DELETE FROM {table} WHERE run_id = %s", (run_id,))
+            await conn.execute("DELETE FROM runs WHERE id = %s", (run_id,))
+
     # ── Stories ─────────────────────────────────────────────────────────────
 
     async def upsert_stories(self, run_id: str, stories: list[Story]) -> None:

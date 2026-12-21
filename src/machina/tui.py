@@ -26,6 +26,13 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Static
 
 from machina import __version__
+from machina.attachments import (
+    dedupe_attachments,
+    format_intent_with_attachments,
+    is_probably_image_path,
+    remove_attachment,
+    validate_image_path,
+)
 from machina.config import DockerConfig, detect_repo_config, save_config
 from machina.db.store import MachinaStore, get_database_url
 from machina.engine import MachinaEngine
@@ -111,6 +118,52 @@ def _render_tips() -> Text:
     txt.append(" · ", style="#52525b")
     txt.append("/help", style=_BRAND_PURPLE)
     return txt
+
+
+_KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/quit",
+        "/exit",
+        "/q",
+        "/clear",
+        "/new",
+        "/overview",
+        "/status",
+        "/stories",
+        "/ac",
+        "/acs",
+        "/gates",
+        "/dor",
+        "/dod",
+        "/events",
+        "/report",
+        "/help",
+        "/runs",
+        "/use",
+        "/stop",
+        "/approve",
+        "/resume",
+        "/attach",
+        "/detach",
+        "/doctor",
+        "/init",
+    }
+)
+
+
+def _looks_like_explicit_image_path(raw: str) -> bool:
+    """Return True when input uses explicit path syntax plus a supported image extension."""
+    if not is_probably_image_path(raw):
+        return False
+    s = raw.strip()
+    quoted = len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"')
+    if quoted:
+        s = s[1:-1].strip()
+    if s.startswith(("file://", "~/", "/", "./", "../")):
+        return True
+    if "/" in s or "\\" in s:
+        return quoted or " " not in s.replace(r"\ ", "")
+    return False
 
 
 class MachinaTUI(App[None]):
@@ -377,12 +430,45 @@ class MachinaTUI(App[None]):
         text-style: bold;
     }
 
+    #attachments-bar {
+        height: auto;
+        margin: 0 0 0 1;
+        background: #08070c;
+        align: left middle;
+        display: none;
+    }
+
+    .att-chip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin: 0 1 0 0;
+        color: #e4e4e7;
+        background: #1e1635;
+    }
+
+    .att-chip:hover {
+        color: #f4f4f5;
+        background: #4c1d95;
+    }
+
     #prompt-box {
         height: 3;
         border: round #2e1065;
         background: #08070c;
         padding: 0 1;
         align: left middle;
+    }
+
+    #prompt-attach {
+        width: 2;
+        height: 1;
+        color: #a1a1aa;
+        content-align: left middle;
+    }
+
+    #prompt-attach:hover {
+        color: #c4b5fd;
     }
 
     #prompt-box:focus-within {
@@ -450,6 +536,8 @@ class MachinaTUI(App[None]):
         ("/stop", "Stop and clear the active ongoing run", False),
         ("/use", "Switch active run (/use <run-id>)", True),
         ("/resume", "Resolve escalated task (/resume <task> <action>)", True),
+        ("/attach", "Attach an image file path (/attach <path>)", True),
+        ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
         ("/help", "Show all slash commands", False),
@@ -488,6 +576,7 @@ class MachinaTUI(App[None]):
         self._planning_in_progress: bool = False
         self._pending_handoff: tuple[RunProfile, str, str] | None = None
         self._new_run_page: bool = False
+        self._attached_images: list[Path] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -514,7 +603,7 @@ class MachinaTUI(App[None]):
                 yield Static("", id="command-log")
             with Vertical(id="handoff-box"):
                 yield Static("", id="handoff-title")
-                yield Static("", id="handoff-prompt")
+                yield Static("", id="handoff-prompt", markup=False)
                 with Horizontal(id="handoff-models"):
                     yield Static("Provider:", classes="ho-field-label")
                     yield Input(
@@ -545,7 +634,10 @@ class MachinaTUI(App[None]):
                 yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
                 yield Static("Optimize", id="prof-optimize", classes="profile-chip")
                 yield Static("", id="guided-hint")
+            with Horizontal(id="attachments-bar"):
+                pass
             with Horizontal(id="prompt-box"):
+                yield Static("+ ", id="prompt-attach")
                 yield Static("▶ ", id="prompt-send")
                 yield Input(
                     placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
@@ -793,6 +885,32 @@ class MachinaTUI(App[None]):
     async def on_click(self, event: events.Click) -> None:
         """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
         wid = event.widget.id if event.widget is not None else None
+        if wid == "prompt-attach":
+            prompt = self.query_one("#prompt-input", Input)
+            if not prompt.value.strip():
+                prompt.value = "/attach "
+                prompt.cursor_position = len(prompt.value)
+            else:
+                self._show(
+                    Text(
+                        "Draft preserved — run /attach <path> or clear the prompt to attach an image.",
+                        style="#a1a1aa",
+                    )
+                )
+            self._focus_prompt()
+            return
+        if wid is not None and wid.startswith("att-chip-"):
+            try:
+                idx = int(wid.removeprefix("att-chip-"))
+            except ValueError:
+                return
+            if 0 <= idx < len(self._attached_images):
+                removed = self._attached_images[idx]
+                self._attached_images = remove_attachment(self._attached_images, str(idx + 1))
+                await self._refresh_attachments_bar()
+                self._show(Text(f"Detached {removed.name}", style="#a1a1aa"))
+            self._focus_prompt()
+            return
         if wid == "prompt-send":
             prompt = self.query_one("#prompt-input", Input)
             await prompt.action_submit()
@@ -1851,11 +1969,80 @@ class MachinaTUI(App[None]):
             self.active_run_id = ordered_ids[(idx + 1) % len(ordered_ids)]
             await self._refresh_state()
 
+    async def _refresh_attachments_bar(self) -> None:
+        bar = self.query_one("#attachments-bar", Horizontal)
+        await bar.remove_children()
+        if not self._attached_images:
+            bar.display = False
+            return
+        chips = [
+            Static(
+                Text(f"🖼 {path.name} ×"),
+                id=f"att-chip-{idx}",
+                classes="att-chip",
+                markup=False,
+            )
+            for idx, path in enumerate(self._attached_images)
+        ]
+        await bar.mount(*chips)
+        bar.display = True
+
+    async def _attach_image(self, raw_path: str) -> bool:
+        try:
+            validated = validate_image_path(raw_path, base_dir=self.repo_path)
+        except ValueError as exc:
+            self._show(Text(f"Attach failed: {exc}", style="#f38ba8"))
+            return False
+        before = len(self._attached_images)
+        self._attached_images = dedupe_attachments(self._attached_images, validated)
+        await self._refresh_attachments_bar()
+        if len(self._attached_images) == before:
+            self._show(Text(f"Already attached: {validated.name}", style="#a1a1aa"))
+        else:
+            self._show(Text(f"✓ Attached {validated.name} ({validated})", style="#a6e3a1"))
+        return True
+
+    async def _try_auto_attach(self, raw_path: str, *, report_error: bool = False) -> bool:
+        try:
+            validated = validate_image_path(raw_path, base_dir=self.repo_path)
+        except ValueError as exc:
+            if report_error:
+                self._show(Text(f"Attach failed: {exc}", style="#f38ba8"))
+            return False
+        before = len(self._attached_images)
+        self._attached_images = dedupe_attachments(self._attached_images, validated)
+        await self._refresh_attachments_bar()
+        if len(self._attached_images) == before:
+            self._show(Text(f"Already attached: {validated.name}", style="#a1a1aa"))
+        else:
+            self._show(Text(f"✓ Attached {validated.name} ({validated})", style="#a6e3a1"))
+        return True
+
+    async def _detach_image(self, selector: str | None = None) -> None:
+        if not self._attached_images:
+            self._show(Text("No images attached.", style="#a1a1aa"))
+            return
+        try:
+            updated = remove_attachment(self._attached_images, selector, base_dir=self.repo_path)
+        except ValueError as exc:
+            self._show(Text(f"Detach failed: {exc}", style="#f38ba8"))
+            return
+        removed_count = len(self._attached_images) - len(updated)
+        self._attached_images = updated
+        await self._refresh_attachments_bar()
+        if selector is None or selector.strip().lower() in ("all", "clear"):
+            self._show(Text(f"✓ Cleared {removed_count} attached image(s).", style="#a6e3a1"))
+        else:
+            self._show(
+                Text(f"✓ Detached {selector} ({len(updated)} remaining).", style="#a6e3a1")
+            )
+
     def _build_handoff_prompt(self, profile: RunProfile, intent: str) -> str:
+        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
         return (
             f"Use the registered `machina` MCP server to execute a `{profile.value}` run "
             f"in `{self.repo_path}`.\n\n"
-            f"Request: {intent}\n\n"
+            f"Request: {formatted_intent}\n\n"
             "Follow all Machina stages strictly:\n"
             "1. Call `machina_submit_plan` with user stories, Given/When/Then ACs, contract, "
             "task DAG, and hidden holdout tests.\n"
@@ -1865,14 +2052,16 @@ class MachinaTUI(App[None]):
             "`machina_verify_task`, and merge with `machina_merge_task`."
         )
 
-    def _show_handoff(self, profile: RunProfile, intent: str) -> None:
+    async def _show_handoff(self, profile: RunProfile, intent: str) -> None:
         prompt_text = self._build_handoff_prompt(profile, intent)
         self._pending_handoff = (profile, intent, prompt_text)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
         self._set_guided_profile(None)
         self.query_one("#handoff-title", Static).update(
             f"Ready prompt · {profile.value} · {self.repo_path.name}"
         )
-        self.query_one("#handoff-prompt", Static).update(prompt_text)
+        self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
         self.query_one("#handoff-box", Vertical).display = True
 
     def _hide_handoff(self) -> None:
@@ -1976,7 +2165,7 @@ class MachinaTUI(App[None]):
         if self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"):
             await self._start_llm_run(profile, intent)
             return
-        self._show_handoff(profile, intent)
+        await self._show_handoff(profile, intent)
 
     async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
         if self._planning_in_progress:
@@ -1984,6 +2173,10 @@ class MachinaTUI(App[None]):
         self._planning_in_progress = True
         self._set_guided_profile(None)
         self.query_one("#guided-bar", Horizontal).display = False
+
+        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
 
         status = Text()
         status.append("✦ ", style=f"bold {_BRAND_PURPLE}")
@@ -1998,14 +2191,14 @@ class MachinaTUI(App[None]):
             bundle = await planner.generate_plan(
                 repo_path=self.repo_path,
                 profile=profile,
-                intent=intent,
+                intent=formatted_intent,
             )
 
             async def _submit(s: MachinaStore) -> dict[str, Any]:
                 return await MachinaEngine(s).submit_plan(
                     repo_path=self.repo_path,
                     profile=profile,
-                    intent=intent,
+                    intent=formatted_intent,
                     stories=bundle.stories,
                     contract=bundle.contract,
                     tasks=bundle.tasks,
@@ -2055,8 +2248,18 @@ class MachinaTUI(App[None]):
         event.input.value = ""
         if not raw:
             return
-        if raw.startswith("/"):
+        first_token = raw.split()[0].lower()
+        is_slash_cmd = first_token.startswith("/") and (
+            first_token in _KNOWN_SLASH_COMMANDS
+            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
+        )
+        if is_slash_cmd:
             await self._handle_slash_command(raw)
+        elif is_probably_image_path(raw) and (
+            await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
+            or _looks_like_explicit_image_path(raw)
+        ):
+            return
         elif self._selected_profile is not None:
             await self._start_guided_run(self._selected_profile, raw)
         else:
@@ -2220,6 +2423,16 @@ class MachinaTUI(App[None]):
                 self._show(Text(f"✓ Resumed {task_id} · {res['status']}", style="#a6e3a1"))
             except Exception as exc:  # noqa: BLE001
                 self._show(Text(f"Resume failed: {exc}", style="#f38ba8"))
+            return
+
+        if cmd == "/attach":
+            raw_path = raw[len(parts[0]) :].strip()
+            await self._attach_image(raw_path)
+            return
+
+        if cmd == "/detach":
+            selector = raw[len(parts[0]) :].strip() or None
+            await self._detach_image(selector)
             return
 
         if cmd == "/doctor":

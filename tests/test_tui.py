@@ -1082,15 +1082,28 @@ def test_gates_tab_checklist_documents_states() -> None:
         status=RunStatus.RUNNING,
     )
 
-    # Empty state: both checklists render waiting lines
+    # Empty state: all three checklists render upfront with planned items
     empty_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
     empty_out = _render(empty_app, base_run)
     assert "Definition of Ready" in empty_out
     assert "Before work starts, we confirm that:" in empty_out
-    assert "Waiting to run readiness checks…" in empty_out
+    assert "Work is broken into clear, ordered tasks with no conflicts" in empty_out
+    assert "Parallel tasks cover separate areas (no collisions)" in empty_out
+    assert "Acceptance criteria have verification checks ready" in empty_out
+    assert "The app is healthy before changes begin" in empty_out
+    assert "Waiting to run readiness checks…" not in empty_out
     assert "Definition of Done" in empty_out
     assert "Before delivering, we confirm that:" in empty_out
-    assert "Waiting for task verification…" in empty_out
+    assert "Quality & style standards are met" in empty_out
+    assert "Existing behavior is unbroken" in empty_out
+    assert "Every acceptance criterion is verified" in empty_out
+    assert "Sign-off: Waiting for verification" in empty_out
+    assert "Waiting for task verification…" not in empty_out
+    assert "Integration" in empty_out
+    assert "Before opening the pull request, we confirm that:" in empty_out
+    assert "Changes merge cleanly into the integration branch" in empty_out
+    assert "Quality & style standards hold after integration" in empty_out
+    assert "Sign-off: Waiting for integration…" in empty_out
 
     # DoR passed + AWAITING_APPROVAL
     approval_run = base_run.model_copy(update={"status": RunStatus.AWAITING_APPROVAL})
@@ -1381,12 +1394,12 @@ def test_pipeline_stages_and_stories_verifying_and_merging() -> None:
     assert stage_map["DoD"] == "active"
     assert stage_map["MERGE"] == "pending"
 
-    assert app._resolve_ac_proofs() == {"AC-1": ("verifying", "Verifying…")}
+    assert app._resolve_ac_proofs() == {"AC-1": ("verifying", "Checking now…")}
     console = Console(width=140, record=True)
     console.print(app._build_stories_tab(run))
     out = console.export_text()
     assert "✦ AC-1" in out
-    assert "Verifying…" in out
+    assert "Checking now…" in out
 
     # Merging state via RunStatus.INTEGRATING
     app.active_tasks = [
@@ -1446,6 +1459,198 @@ def test_sidebar_profile_style() -> None:
     assert MachinaTUI._sidebar_profile_style(RunProfile.FEATURE) == "#a78bfa"
     assert MachinaTUI._sidebar_profile_style(RunProfile.BUGFIX) == "#fbbf24"
     assert MachinaTUI._sidebar_profile_style(RunProfile.OPTIMIZE) == "#2dd4bf"
+
+
+def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
+    from rich.console import Console
+
+    def _render_gates(app: MachinaTUI, run: RunRecord) -> str:
+        c = Console(width=120, record=True)
+        c.print(app._build_gates_tab(run))
+        return c.export_text()
+
+    assert MachinaTUI._expected_dor_checks(RunProfile.FEATURE) == [
+        "dag_validation",
+        "parallel_file_overlap",
+        "holdouts_present",
+        "baseline_test",
+    ]
+    assert MachinaTUI._expected_dor_checks(RunProfile.OPTIMIZE) == [
+        "dag_validation",
+        "parallel_file_overlap",
+        "holdouts_present",
+        "baseline_test",
+    ]
+    assert MachinaTUI._expected_dor_checks(RunProfile.BUGFIX) == [
+        "dag_validation",
+        "parallel_file_overlap",
+        "holdouts_present",
+        "baseline_test",
+        "bugfix_red_first",
+    ]
+    assert MachinaTUI._expected_dod_checks() == ["lint", "test", "holdout"]
+
+    # BUGFIX DoR pending advances active ✦ check with _shimmer_frame // 6
+    bugfix_run = RunRecord(
+        id="run-upfront-1",
+        title="Upfront bugfix checklist",
+        repo_path="/tmp/demo",
+        profile=RunProfile.BUGFIX,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-upfront-1/integration",
+        status=RunStatus.DOR_PENDING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app._shimmer_frame = 0
+    out_dor_0 = _render_gates(app, bugfix_run)
+    assert "The issue is confirmed to reproduce before fixing" in out_dor_0
+    assert "✦ Work is broken into clear, ordered tasks with no conflicts" in out_dor_0
+    assert "○ Parallel tasks cover separate areas (no collisions)" in out_dor_0
+    assert "✓ " not in out_dor_0
+
+    app._shimmer_frame = 24  # 24 // 6 == 4 -> bugfix_red_first
+    out_dor_4 = _render_gates(app, bugfix_run)
+    assert "✦ The issue is confirmed to reproduce before fixing" in out_dor_4
+    assert "○ Work is broken into clear, ordered tasks with no conflicts" in out_dor_4
+
+    # DoD mixed: T1 has real gate, T2 is pending/verifying without a DoD gate yet
+    app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-upfront-1",
+            title="Done task",
+            status=TaskStatus.VERIFIED,
+        ),
+        TaskRecord(
+            id="T2",
+            run_id="run-upfront-1",
+            title="Verifying task",
+            status=TaskStatus.IN_PROGRESS,
+            status_message="Verifying quality checks…",
+        ),
+    ]
+    app.active_gates = [
+        GateRunRecord(
+            id="g-dod-t1",
+            run_id="run-upfront-1",
+            task_id="T1",
+            gate_type=GateType.DOD,
+            passed=True,
+            checks=[
+                CheckResult(name="lint", command="ruff", exit_code=0, passed=True),
+                CheckResult(name="test", command="pytest", exit_code=0, passed=True),
+            ],
+        )
+    ]
+    app._shimmer_frame = 6  # (6 // 6) % 3 == 1 -> "test" ("Existing behavior is unbroken")
+    running_run = bugfix_run.model_copy(update={"status": RunStatus.RUNNING})
+    out_dod = _render_gates(app, running_run)
+    assert "T1 — Done task" in out_dod
+    assert "Sign-off: Complete & delivered" in out_dod
+    assert "T2 — Verifying task" in out_dod
+    assert "✦ Existing behavior is unbroken" in out_dod
+    assert "Checking now…" in out_dod
+    assert "○ Quality & style standards are met" in out_dod
+    assert "○ Every acceptance criterion is verified" in out_dod
+
+    # Integration states: merging, completed, passed gate, failed gate
+    app.active_gates = []
+    app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-upfront-1",
+            title="Merge task",
+            status=TaskStatus.VERIFIED,
+            status_message="Merging into integration branch…",
+        )
+    ]
+    app._shimmer_frame = 6  # (6 // 6) % 2 == 1 -> second integration item
+    out_merge = _render_gates(app, running_run)
+    assert "○ Changes merge cleanly into the integration branch" in out_merge
+    assert "✦ Quality & style standards hold after integration" in out_merge
+    assert "Sign-off: Merging & verifying…" in out_merge
+
+    completed_run = running_run.model_copy(update={"status": RunStatus.COMPLETED})
+    app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-upfront-1",
+            title="Merged task",
+            status=TaskStatus.MERGED,
+        )
+    ]
+    out_done = _render_gates(app, completed_run)
+    assert "✓ Changes merge cleanly into the integration branch" in out_done
+    assert "✓ Quality & style standards hold after integration" in out_done
+    assert "Sign-off: Complete & integrated" in out_done
+
+    app.active_gates = [
+        GateRunRecord(
+            id="g-int-pass",
+            run_id="run-upfront-1",
+            gate_type=GateType.INTEGRATION,
+            passed=True,
+            checks=[CheckResult(name="test", command="pytest", exit_code=0, passed=True)],
+        )
+    ]
+    assert "Sign-off: Integrated cleanly" in _render_gates(app, running_run)
+
+    app.active_gates = [
+        GateRunRecord(
+            id="g-int-fail",
+            run_id="run-upfront-1",
+            gate_type=GateType.INTEGRATION,
+            passed=False,
+            checks=[CheckResult(name="test", command="pytest", exit_code=1, passed=False)],
+        )
+    ]
+    assert "Sign-off: Integration failed" in _render_gates(app, running_run)
+
+    # Sequential live AC checking without faking green ✓
+    ac_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    ac_app.active_stories = [
+        Story(
+            id="S1",
+            run_id="run-upfront-1",
+            title="First story",
+            story_text="Story 1",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-1", given="g1", when="w1", then="t1"),
+                AcceptanceCriterion(id="AC-2", given="g2", when="w2", then="t2"),
+            ],
+        ),
+        Story(
+            id="S2",
+            run_id="run-upfront-1",
+            title="Second story",
+            story_text="Story 2",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-3", given="g3", when="w3", then="t3"),
+            ],
+        ),
+    ]
+    ac_app.active_tasks = [
+        TaskRecord(
+            id="T1",
+            run_id="run-upfront-1",
+            title="Verify",
+            status=TaskStatus.IN_PROGRESS,
+            status_message="Checking quality & acceptance tests…",
+        )
+    ]
+    ac_app._shimmer_frame = 0
+    assert ac_app._resolve_ac_proofs() == {
+        "AC-1": ("verifying", "Checking now…"),
+        "AC-2": ("pending", "Waiting to be checked"),
+        "AC-3": ("pending", "Waiting to be checked"),
+    }
+    ac_app._shimmer_frame = 12  # (12 // 6) % 3 == 2 -> AC-3
+    assert ac_app._resolve_ac_proofs() == {
+        "AC-1": ("pending", "Waiting to be checked"),
+        "AC-2": ("pending", "Waiting to be checked"),
+        "AC-3": ("verifying", "Checking now…"),
+    }
+    assert all(status != "passed" for status, _ in ac_app._resolve_ac_proofs().values())
 
 
 async def test_sidebar_styling_glyphs_and_tick_shimmer() -> None:

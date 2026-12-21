@@ -1920,7 +1920,16 @@ class MachinaTUI(App[None]):
             chk for g in relevant_gates for chk in g.checks if chk.name == "holdout"
         ]
 
+        all_ac_ids = [
+            ac.id for story in self.active_stories for ac in story.acceptance_criteria
+        ]
+        verifying_now = not holdout_checks and self._is_verifying_now()
+        active_ac_idx = (
+            (self._shimmer_frame // 6) % len(all_ac_ids) if all_ac_ids else 0
+        )
+
         proofs: dict[str, tuple[str, str]] = {}
+        ac_pos = 0
         for story in self.active_stories:
             for ac in story.acceptance_criteria:
                 pattern = re.compile(rf"(?<![a-z0-9]){re.escape(ac.id.lower())}(?![a-z0-9])")
@@ -1949,8 +1958,11 @@ class MachinaTUI(App[None]):
                         break
 
                 if resolved is None:
-                    if self._is_verifying_now():
-                        resolved = ("verifying", "Verifying…")
+                    if verifying_now:
+                        if ac_pos == active_ac_idx:
+                            resolved = ("verifying", "Checking now…")
+                        else:
+                            resolved = ("pending", "Waiting to be checked")
                     elif holdout_checks:
                         latest = holdout_checks[0]
                         if latest.passed:
@@ -1980,6 +1992,7 @@ class MachinaTUI(App[None]):
                         resolved = ("pending", "Waiting for verification")
 
                 proofs[ac.id] = resolved
+                ac_pos += 1
         return proofs
 
     def _build_stories_tab(self, active: RunRecord) -> RenderableType:
@@ -2128,6 +2141,24 @@ class MachinaTUI(App[None]):
         "build": "The project builds cleanly",
     }
 
+    @staticmethod
+    def _expected_dor_checks(profile: RunProfile) -> list[str]:
+        """Return the planned Definition of Ready check names for a run profile."""
+        checks = [
+            "dag_validation",
+            "parallel_file_overlap",
+            "holdouts_present",
+            "baseline_test",
+        ]
+        if profile == RunProfile.BUGFIX:
+            checks.append("bugfix_red_first")
+        return checks
+
+    @staticmethod
+    def _expected_dod_checks() -> list[str]:
+        """Return the planned Definition of Done check names for a task."""
+        return ["lint", "test", "holdout"]
+
     @classmethod
     def _gate_plain_statement(cls, chk: CheckResult) -> str:
         """Return a plain-English checklist statement for a DoR/DoD gate check."""
@@ -2146,6 +2177,28 @@ class MachinaTUI(App[None]):
         dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
         int_gates = [g for g in self.active_gates if g.gate_type == GateType.INTEGRATION]
         task_titles = {t.id: t.title for t in self.active_tasks}
+
+        def _append_planned_items(
+            statements: list[str],
+            *,
+            active_idx: int | None = None,
+            active_note: str | None = None,
+            completed: bool = False,
+        ) -> None:
+            for idx, stmt in enumerate(statements):
+                item_line = Text()
+                if completed:
+                    item_line.append("✓ ", style="#a6e3a1")
+                    item_line.append(stmt, style="#e4e4e7")
+                elif active_idx is not None and idx == active_idx:
+                    item_line.append("✦ ", style="#c4b5fd")
+                    item_line.append(stmt, style="bold #c4b5fd")
+                else:
+                    item_line.append("○ ", style="#71717a")
+                    item_line.append(stmt, style="#71717a")
+                blocks.append(Padding(item_line, (0, 0, 0, 2)))
+                if not completed and active_idx is not None and idx == active_idx and active_note:
+                    blocks.append(Padding(Text(active_note, style="#c4b5fd"), (0, 0, 0, 4)))
 
         def _append_checklist_items(gates: list[GateRunRecord]) -> None:
             for g in gates:
@@ -2192,7 +2245,25 @@ class MachinaTUI(App[None]):
         blocks.append(Text("Definition of Ready", style="bold #f4f4f5"))
         blocks.append(Text("Before work starts, we confirm that:", style="#71717a"))
         if not dor_gates:
-            blocks.append(Padding(Text("Waiting to run readiness checks…", style="#71717a"), (0, 0, 1, 2)))
+            planned_dor = self._expected_dor_checks(active.profile)
+            dor_stmts = [
+                self._gate_plain_statement(
+                    CheckResult(name=name, command="", exit_code=0, passed=True)
+                )
+                for name in planned_dor
+            ]
+            if active.status == RunStatus.DOR_PENDING:
+                dor_active_idx = (self._shimmer_frame // 6) % len(dor_stmts)
+                _append_planned_items(
+                    dor_stmts,
+                    active_idx=dor_active_idx,
+                    active_note="Checking now…",
+                )
+                dor_signoff = Text("Sign-off: Checking readiness…", style="#c4b5fd")
+            else:
+                _append_planned_items(dor_stmts)
+                dor_signoff = Text("Sign-off: Waiting for readiness checks", style="#71717a")
+            blocks.append(Padding(dor_signoff, (1, 0, 1, 2)))
         else:
             _append_checklist_items(dor_gates)
             dor_passed = all(g.passed for g in dor_gates)
@@ -2207,38 +2278,98 @@ class MachinaTUI(App[None]):
         # 2. Definition of Done checklist document
         blocks.append(Text("Definition of Done", style="bold #f4f4f5"))
         blocks.append(Text("Before delivering, we confirm that:", style="#71717a"))
-        if not dod_gates:
-            blocks.append(Padding(Text("Waiting for task verification…", style="#71717a"), (0, 0, 1, 2)))
-        else:
-            grouped: dict[str, list[GateRunRecord]] = {}
-            for g in dod_gates:
-                key = g.task_id or "Verification"
-                grouped.setdefault(key, []).append(g)
-            for idx, (task_id, gates) in enumerate(grouped.items()):
-                if idx > 0:
-                    blocks.append(Text(""))
-                title = task_titles.get(task_id)
-                heading = f"{task_id} — {title}" if title else task_id
-                blocks.append(Padding(Text(heading, style="bold #c4b5fd"), (0, 0, 0, 2)))
-                _append_checklist_items(gates)
-                task_passed = all(g.passed for g in gates)
-                if task_passed:
-                    task_signoff = Text("Sign-off: Complete & delivered", style="#a6e3a1")
-                else:
-                    task_signoff = Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
-                blocks.append(Padding(task_signoff, (1, 0, 0, 2)))
+        planned_dod = self._expected_dod_checks()
+        dod_stmts = [
+            self._gate_plain_statement(
+                CheckResult(name=name, command="", exit_code=0, passed=True)
+            )
+            for name in planned_dod
+        ]
+        verifying_now = self._is_verifying_now()
+        dod_active_idx = (self._shimmer_frame // 6) % len(dod_stmts) if verifying_now else None
 
-        # 3. Integration checklist (when present)
+        grouped: dict[str, list[GateRunRecord]] = {}
+        for g in dod_gates:
+            key = g.task_id or "Verification"
+            grouped.setdefault(key, []).append(g)
+
+        rendered_dod_sections = 0
+        # Render tasks that already have DoD gates first
+        for task_id, gates in grouped.items():
+            if rendered_dod_sections > 0:
+                blocks.append(Text(""))
+            title = task_titles.get(task_id)
+            heading = f"{task_id} — {title}" if title else task_id
+            blocks.append(Padding(Text(heading, style="bold #c4b5fd"), (0, 0, 0, 2)))
+            _append_checklist_items(gates)
+            task_passed = all(g.passed for g in gates)
+            if task_passed:
+                task_signoff = Text("Sign-off: Complete & delivered", style="#a6e3a1")
+            else:
+                task_signoff = Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
+            blocks.append(Padding(task_signoff, (1, 0, 0, 2)))
+            rendered_dod_sections += 1
+
+        # Render planned DoD checklists for tasks without a DoD gate yet
+        tasks_without_dod = [t for t in self.active_tasks if t.id not in grouped]
+        for t in tasks_without_dod:
+            if rendered_dod_sections > 0:
+                blocks.append(Text(""))
+            heading = f"{t.id} — {t.title}" if t.title else t.id
+            blocks.append(Padding(Text(heading, style="bold #c4b5fd"), (0, 0, 0, 2)))
+            _append_planned_items(
+                dod_stmts,
+                active_idx=dod_active_idx,
+                active_note="Checking now…" if verifying_now else None,
+            )
+            if verifying_now:
+                pending_signoff = Text("Sign-off: Checking now…", style="#c4b5fd")
+            else:
+                pending_signoff = Text("Sign-off: Waiting for verification", style="#71717a")
+            blocks.append(Padding(pending_signoff, (1, 0, 0, 2)))
+            rendered_dod_sections += 1
+
+        # If no DoD gates and no tasks exist yet, still show planned checklist upfront
+        if rendered_dod_sections == 0:
+            _append_planned_items(
+                dod_stmts,
+                active_idx=dod_active_idx,
+                active_note="Checking now…" if verifying_now else None,
+            )
+            if verifying_now:
+                pending_signoff = Text("Sign-off: Checking now…", style="#c4b5fd")
+            else:
+                pending_signoff = Text("Sign-off: Waiting for verification", style="#71717a")
+            blocks.append(Padding(pending_signoff, (1, 0, 0, 2)))
+
+        # 3. Integration checklist (always visible)
+        blocks.append(Text(""))
+        blocks.append(Text("Integration", style="bold #f4f4f5"))
+        blocks.append(Text("Before opening the pull request, we confirm that:", style="#71717a"))
         if int_gates:
-            blocks.append(Text(""))
-            blocks.append(Text("Integration", style="bold #f4f4f5"))
             _append_checklist_items(int_gates)
             int_passed = all(g.passed for g in int_gates)
             int_signoff = (
-                Text("Sign-off: Complete & delivered", style="#a6e3a1")
+                Text("Sign-off: Integrated cleanly", style="#a6e3a1")
                 if int_passed
-                else Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
+                else Text("Sign-off: Integration failed", style="#f38ba8")
             )
+            blocks.append(Padding(int_signoff, (1, 0, 0, 2)))
+        else:
+            int_stmts = [
+                "Changes merge cleanly into the integration branch",
+                "Quality & style standards hold after integration",
+            ]
+            if self._is_merging_now(active):
+                int_active_idx = (self._shimmer_frame // 6) % 2
+                _append_planned_items(int_stmts, active_idx=int_active_idx)
+                int_signoff = Text("Sign-off: Merging & verifying…", style="#c4b5fd")
+            elif active.status == RunStatus.COMPLETED:
+                _append_planned_items(int_stmts, completed=True)
+                int_signoff = Text("Sign-off: Complete & integrated", style="#a6e3a1")
+            else:
+                _append_planned_items(int_stmts)
+                int_signoff = Text("Sign-off: Waiting for integration…", style="#71717a")
             blocks.append(Padding(int_signoff, (1, 0, 0, 2)))
 
         return Group(*blocks)

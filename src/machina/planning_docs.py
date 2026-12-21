@@ -333,6 +333,14 @@ def build_planning_agent_prompt(
     feedback: str | None = None,
 ) -> str:
     """Build a prompt instructing T3 Code to draft or revise DoR/DoD via Machina MCP."""
+    concise_rules = (
+        "Speed & conciseness rules (STRICT):\n"
+        "- Be fast and concise: do at most 1–2 quick lookups (do NOT exhaustively read large files).\n"
+        "- Keep every single bullet to 1 short line (under 15 words) — no multi-sentence paragraphs.\n"
+        "- Limits: max 2–3 User Stories, 3–4 crisp Acceptance Criteria (`AC-1: ...`), "
+        "2–3 short Scope entries (`file.py — short role`), 2–3 short Risks, "
+        "and 3–4 concise Readiness/Done checklist items.\n\n"
+    )
     if feedback and feedback.strip():
         cleaned = feedback.strip()
         return (
@@ -342,10 +350,11 @@ def build_planning_agent_prompt(
             f"Original request: {session.intent}\n"
             f"Current stage: `{session.stage}`\n"
             f"User requested change: {cleaned}\n\n"
+            f"{concise_rules}"
             "Instructions:\n"
             f"1. Call `machina_get_planning_session(repo_path=\"{session.repo_path}\", "
             f"draft_id=\"{session.draft_id}\")` to inspect the latest drafted documents.\n"
-            "2. Inspect the repository as needed so your revision is grounded in the codebase.\n"
+            "2. Do at most 1–2 quick lookups if needed so your revision is grounded in the codebase.\n"
             f"3. Call `machina_publish_planning_doc` with `repo_path=\"{session.repo_path}\"`, "
             f"`draft_id=\"{session.draft_id}\"`, `kind=\"{session.stage}\"`, updated `items`, "
             "and updated `user_stories`, `acceptance_criteria`, `scope`, `risks_and_dependencies`, "
@@ -357,17 +366,19 @@ def build_planning_agent_prompt(
         f"Draft ID: `{session.draft_id}`\n"
         f"Profile: `{session.profile.value}`\n"
         f"Request: {session.intent}\n\n"
+        f"{concise_rules}"
         "Instructions:\n"
-        "1. Inspect the repository structure and relevant files in "
-        f"`{session.repo_path}` to understand the codebase.\n"
+        "1. Do at most 1–2 quick lookups in "
+        f"`{session.repo_path}` to identify key files (do NOT exhaustively read large files).\n"
         f"2. Optionally call `machina_get_planning_session(repo_path=\"{session.repo_path}\", "
         f"draft_id=\"{session.draft_id}\")` to verify session state.\n"
         "3. Call `machina_publish_planning_doc` with "
         f"`repo_path=\"{session.repo_path}\"`, `draft_id=\"{session.draft_id}\"`, `kind=\"dor\"` "
-        "to publish a request-specific Definition of Ready including `user_stories`, "
-        "`acceptance_criteria`, `scope`, `risks_and_dependencies`, and `items`.\n"
+        "to publish a concise Definition of Ready including `user_stories` (max 2–3), "
+        "`acceptance_criteria` (3–4 `AC-1: ...`), `scope` (2–3 `file.py — short role`), "
+        "`risks_and_dependencies` (2–3), and `items` (3–4).\n"
         "4. Call `machina_publish_planning_doc` with "
         f"`repo_path=\"{session.repo_path}\"`, `draft_id=\"{session.draft_id}\"`, `kind=\"dod\"` "
-        "to publish a request-specific Definition of Done including `items` and any relevant "
-        "`acceptance_criteria` or verification checks."
+        "to publish a concise Definition of Done including `items` (3–4) and any relevant "
+        "`acceptance_criteria`."
     )

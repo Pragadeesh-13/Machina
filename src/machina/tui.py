@@ -3532,7 +3532,8 @@ class MachinaTUI(App[None]):
                 return probe_postgres_ready(db_url, force_refresh=True)
             return probe_postgres_ready(db_url)
 
-        self.docker_version = await asyncio.to_thread(_probe_docker)
+        if self._injected_store is None or force:
+            self.docker_version = await asyncio.to_thread(_probe_docker)
 
         try:
             if self._injected_store is None and not await asyncio.to_thread(_probe_postgres):
@@ -3590,7 +3591,8 @@ class MachinaTUI(App[None]):
             self._review_status = session.status
             if session.t3_thread_id:
                 self._review_t3_thread_id = session.t3_thread_id
-            self._render_live_board()
+            if self.is_mounted:
+                self._render_live_board()
 
     def _show(self, content: Text | str) -> None:
         self.query_one("#command-log", Static).update(content)
@@ -3897,12 +3899,13 @@ class MachinaTUI(App[None]):
                 save_planning_session(session_repo, latest)
             self._sync_planning_session()
         except Exception as exc:  # noqa: BLE001
-            self._show(
-                Text(
-                    f"✗ Could not launch T3 Code planning agent: {exc}",
-                    style="#f38ba8",
+            if self.is_mounted:
+                self._show(
+                    Text(
+                        f"✗ Could not launch T3 Code planning agent: {exc}",
+                        style="#f38ba8",
+                    )
                 )
-            )
             if self._review_profile is not None:
                 if self._review_dor is None:
                     self._review_dor = default_dor_document(self._review_profile)
@@ -3910,7 +3913,8 @@ class MachinaTUI(App[None]):
                     self._review_dod = default_dod_document(self._review_profile)
             self._review_via_agent = False
             self._review_status = "ready_for_review"
-            self._render_live_board()
+            if self.is_mounted:
+                self._render_live_board()
 
     async def _start_guided_run(self, profile: RunProfile, intent: str) -> None:
         use_t3_agent = self._injected_t3_launcher is not None or (

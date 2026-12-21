@@ -24,6 +24,7 @@ Machina enforces deterministic software-engineering gates in code (LangGraph + P
 2. Call `machina_status(run_id)` to see unlocked `READY` tasks.
 3. Call `machina_claim_task(run_id, task_id?)`. Machina creates an isolated git worktree and returns your brief, interface contract, AC summary, and `worktree_path`.
 4. Implement the task **strictly inside `worktree_path`**, keeping edits aligned with `allowed_files`.
+   - Whenever you switch focus, call `machina_report_status(run_id, task_id, message)` with a short, plain-English step update (e.g. `"Reading existing code…"`, `"Implementing changes…"`, `"Running tests…"`, `"Committing changes…"`).
 5. Call `machina_verify_task(run_id, task_id)` to run the Docker DoD gate (lint, typecheck, unit tests, and read-only `:ro` holdouts).
    - If verification fails, inspect the returned `sanitized_trace` (or call `machina_get_trace`), fix the root cause, and re-verify.
    - Never claim completion until `machina_verify_task` returns `passed: true`.

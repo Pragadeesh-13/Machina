@@ -137,6 +137,9 @@ def db_init(
         async with MachinaStore(database_url=database_url) as store:
             await store.setup()
 
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
     try:
         asyncio.run(_run())
     except (psycopg.Error, OSError, RuntimeError) as exc:

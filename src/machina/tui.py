@@ -6,10 +6,13 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
+from urllib.parse import urlparse
 
 import psycopg
 from rich import box
@@ -539,6 +542,7 @@ class MachinaTUI(App[None]):
         ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
+        ("/start-postgres", "Start Postgres via Docker Compose & init schema", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
         ("/help", "Show all slash commands", False),
         ("/clear", "Clear command output (^l)", False),
@@ -569,6 +573,8 @@ class MachinaTUI(App[None]):
         self.docker_version: str | None = None
         self._shimmer_frame: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
+        self._sidebar_start_pg_line: int | None = None
+        self._starting_postgres: bool = False
         self._slash_matches: list[tuple[str, str, bool]] = []
         self._slash_idx: int = 0
         self._action_context: tuple[str, str | None] = ("", None)
@@ -812,6 +818,9 @@ class MachinaTUI(App[None]):
                 self.active_run_id = run_id
                 await self._refresh_state()
             return
+        if self._click_hits_sidebar_start_pg(event):
+            await self._start_postgres()
+            return
         if self._click_hits_prompt(event):
             self._focus_prompt()
         else:
@@ -1011,12 +1020,105 @@ class MachinaTUI(App[None]):
         completed = [r for r in self.runs if self._is_completed_run(r)]
         return ongoing, completed
 
+    def _click_hits_sidebar_start_pg(self, event: events.MouseEvent) -> bool:
+        if self._sidebar_start_pg_line is None or self.pg_online or self._starting_postgres:
+            return False
+        sidebar_content = self.query_one("#sidebar-content", Static)
+        sidebar = self.query_one("#sidebar")
+        if not sidebar_content.display or not sidebar.display:
+            return False
+        if not sidebar_content.region.contains(int(event.screen_x), int(event.screen_y)):
+            return False
+        line_idx = int(event.screen_y) - sidebar_content.region.y
+        return line_idx == self._sidebar_start_pg_line
+
+    def _find_compose_dir(self) -> Path | None:
+        candidates = [
+            self.repo_path,
+            Path(__file__).resolve().parents[2],
+        ]
+        for cand in candidates:
+            if (cand / "docker-compose.yml").is_file() or (cand / "compose.yaml").is_file():
+                return cand
+        return None
+
+    async def _start_postgres(self) -> None:
+        if self._starting_postgres:
+            return
+        if self.pg_online:
+            self._show(Text("Postgres is already online.", style="#a6e3a1"))
+            return
+        if not self.docker_version:
+            self._show(
+                Text("Docker is offline. Start Docker Desktop first, then click Start Postgres.", style="#f38ba8")
+            )
+            return
+        compose_dir = self._find_compose_dir()
+        if compose_dir is None:
+            self._show(
+                Text("Could not find docker-compose.yml for Machina Postgres.", style="#f38ba8")
+            )
+            return
+
+        self._starting_postgres = True
+        self._update_sidebar()
+        self._show(Text(f"Starting Postgres via docker compose in {compose_dir}…", style="#a1a1aa"))
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                ["docker", "compose", "up", "-d"],
+                cwd=str(compose_dir),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+                self._show(Text(f"docker compose up -d failed: {err}", style="#f38ba8"))
+                return
+
+            parsed = urlparse(get_database_url())
+            host = parsed.hostname or "localhost"
+            port = parsed.port or 5432
+            ready = False
+            for _ in range(30):
+                try:
+                    with socket.create_connection((host, port), timeout=0.5):
+                        ready = True
+                        break
+                except OSError:
+                    await asyncio.sleep(0.5)
+            if not ready:
+                self._show(
+                    Text("Postgres container started, but port is not accepting connections yet.", style="#f9e2af")
+                )
+                return
+
+            async with MachinaStore() as store:
+                await store.setup()
+            self._show(
+                Text("Postgres is online and schema/checkpointer initialized.", style="#a6e3a1")
+            )
+        except (psycopg.Error, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self._show(Text(f"Failed to start Postgres: {exc}", style="#f38ba8"))
+        finally:
+            self._starting_postgres = False
+            await self._refresh_state()
+
     def _update_sidebar(self) -> None:
         txt = Text()
         txt.append("SYSTEM\n", style="bold #71717a")
         txt.append("● ", style="#a6e3a1" if self.pg_online else "#f38ba8")
         txt.append("Postgres ", style="#e4e4e7")
         txt.append("online\n" if self.pg_online else "offline\n", style="#71717a")
+
+        self._sidebar_start_pg_line = None
+        if not self.pg_online:
+            self._sidebar_start_pg_line = txt.plain.count("\n")
+            if self._starting_postgres:
+                txt.append("  ⋯ Starting Postgres…\n", style="#c4b5fd")
+            else:
+                txt.append("  ▸ Start Postgres\n", style=f"bold {_BRAND_PURPLE}")
 
         txt.append("● ", style="#a6e3a1" if self.docker_version else "#f38ba8")
         txt.append("Docker ", style="#e4e4e7")
@@ -1923,9 +2025,22 @@ class MachinaTUI(App[None]):
             except DockerUnavailableError:
                 return None
 
+        def _probe_postgres() -> bool:
+            parsed = urlparse(get_database_url())
+            host = parsed.hostname or "localhost"
+            port = parsed.port or 5432
+            try:
+                with socket.create_connection((host, port), timeout=0.25):
+                    return True
+            except OSError:
+                return False
+
         self.docker_version = await asyncio.to_thread(_probe_docker)
 
         try:
+            if self._injected_store is None and not await asyncio.to_thread(_probe_postgres):
+                raise OSError("PostgreSQL is not reachable")
+
             async def _load(s: MachinaStore) -> None:
                 self.runs = await s.list_runs(limit=20)
                 active = self._active_run()
@@ -2451,6 +2566,10 @@ class MachinaTUI(App[None]):
             self._show(txt)
             return
 
+        if cmd == "/start-postgres":
+            await self._start_postgres()
+            return
+
         if cmd == "/init":
             cfg = detect_repo_config(self.repo_path)
             saved = save_config(self.repo_path, cfg)
@@ -2462,4 +2581,6 @@ class MachinaTUI(App[None]):
 
 def run_tui(repo_path: Path | None = None) -> None:
     """Launch the interactive Machina TUI."""
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     MachinaTUI(repo_path=repo_path).run()

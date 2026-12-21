@@ -73,3 +73,60 @@ def test_merge_conflict_raises_cleanly(tmp_path: Path) -> None:
 
     mgr.remove_worktree(wt1, branch_name=b1, delete_branch=True)
     mgr.remove_worktree(wt2, branch_name=b2, delete_branch=True)
+
+
+def test_integration_branch_uses_feature_slug_and_deduplicates(tmp_path: Path) -> None:
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+
+    b1 = mgr.ensure_integration_branch(
+        "run-1111aaaa", base_commit, title="Add Photo Path Attachments!", profile="feature"
+    )
+    assert b1 == "feat/add-photo-path-attachments"
+
+    b2 = mgr.ensure_integration_branch(
+        "run-2222bbbb", base_commit, title="Add Photo Path Attachments!", profile="feature"
+    )
+    assert b2 == "feat/add-photo-path-attachments-2"
+
+    b3 = mgr.ensure_integration_branch(
+        "run-3333cccc", base_commit, title="Fix TUI markup brackets", profile="bugfix"
+    )
+    assert b3 == "fix/fix-tui-markup-brackets"
+
+
+def test_sync_integration_branch_merges_cleanly_and_detects_conflicts(tmp_path: Path) -> None:
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+
+    integration = mgr.ensure_integration_branch(
+        "run-sync1", base_commit, title="Add helper module", profile="feature"
+    )
+    b1, wt1 = mgr.create_worktree("run-sync1", "T1", integration)
+    (wt1 / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    mgr.commit_all(wt1, "feat: add helper")
+    mgr.merge_task_branch("run-sync1", "T1", b1, integration)
+    mgr.remove_worktree(wt1, branch_name=b1, delete_branch=True)
+
+    # Advance main on a non-conflicting file
+    (tmp_path / "README.md").write_text("# Updated on main\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "docs: update readme"], cwd=tmp_path, check=True, capture_output=True)
+
+    merged, _ = mgr.sync_integration_branch("run-sync1", integration, "main", fetch=False)
+    assert merged is True
+
+    # Now create a conflicting change on main and on integration
+    b2, wt2 = mgr.create_worktree("run-sync1", "T2", integration)
+    (wt2 / "app.py").write_text("def greet():\n    return 'from integration'\n", encoding="utf-8")
+    mgr.commit_all(wt2, "feat: integration greet")
+    mgr.merge_task_branch("run-sync1", "T2", b2, integration)
+    mgr.remove_worktree(wt2, branch_name=b2, delete_branch=True)
+
+    (tmp_path / "app.py").write_text("def greet():\n    return 'from main'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "feat: main greet"], cwd=tmp_path, check=True, capture_output=True)
+
+    with pytest.raises(MergeConflictError) as exc_info:
+        mgr.sync_integration_branch("run-sync1", integration, "main", fetch=False)
+    assert "app.py" in exc_info.value.conflicting_files

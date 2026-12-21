@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 from machina.config import worktrees_dir
+
+_PROFILE_BRANCH_PREFIX: dict[str, str] = {
+    "feature": "feat",
+    "bugfix": "fix",
+    "refactor": "refactor",
+    "perf": "perf",
+}
+
+
+def slugify_branch_name(title: str, *, max_len: int = 48) -> str:
+    """Convert a feature title into a clean Git branch slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug
 
 
 class WorktreeError(RuntimeError):
@@ -62,6 +78,129 @@ class WorktreeManager:
     def get_head_commit(self) -> str:
         return self._git(["rev-parse", "HEAD"]).stdout.strip()
 
+    def has_remote(self, remote: str = "origin") -> bool:
+        proc = self._git(["remote"], check=False)
+        if proc.returncode != 0:
+            return False
+        return remote in {r.strip() for r in proc.stdout.splitlines() if r.strip()}
+
+    def is_ancestor(self, ancestor_ref: str, descendant_ref: str) -> bool:
+        proc = self._git(
+            ["merge-base", "--is-ancestor", ancestor_ref, descendant_ref],
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def resolve_base_commit(
+        self,
+        base_branch: str,
+        *,
+        remote: str = "origin",
+        fetch: bool = True,
+    ) -> str:
+        """Resolve the freshest safe base commit for a new run.
+
+        Fetches `<remote>/<base_branch>` when a remote exists. Uses `<remote>/<base_branch>`
+        unless local `HEAD` is strictly ahead of `<remote>/<base_branch>` (unpushed local work).
+        Falls back to local `HEAD` when offline or when no remote is configured.
+        """
+        head_sha = self.get_head_commit()
+        if not self.has_remote(remote):
+            return head_sha
+
+        if fetch:
+            self._git(["fetch", remote, base_branch], check=False)
+
+        remote_ref = f"refs/remotes/{remote}/{base_branch}"
+        rev_proc = self._git(["rev-parse", "--verify", remote_ref], check=False)
+        if rev_proc.returncode != 0:
+            return head_sha
+
+        remote_sha = rev_proc.stdout.strip()
+        if remote_sha == head_sha:
+            return remote_sha
+
+        # If local HEAD is strictly ahead of remote, preserve local unpushed commits.
+        if self.is_ancestor(remote_sha, head_sha):
+            return head_sha
+
+        # Otherwise remote is ahead or diverged (e.g. a prior PR merged on GitHub): use remote.
+        return remote_sha
+
+    def create_detached_worktree(self, run_id: str, label: str, ref: str) -> Path:
+        """Create a detached read-only/ephemeral git worktree at `ref` without creating a branch."""
+        wt_root = worktrees_dir(self.repo_path, run_id)
+        wt_root.mkdir(parents=True, exist_ok=True)
+        wt_path = wt_root / label
+        if wt_path.exists():
+            self.remove_worktree(wt_path)
+        self._git(["worktree", "add", "--detach", str(wt_path), ref])
+        return wt_path
+
+    def sync_integration_branch(
+        self,
+        run_id: str,
+        integration_branch: str,
+        base_branch: str,
+        *,
+        remote: str = "origin",
+        fetch: bool = True,
+    ) -> tuple[bool, str]:
+        """Sync `integration_branch` with the latest `<remote>/<base_branch>` before opening a PR.
+
+        Returns `(merged, head_sha)`. Raises `MergeConflictError` if syncing hits a conflict.
+        """
+        target_ref: str | None = None
+        if self.has_remote(remote):
+            if fetch:
+                self._git(["fetch", remote, base_branch], check=False)
+            remote_ref = f"{remote}/{base_branch}"
+            if self._git(["rev-parse", "--verify", f"refs/remotes/{remote_ref}"], check=False).returncode == 0:
+                target_ref = remote_ref
+        elif self.branch_exists(base_branch):
+            target_ref = base_branch
+
+        current_sha = self._git(["rev-parse", integration_branch]).stdout.strip()
+        if not target_ref or self.is_ancestor(target_ref, integration_branch):
+            return False, current_sha
+
+        merge_wt = worktrees_dir(self.repo_path, run_id) / "_pr_sync"
+        if merge_wt.exists():
+            self.remove_worktree(merge_wt)
+
+        merge_wt.parent.mkdir(parents=True, exist_ok=True)
+        self._git(["worktree", "add", str(merge_wt), integration_branch])
+        try:
+            proc = self._git(
+                [
+                    "merge",
+                    "--no-ff",
+                    "-m",
+                    f"chore: sync {integration_branch} with {target_ref}",
+                    target_ref,
+                ],
+                cwd=merge_wt,
+                check=False,
+            )
+            if proc.returncode != 0:
+                conflicts_proc = self._git(
+                    ["diff", "--name-only", "--diff-filter=U"],
+                    cwd=merge_wt,
+                    check=False,
+                )
+                conflicts = [
+                    line.strip()
+                    for line in conflicts_proc.stdout.splitlines()
+                    if line.strip()
+                ]
+                self._git(["merge", "--abort"], cwd=merge_wt, check=False)
+                raise MergeConflictError(target_ref, integration_branch, conflicts)
+
+            new_sha = self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
+            return True, new_sha
+        finally:
+            self.remove_worktree(merge_wt)
+
     def branch_exists(self, branch_name: str) -> bool:
         proc = self._git(
             ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
@@ -69,8 +208,39 @@ class WorktreeManager:
         )
         return proc.returncode == 0
 
-    def ensure_integration_branch(self, run_id: str, base_commit: str) -> str:
-        """Create `machina/<run_id>/integration` at `base_commit` if it does not exist yet."""
+    def remote_branch_exists(self, branch_name: str, remote: str = "origin") -> bool:
+        proc = self._git(
+            ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{branch_name}"],
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def ensure_integration_branch(
+        self,
+        run_id: str,
+        base_commit: str,
+        *,
+        title: str | None = None,
+        profile: str | None = None,
+    ) -> str:
+        """Create an integration branch at `base_commit` if it does not exist yet.
+
+        When `title` is provided, creates a readable feature branch (e.g. `feat/<slug>`),
+        deduplicating with `-2`, `-3`, ... if that branch already exists. Otherwise falls back
+        to `machina/<run_id>/integration`.
+        """
+        slug = slugify_branch_name(title) if title else ""
+        if slug:
+            prefix = _PROFILE_BRANCH_PREFIX.get((profile or "").lower(), "feat")
+            base_branch = f"{prefix}/{slug}"
+            branch = base_branch
+            suffix = 2
+            while self.branch_exists(branch) or self.remote_branch_exists(branch):
+                branch = f"{base_branch}-{suffix}"
+                suffix += 1
+            self._git(["branch", branch, base_commit])
+            return branch
+
         branch = f"machina/{run_id}/integration"
         if not self.branch_exists(branch):
             self._git(["branch", branch, base_commit])

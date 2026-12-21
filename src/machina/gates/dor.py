@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from machina.config import MachinaConfig, holdouts_dir
-from machina.gates.dag import DAGValidationError, validate_dag
+from machina.gates.dag import DAGValidationError, find_parallel_file_overlaps, validate_dag
 from machina.models import (
     CheckResult,
     GateRunRecord,
@@ -105,6 +105,35 @@ def evaluate_dor(
                 duration_ms=duration_ms,
             ),
             baseline_metrics,
+        )
+
+    # 1b. Parallel task file-overlap check (prevents intra-run merge conflicts)
+    overlaps = find_parallel_file_overlaps(tasks)
+    if overlaps:
+        details = "; ".join(
+            f"{a} & {b} overlap on {', '.join(files)}" for a, b, files in overlaps
+        )
+        checks.append(
+            CheckResult(
+                name="parallel_file_overlap",
+                command="find_parallel_file_overlaps",
+                exit_code=1,
+                passed=False,
+                stderr=(
+                    f"Parallel tasks have overlapping allowed_files ({details}). "
+                    "Add a depends_on edge between overlapping tasks to prevent merge conflicts."
+                ),
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                name="parallel_file_overlap",
+                command="find_parallel_file_overlaps",
+                exit_code=0,
+                passed=True,
+                stdout="No overlapping allowed_files between parallel tasks.",
+            )
         )
 
     # 2. Holdouts presence check

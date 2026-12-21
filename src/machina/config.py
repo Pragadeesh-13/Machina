@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -37,11 +38,25 @@ class DefaultsConfig(BaseModel):
     base_branch: str = "main"
 
 
+class DemoConfig(BaseModel):
+    enabled: bool = True
+    mode: Literal["auto", "command", "playwright", "vhs"] = "auto"
+    command: str | None = None
+    url: str | None = None
+    start_server: str | None = None
+    tape: str | None = None
+    upload_strategy: Literal["release", "media_branch", "none"] = "release"
+    release_tag: str = "machina-demos"
+    media_branch: str = "machina-media"
+    timeout_seconds: int = Field(default=120, gt=0)
+
+
 class MachinaConfig(BaseModel):
     version: int = 1
     docker: DockerConfig = Field(default_factory=DockerConfig)
     gates: GateCommands = Field(default_factory=GateCommands)
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig)
+    demo: DemoConfig = Field(default_factory=DemoConfig)
 
 
 def machina_dir(repo_path: Path) -> Path:
@@ -62,6 +77,10 @@ def holdouts_dir(repo_path: Path, run_id: str) -> Path:
 
 def worktrees_dir(repo_path: Path, run_id: str) -> Path:
     return run_dir(repo_path, run_id) / "worktrees"
+
+
+def demos_dir(repo_path: Path, run_id: str) -> Path:
+    return run_dir(repo_path, run_id) / "demos"
 
 
 def _detect_base_branch(repo_path: Path) -> str:

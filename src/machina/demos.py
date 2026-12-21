@@ -1,0 +1,435 @@
+"""Automated PR demo video recording (feature demo / bugfix before & after) and GitHub hosting."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel
+
+from machina.config import DemoConfig, MachinaConfig, demos_dir
+from machina.models import RunProfile, RunRecord
+from machina.sandbox.worktree import WorktreeManager, slugify_branch_name
+
+
+class DemoArtifact(BaseModel):
+    """A recorded demo video (or explanatory note) attached to a Machina PR."""
+
+    stage: Literal["before", "after"]
+    title: str
+    local_path: str | None = None
+    remote_url: str | None = None
+    recorder: str = ""
+    notes: str = ""
+
+
+def planned_demo_stages(profile: RunProfile, run: RunRecord) -> list[tuple[Literal["before", "after"], str, str]]:
+    """Return `(stage, git_ref, heading)` tuples for a run profile.
+
+    - Feature: records the implemented feature on `integration_branch`.
+    - Bugfix: records before (on `base_commit`) and after (on `integration_branch`).
+    - Optimize: records before (on `base_commit`) and after (on `integration_branch`).
+    """
+    if profile == RunProfile.BUGFIX:
+        return [
+            ("before", run.base_commit, "Before (Bug Reproduction)"),
+            ("after", run.integration_branch, "After (Fix Verified)"),
+        ]
+    if profile == RunProfile.OPTIMIZE:
+        return [
+            ("before", run.base_commit, "Before (Baseline)"),
+            ("after", run.integration_branch, "After (Optimized)"),
+        ]
+    return [("after", run.integration_branch, "Feature Demo")]
+
+
+def resolve_recorder(worktree_path: Path, demo_cfg: DemoConfig) -> str | None:
+    """Choose the best available recorder for `worktree_path` based on `demo_cfg`."""
+    mode = demo_cfg.mode
+    if mode == "command":
+        return "command" if demo_cfg.command else None
+    if mode == "playwright":
+        return "playwright" if _has_playwright() else None
+    if mode == "vhs":
+        return "vhs" if shutil.which("vhs") and _find_tape(worktree_path, demo_cfg) else None
+
+    # Auto-detect
+    if demo_cfg.command:
+        return "command"
+    if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
+        return "playwright"
+    if shutil.which("vhs") and _find_tape(worktree_path, demo_cfg):
+        return "vhs"
+    return None
+
+
+def _has_playwright() -> bool:
+    return importlib.util.find_spec("playwright") is not None
+
+
+def _find_tape(worktree_path: Path, demo_cfg: DemoConfig) -> Path | None:
+    if demo_cfg.tape:
+        candidate = (worktree_path / demo_cfg.tape).resolve()
+        return candidate if candidate.exists() else None
+    default_tape = worktree_path / ".machina" / "demo.tape"
+    return default_tape if default_tape.exists() else None
+
+
+def _record_via_command(
+    *,
+    worktree_path: Path,
+    out_path: Path,
+    stage: str,
+    run: RunRecord,
+    demo_cfg: DemoConfig,
+) -> tuple[Path | None, str]:
+    assert demo_cfg.command is not None
+    env = os.environ.copy()
+    env.update(
+        {
+            "MACHINA_DEMO_OUT": str(out_path),
+            "MACHINA_DEMO_STAGE": stage,
+            "MACHINA_RUN_PROFILE": run.profile.value,
+            "MACHINA_RUN_TITLE": run.title,
+        }
+    )
+    proc = subprocess.run(
+        demo_cfg.command,
+        cwd=worktree_path,
+        env=env,
+        shell=True,
+        capture_output=True,
+        text=True,
+        timeout=demo_cfg.timeout_seconds,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        return None, f"Demo command exited {proc.returncode}: {err[:300]}"
+    if out_path.exists():
+        return out_path, ""
+    # Allow command to emit alternate video extensions with same stem
+    for ext in (".mp4", ".webm", ".gif"):
+        alt = out_path.with_suffix(ext)
+        if alt.exists():
+            return alt, ""
+    return None, f"Demo command succeeded but did not produce {out_path.name}."
+
+
+def _record_via_vhs(
+    *,
+    worktree_path: Path,
+    out_path: Path,
+    demo_cfg: DemoConfig,
+) -> tuple[Path | None, str]:
+    tape = _find_tape(worktree_path, demo_cfg)
+    if tape is None:
+        return None, "No VHS tape file found (.machina/demo.tape)."
+    proc = subprocess.run(
+        ["vhs", str(tape), "-o", str(out_path)],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        timeout=demo_cfg.timeout_seconds,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        return None, f"VHS exited {proc.returncode}: {err[:300]}"
+    return (out_path if out_path.exists() else None), ""
+
+
+def _record_via_playwright(
+    *,
+    worktree_path: Path,
+    out_path: Path,
+    demo_cfg: DemoConfig,
+) -> tuple[Path | None, str]:
+    url = demo_cfg.url or "http://127.0.0.1:3000"
+    server_proc: subprocess.Popen[str] | None = None
+    try:
+        if demo_cfg.start_server:
+            server_proc = subprocess.Popen(
+                demo_cfg.start_server,
+                cwd=worktree_path,
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            time.sleep(2.0)
+
+        with tempfile.TemporaryDirectory(prefix="machina-pw-") as tmp_dir:
+            script = (
+                "import sys, time\n"
+                "from playwright.sync_api import sync_playwright\n"
+                "url, out_dir = sys.argv[1], sys.argv[2]\n"
+                "with sync_playwright() as p:\n"
+                "    browser = p.chromium.launch()\n"
+                "    ctx = browser.new_context(record_video_dir=out_dir, viewport={'width': 1280, 'height': 720})\n"
+                "    page = ctx.new_page()\n"
+                "    page.goto(url, wait_until='networkidle', timeout=30000)\n"
+                "    time.sleep(3)\n"
+                "    ctx.close()\n"
+                "    browser.close()\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script, url, tmp_dir],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                timeout=demo_cfg.timeout_seconds,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip()
+                return None, f"Playwright recording failed: {err[:300]}"
+
+            recordings = list(Path(tmp_dir).glob("*.webm"))
+            if not recordings:
+                return None, "Playwright produced no video file."
+            src_video = recordings[0]
+            if shutil.which("ffmpeg") and out_path.suffix.lower() == ".mp4":
+                ff = subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(src_video), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ff.returncode == 0 and out_path.exists():
+                    return out_path, ""
+            webm_out = out_path.with_suffix(".webm")
+            shutil.copy2(src_video, webm_out)
+            return webm_out, ""
+    finally:
+        if server_proc is not None:
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+
+
+def _parse_github_repo(repo_path: Path) -> str | None:
+    """Return `owner/repo` from `origin` remote URL, or `None`."""
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+    return match.group(1) if match else None
+
+
+def upload_demo_asset(
+    *,
+    repo_path: Path,
+    run: RunRecord,
+    stage: str,
+    video_path: Path,
+    demo_cfg: DemoConfig,
+) -> str | None:
+    """Upload `video_path` using the configured strategy and return a GitHub-embeddable HTTPS URL."""
+    if demo_cfg.upload_strategy == "none":
+        return None
+
+    gh_repo = _parse_github_repo(repo_path)
+    if not gh_repo:
+        return None
+
+    slug = slugify_branch_name(run.title or run.integration_branch) or "demo"
+    asset_name = f"{slug}-{stage}{video_path.suffix}"
+
+    if demo_cfg.upload_strategy == "release":
+        if not shutil.which("gh"):
+            return None
+        tag = demo_cfg.release_tag
+        view_proc = subprocess.run(
+            ["gh", "release", "view", tag],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if view_proc.returncode != 0:
+            create_proc = subprocess.run(
+                [
+                    "gh",
+                    "release",
+                    "create",
+                    tag,
+                    "--prerelease",
+                    "--title",
+                    "Machina PR Demo Videos",
+                    "--notes",
+                    "Automated demo video assets attached to Machina pull requests.",
+                ],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if create_proc.returncode != 0:
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="machina-asset-") as tmp_dir:
+            named_asset = Path(tmp_dir) / asset_name
+            shutil.copy2(video_path, named_asset)
+            up_proc = subprocess.run(
+                ["gh", "release", "upload", tag, str(named_asset), "--clobber"],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if up_proc.returncode != 0:
+                return None
+        return f"https://github.com/{gh_repo}/releases/download/{tag}/{asset_name}"
+
+    if demo_cfg.upload_strategy == "media_branch":
+        return _upload_to_media_branch(
+            repo_path=repo_path,
+            gh_repo=gh_repo,
+            branch=demo_cfg.media_branch,
+            asset_name=asset_name,
+            video_path=video_path,
+        )
+
+    return None
+
+
+def _upload_to_media_branch(
+    *,
+    repo_path: Path,
+    gh_repo: str,
+    branch: str,
+    asset_name: str,
+    video_path: Path,
+) -> str | None:
+    wm = WorktreeManager(repo_path)
+    wm._git(["fetch", "origin", branch], check=False)
+    rel_dest = Path("demos") / asset_name
+    with tempfile.TemporaryDirectory(prefix="machina-media-") as tmp_dir:
+        wt_path = Path(tmp_dir) / "wt"
+        if wm.remote_branch_exists(branch):
+            wm._git(["worktree", "add", "-B", branch, str(wt_path), f"origin/{branch}"], check=False)
+        elif wm.branch_exists(branch):
+            wm._git(["worktree", "add", str(wt_path), branch], check=False)
+        else:
+            wm._git(["worktree", "add", "--orphan", "-b", branch, str(wt_path)], check=False)
+        if not wt_path.exists():
+            return None
+        try:
+            dest = wt_path / rel_dest
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(video_path, dest)
+            wm._git(["add", str(rel_dest)], cwd=wt_path)
+            wm._git(["commit", "-m", f"chore(demos): add {asset_name}"], cwd=wt_path, check=False)
+            push = wm._git(["push", "-u", "origin", branch], cwd=wt_path, check=False)
+            if push.returncode != 0:
+                return None
+            return f"https://github.com/{gh_repo}/raw/{branch}/demos/{asset_name}"
+        finally:
+            wm.remove_worktree(wt_path)
+
+
+def record_run_demos(
+    *,
+    repo_path: Path,
+    run: RunRecord,
+    config: MachinaConfig,
+    worktree_manager: WorktreeManager | None = None,
+) -> list[DemoArtifact]:
+    """Record profile-appropriate demo videos for a run and optionally upload them for PR embedding."""
+    if not config.demo.enabled:
+        return []
+
+    repo_path = repo_path.resolve()
+    wm = worktree_manager or WorktreeManager(repo_path)
+    out_dir = demos_dir(repo_path, run.id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    artifacts: list[DemoArtifact] = []
+    for stage, git_ref, heading in planned_demo_stages(run.profile, run):
+        wt_path = wm.create_detached_worktree(run.id, f"_demo_{stage}", git_ref)
+        try:
+            recorder = resolve_recorder(wt_path, config.demo)
+            if recorder is None:
+                artifacts.append(
+                    DemoArtifact(
+                        stage=stage,
+                        title=heading,
+                        recorder="none",
+                        notes=(
+                            "No video recorder configured or installed. "
+                            "Set `demo.command` in `.machina/config.yaml` (writing to `$MACHINA_DEMO_OUT`), "
+                            "or install Playwright (web) / VHS (CLI/TUI)."
+                        ),
+                    )
+                )
+                continue
+
+            out_path = out_dir / f"{stage}.mp4"
+            recorded: Path | None = None
+            err = ""
+            try:
+                if recorder == "command":
+                    recorded, err = _record_via_command(
+                        worktree_path=wt_path,
+                        out_path=out_path,
+                        stage=stage,
+                        run=run,
+                        demo_cfg=config.demo,
+                    )
+                elif recorder == "vhs":
+                    recorded, err = _record_via_vhs(
+                        worktree_path=wt_path,
+                        out_path=out_path,
+                        demo_cfg=config.demo,
+                    )
+                elif recorder == "playwright":
+                    recorded, err = _record_via_playwright(
+                        worktree_path=wt_path,
+                        out_path=out_path,
+                        demo_cfg=config.demo,
+                    )
+            except subprocess.TimeoutExpired:
+                err = f"Demo recorder timed out after {config.demo.timeout_seconds}s."
+
+            remote_url: str | None = None
+            if recorded is not None and recorded.exists():
+                remote_url = upload_demo_asset(
+                    repo_path=repo_path,
+                    run=run,
+                    stage=stage,
+                    video_path=recorded,
+                    demo_cfg=config.demo,
+                )
+
+            artifacts.append(
+                DemoArtifact(
+                    stage=stage,
+                    title=heading,
+                    local_path=str(recorded) if recorded else None,
+                    remote_url=remote_url,
+                    recorder=recorder,
+                    notes=err,
+                )
+            )
+        finally:
+            wm.remove_worktree(wt_path)
+
+    return artifacts

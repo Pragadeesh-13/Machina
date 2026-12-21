@@ -96,3 +96,70 @@ def get_ready_tasks(tasks: Sequence[TaskRecord]) -> list[TaskRecord]:
 def is_dag_complete(tasks: Sequence[TaskRecord]) -> bool:
     """Return True when every task in the DAG has reached MERGED."""
     return bool(tasks) and all(t.status == TaskStatus.MERGED for t in tasks)
+
+
+def _normalize_pattern(pattern: str) -> str:
+    return pattern.strip().replace("\\", "/").lstrip("./")
+
+
+def _patterns_overlap(a: str, b: str) -> bool:
+    na = _normalize_pattern(a)
+    nb = _normalize_pattern(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if na.endswith("/") and nb.startswith(na):
+        return True
+    if nb.endswith("/") and na.startswith(nb):
+        return True
+    import fnmatch
+
+    return fnmatch.fnmatch(na, nb) or fnmatch.fnmatch(nb, na)
+
+
+def find_parallel_file_overlaps(
+    tasks: Sequence[TaskSpec],
+) -> list[tuple[str, str, list[str]]]:
+    """Find pairs of parallelizable tasks whose `allowed_files` overlap.
+
+    Two tasks are parallelizable when neither is a transitive dependency of the other.
+    Returns `(task_a_id, task_b_id, overlapping_patterns)` sorted deterministically.
+    """
+    by_id = {t.id: t for t in tasks}
+    ancestors: dict[str, set[str]] = {}
+
+    def get_ancestors(tid: str) -> set[str]:
+        if tid in ancestors:
+            return ancestors[tid]
+        res: set[str] = set()
+        task = by_id.get(tid)
+        if task is not None:
+            for dep in task.depends_on:
+                res.add(dep)
+                res.update(get_ancestors(dep))
+        ancestors[tid] = res
+        return res
+
+    ordered = sorted(tasks, key=lambda t: t.id)
+    overlaps: list[tuple[str, str, list[str]]] = []
+    for i, t1 in enumerate(ordered):
+        if not t1.allowed_files:
+            continue
+        anc1 = get_ancestors(t1.id)
+        for t2 in ordered[i + 1 :]:
+            if not t2.allowed_files:
+                continue
+            anc2 = get_ancestors(t2.id)
+            if t1.id in anc2 or t2.id in anc1:
+                continue
+            matched: list[str] = []
+            for p1 in t1.allowed_files:
+                for p2 in t2.allowed_files:
+                    if _patterns_overlap(p1, p2):
+                        label = p1 if p1 == p2 else f"{p1} <-> {p2}"
+                        if label not in matched:
+                            matched.append(label)
+            if matched:
+                overlaps.append((t1.id, t2.id, matched))
+    return overlaps

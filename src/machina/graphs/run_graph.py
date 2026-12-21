@@ -11,12 +11,14 @@ from langgraph.types import interrupt
 
 from machina.config import load_config
 from machina.db.store import MachinaStore
+from machina.demos import record_run_demos
 from machina.gates.dag import get_ready_tasks, is_dag_complete
 from machina.gates.dor import evaluate_dor
 from machina.graphs.state import RunGraphState
 from machina.models import RunProfile, RunStatus, TaskStatus
-from machina.reports import open_github_pr, write_report
+from machina.reports import build_pr_title, open_github_pr, write_report
 from machina.sandbox.docker_runner import DockerRunner
+from machina.sandbox.worktree import MergeConflictError, WorktreeManager
 
 
 def run_thread_id(run_id: str) -> str:
@@ -146,18 +148,63 @@ def build_run_graph(
         tasks = await store.list_tasks(run_id)
         gate_runs = await store.list_gate_runs(run_id)
 
+        # Pre-PR sync with latest base branch to prevent conflicting PRs
+        wm = WorktreeManager(repo_path)
+        try:
+            synced, synced_sha = wm.sync_integration_branch(
+                run_id,
+                run.integration_branch,
+                cfg.defaults.base_branch,
+            )
+            if synced:
+                await store.append_event(
+                    run_id,
+                    "pr_branch_synced",
+                    {"base_branch": cfg.defaults.base_branch, "head_sha": synced_sha},
+                )
+        except MergeConflictError as exc:
+            await store.update_run_status(run_id, RunStatus.FAILED)
+            await store.append_event(
+                run_id,
+                "pr_sync_conflict",
+                {
+                    "base_branch": cfg.defaults.base_branch,
+                    "integration_branch": run.integration_branch,
+                    "conflicting_files": exc.conflicting_files,
+                },
+            )
+            return {
+                "report_path": None,
+                "pr_url": None,
+                "status": RunStatus.FAILED.value,
+            }
+
+        demos = record_run_demos(
+            repo_path=repo_path,
+            run=run,
+            config=cfg,
+            worktree_manager=wm,
+        )
+        if demos:
+            await store.append_event(
+                run_id,
+                "demos_recorded",
+                {"demos": [d.model_dump(mode="json") for d in demos]},
+            )
+
         report_file = write_report(
             repo_path=repo_path,
             run=run,
             stories=stories,
             tasks=tasks,
             gate_runs=gate_runs,
+            demos=demos,
         )
         pr_url = open_github_pr(
             repo_path=repo_path,
             integration_branch=run.integration_branch,
             base_branch=cfg.defaults.base_branch,
-            title=f"machina({run.profile.value}): {run.id}",
+            title=build_pr_title(run, stories),
             report_path=report_file,
         )
         if pr_url:

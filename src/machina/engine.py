@@ -75,9 +75,28 @@ class MachinaEngine:
         """Create a run, persist `.machina/runs/<id>/` artifacts + holdouts, and run DoR."""
         repo_path = repo_path.resolve()
         rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
+
+        # Derive a concise human-readable feature/task title for the run
+        derived_title = (title or "").strip()
+        if not derived_title:
+            first_line = next(
+                (ln.strip().lstrip("#").strip() for ln in intent.splitlines() if ln.strip()),
+                "",
+            )
+            derived_title = first_line or (stories[0].title if stories else rid)
+        if len(derived_title) > 60:
+            derived_title = derived_title[:57].rstrip() + "..."
+
         wm = WorktreeManager(repo_path)
-        base_commit = wm.get_head_commit()
-        integration_branch = wm.ensure_integration_branch(rid, base_commit)
+        cfg = load_config(repo_path)
+        base_commit = wm.resolve_base_commit(cfg.defaults.base_branch)
+        branch_title = derived_title if derived_title != rid else (stories[0].title if stories else None)
+        integration_branch = wm.ensure_integration_branch(
+            rid,
+            base_commit,
+            title=branch_title,
+            profile=profile.value,
+        )
 
         # Persist on-disk artifacts outside worktrees
         r_dir = run_dir(repo_path, rid)
@@ -103,17 +122,6 @@ class MachinaEngine:
                 raise ValueError(f"Holdout path escapes holdouts directory: {filename}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-
-        # Derive a concise human-readable feature/task title for the run
-        derived_title = (title or "").strip()
-        if not derived_title:
-            first_line = next(
-                (ln.strip().lstrip("#").strip() for ln in intent.splitlines() if ln.strip()),
-                "",
-            )
-            derived_title = first_line or (stories[0].title if stories else rid)
-        if len(derived_title) > 60:
-            derived_title = derived_title[:57].rstrip() + "..."
 
         # Persist DB records
         run_rec = RunRecord(

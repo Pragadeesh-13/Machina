@@ -5,6 +5,7 @@ import pytest
 from machina.gates.dag import (
     DAGValidationError,
     compute_waves,
+    find_parallel_file_overlaps,
     get_ready_tasks,
     is_dag_complete,
     validate_dag,
@@ -67,3 +68,17 @@ def test_get_ready_tasks_and_completion() -> None:
     for rec in records:
         rec.status = TaskStatus.MERGED
     assert is_dag_complete(records)
+
+
+def test_find_parallel_file_overlaps() -> None:
+    overlapping = [
+        TaskSpec(id="T1", title="Edit TUI A", allowed_files=["src/machina/tui.py"]),
+        TaskSpec(id="T2", title="Edit TUI B", allowed_files=["src/machina/tui.py"]),
+    ]
+    assert find_parallel_file_overlaps(overlapping) == [("T1", "T2", ["src/machina/tui.py"])]
+
+    serialized = [
+        TaskSpec(id="T1", title="Edit TUI A", allowed_files=["src/machina/tui.py"]),
+        TaskSpec(id="T2", title="Edit TUI B", depends_on=["T1"], allowed_files=["src/machina/tui.py"]),
+    ]
+    assert find_parallel_file_overlaps(serialized) == []

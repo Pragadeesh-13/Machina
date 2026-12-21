@@ -233,7 +233,7 @@ class MachinaEngine:
             claimed_by=claimed_by,
             model_name=model_name,
             platform=platform,
-            status_message="Claimed task — preparing isolated worktree",
+            status_message="Starting task…",
         )
 
         graph = self._task_graph()
@@ -299,14 +299,22 @@ class MachinaEngine:
 
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
+        await self.update_task_status(run_id, task_id, "Checking quality & acceptance tests…")
         graph = self._task_graph()
         config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
         state = await graph.ainvoke(Command(resume={"action": "verify"}), config=config)
+        passed = bool(state.get("dod_passed"))
+        status_msg = (
+            "Verified — ready to merge"
+            if passed
+            else "Reviewing feedback & fixing issues…"
+        )
+        await self.update_task_status(run_id, task_id, status_msg)
         task = await self.store.get_task(run_id, task_id)
         return {
             "run_id": run_id,
             "task_id": task_id,
-            "passed": bool(state.get("dod_passed")),
+            "passed": passed,
             "status": task.status.value if task else state.get("status"),
             "attempts": task.attempts if task else state.get("attempts", 0),
             "max_retries": task.max_retries if task else state.get("max_retries", 3),
@@ -416,7 +424,12 @@ class MachinaEngine:
 
         # Clean up task worktree and mark MERGED
         wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
-        await self.store.update_task(run_id, task_id, status=TaskStatus.MERGED)
+        await self.store.update_task(
+            run_id,
+            task_id,
+            status=TaskStatus.MERGED,
+            status_message="Completed & merged",
+        )
         await self.store.append_event(
             run_id,
             "task_merged",

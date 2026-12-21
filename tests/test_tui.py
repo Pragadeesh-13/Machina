@@ -2859,3 +2859,72 @@ async def test_tui_send_to_t3_immediately_creates_ongoing_planning_run(tmp_path:
         sidebar_text = str(app.query_one("#sidebar-content", Static).render())
         assert "ONGOING (1)" in sidebar_text
         assert "planning" in sidebar_text
+
+
+@pytest.mark.asyncio
+async def test_tui_t3_thread_start_pipes_multiline_prompt_over_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from machina.planning_docs import build_planning_agent_prompt, create_planning_session
+
+    t3_calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/bin/t3" if name == "t3" else None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if not cmd or cmd[0] != "/fake/bin/t3":
+            stdout = "deadbeef\n" if cmd and cmd[0] == "git" else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        t3_calls.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=f'{{"threadId": "thread-stdin-{len(t3_calls)}"}}',
+            stderr="",
+        )
+
+    monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
+    monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+
+    store = InMemoryStore()
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+    )
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        # 1. _launch_planning_agent pipes full multiline prompt over stdin with "-" arg
+        session = create_planning_session(
+            tmp_path,
+            profile=RunProfile.FEATURE,
+            intent="Add multiline stdin support",
+        )
+        expected_plan_prompt = build_planning_agent_prompt(session)
+        assert "\n" in expected_plan_prompt
+
+        await app._launch_planning_agent(session)
+        assert len(t3_calls) == 1
+        plan_cmd, plan_kwargs = t3_calls[0]
+        assert plan_cmd[-3:] == ["--json", str(tmp_path), "-"]
+        assert plan_kwargs["input"] == expected_plan_prompt
+        assert plan_kwargs["encoding"] == "utf-8"
+
+        # 2. _handle_handoff_action("ho-send-t3") pipes full multiline prompt over stdin
+        multiline_prompt = "Line 1: Execute plan\nLine 2: Keep newlines intact\nLine 3: Finish"
+        app._pending_handoff = (RunProfile.FEATURE, "Ship stdin fix", multiline_prompt)
+        await app._handle_handoff_action("ho-send-t3")
+
+        assert len(t3_calls) == 2
+        handoff_cmd, handoff_kwargs = t3_calls[1]
+        assert handoff_cmd[-3:] == ["--json", str(tmp_path), "-"]
+        assert handoff_kwargs["encoding"] == "utf-8"
+        piped_handoff = handoff_kwargs["input"]
+        assert isinstance(piped_handoff, str)
+        assert piped_handoff.startswith(multiline_prompt)
+        assert "machina_submit_plan" in piped_handoff
+

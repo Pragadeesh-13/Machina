@@ -18,7 +18,6 @@ from urllib.parse import urlparse
 import psycopg
 from rich import box
 from rich.console import Group, RenderableType
-from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.rule import Rule
 from rich.table import Table
@@ -52,7 +51,6 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
-from machina.reports import render_report
 from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
 from machina.workers.planner import LLMPlanner
 
@@ -1308,13 +1306,7 @@ class MachinaTUI(App[None]):
         elif self.active_tab == "events":
             board.update(self._build_events_tab(active))
         elif self.active_tab == "report":
-            md = render_report(
-                run=active,
-                stories=self.active_stories,
-                tasks=self.active_tasks,
-                gate_runs=self.active_gates,
-            )
-            board.update(Markdown(md))
+            board.update(self._build_report_tab(active))
         else:
             board.update(self._build_overview_tab(active))
 
@@ -1761,6 +1753,65 @@ class MachinaTUI(App[None]):
             *task_blocks,
         )
 
+    @staticmethod
+    def _humanize_text(text: str) -> str:
+        """Strip markdown inline backticks, pytest separator bars, and extra whitespace."""
+        cleaned = re.sub(r"={3,}", " ", text)
+        cleaned = cleaned.replace("`", "")
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        return cleaned.strip()
+
+    @staticmethod
+    def _humanize_check_result(chk: CheckResult) -> str:
+        """Return a plain-English single-line result with no banners or exit-code jargon."""
+        passed_messages = {
+            "dag_validation": "Task plan is ordered cleanly with no conflicts",
+            "parallel_file_overlap": "Parallel tasks work on separate areas without overlap",
+            "holdouts_present": "Acceptance checks are ready",
+            "bugfix_red_first": "Confirmed the issue reproduces before applying the fix",
+            "lint": "Code quality checks passed",
+        }
+        if chk.passed and chk.name in passed_messages:
+            return passed_messages[chk.name]
+
+        raw = (
+            (chk.stdout.strip() or chk.stderr.strip())
+            if chk.passed
+            else (chk.stdout.strip() + "\n" + chk.stderr.strip()).strip()
+        )
+        meaningful = [
+            ln.strip()
+            for ln in raw.splitlines()
+            if ln.strip() and not set(ln.strip()) <= {"=", "-", "^", "."}
+        ]
+        if not meaningful:
+            return "Passed" if chk.passed else "Check did not pass"
+
+        chosen: str | None = None
+        if chk.passed:
+            for ln in reversed(meaningful):
+                if re.search(r"\b\d+\s+passed\b", ln, re.IGNORECASE):
+                    chosen = ln
+                    break
+            if chosen is None:
+                chosen = meaningful[-1]
+        else:
+            for ln in reversed(meaningful):
+                low = ln.lower()
+                if any(tok in low for tok in ("failed", "error", "fail:", "exception")):
+                    chosen = ln
+                    break
+            if chosen is None:
+                chosen = meaningful[-1]
+
+        result = MachinaTUI._humanize_text(chosen)
+        if not result:
+            return "Passed" if chk.passed else "Check did not pass"
+        max_len = 90 if chk.passed else 100
+        if len(result) > max_len:
+            result = result[: max_len - 1] + "…"
+        return result
+
     def _resolve_ac_proofs(self) -> dict[str, tuple[str, str]]:
         """Map each AC id to `(status, proof_text)` derived from DoD/integration holdout checks."""
         relevant_gates = [
@@ -1795,11 +1846,12 @@ class MachinaTUI(App[None]):
                         if not ln or not pattern.search(ln.lower()):
                             continue
                         upper = ln.upper()
+                        clean_ln = self._humanize_text(ln)
                         if "FAILED" in upper or "ERROR" in upper:
-                            matched_failed = f"{ln} (exit {chk.exit_code})"
+                            matched_failed = f"Failed — {clean_ln}" if clean_ln else "Failed acceptance check"
                             break
                         if "PASSED" in upper and matched_passed is None:
-                            matched_passed = f"{ln} (exit {chk.exit_code})"
+                            matched_passed = f"Verified — {clean_ln}" if clean_ln else "Verified by acceptance check"
                     if matched_failed is not None:
                         resolved = ("failed", matched_failed)
                         break
@@ -1812,19 +1864,29 @@ class MachinaTUI(App[None]):
                         latest = holdout_checks[0]
                         if latest.passed:
                             summary_lines = [
-                                ln.strip() for ln in latest.stdout.splitlines() if ln.strip()
+                                ln.strip()
+                                for ln in latest.stdout.splitlines()
+                                if ln.strip() and not set(ln.strip()) <= {"=", "-", "^", "."}
                             ]
-                            if summary_lines:
-                                resolved = (
-                                    "passed",
-                                    f"holdout passed (exit {latest.exit_code}): {summary_lines[-1]}",
-                                )
+                            summary = ""
+                            for ln in reversed(summary_lines):
+                                if re.search(r"\b\d+\s+passed\b", ln, re.IGNORECASE):
+                                    summary = self._humanize_text(ln)
+                                    break
+                            if not summary and summary_lines:
+                                summary = self._humanize_text(summary_lines[-1])
+                            if summary:
+                                resolved = ("passed", f"Verified — {summary}")
                             else:
-                                resolved = ("passed", f"holdout passed (exit {latest.exit_code})")
+                                resolved = ("passed", "Verified by acceptance check")
                         else:
-                            resolved = ("failed", f"holdout failed (exit {latest.exit_code})")
+                            reason = self._humanize_check_result(latest)
+                            resolved = (
+                                "failed",
+                                f"Failed — {reason}" if reason != "Check did not pass" else "Failed acceptance check",
+                            )
                     else:
-                        resolved = ("pending", "pending DoD holdout")
+                        resolved = ("pending", "Waiting for verification")
 
                 proofs[ac.id] = resolved
         return proofs
@@ -1839,9 +1901,11 @@ class MachinaTUI(App[None]):
         for idx, story in enumerate(self.active_stories):
             s_hdr = Text()
             s_hdr.append(f"{story.id}  ", style=f"bold {_BRAND_PURPLE}")
-            s_hdr.append(story.title, style="bold #f4f4f5")
+            s_hdr.append(self._humanize_text(story.title), style="bold #f4f4f5")
             blocks.append(s_hdr)
-            blocks.append(Padding(Text(story.story_text, style="#a1a1aa"), (0, 0, 1, 4)))
+            blocks.append(
+                Padding(Text(self._humanize_text(story.story_text), style="#a1a1aa"), (0, 0, 1, 4))
+            )
 
             if story.acceptance_criteria:
                 tbl = Table(
@@ -1859,7 +1923,7 @@ class MachinaTUI(App[None]):
                 tbl.add_column("Then", ratio=2, style="#f4f4f5")
                 tbl.add_column("Proof", ratio=1, style="#a1a1aa")
                 for ac in story.acceptance_criteria:
-                    status, proof = proofs.get(ac.id, ("pending", "pending DoD holdout"))
+                    status, proof = proofs.get(ac.id, ("pending", "Waiting for verification"))
                     if status == "passed":
                         ac_cell = Text(f"✓ {ac.id}", style="bold #a6e3a1")
                         proof_cell = Text(proof, style="#a6e3a1")
@@ -1869,7 +1933,13 @@ class MachinaTUI(App[None]):
                     else:
                         ac_cell = Text(f"○ {ac.id}", style="#71717a")
                         proof_cell = Text(proof, style="#71717a")
-                    tbl.add_row(ac_cell, ac.given, ac.when, ac.then, proof_cell)
+                    tbl.add_row(
+                        ac_cell,
+                        self._humanize_text(ac.given),
+                        self._humanize_text(ac.when),
+                        self._humanize_text(ac.then),
+                        proof_cell,
+                    )
                 blocks.append(tbl)
             if idx < len(self.active_stories) - 1:
                 blocks.append(Rule(style="#7c3aed"))
@@ -2007,18 +2077,13 @@ class MachinaTUI(App[None]):
                         style="#d4d4d8" if chk.passed else "bold #f4f4f5",
                     )
                     checks_txt.append(f"  {self._fmt_ms(chk.duration_ms)}", style="#52525b")
-                    if not chk.passed:
-                        checks_txt.append(f"  (exit {chk.exit_code})", style="#f38ba8")
                     stmt = self._check_statement(chk.name, chk.command)
                     if stmt:
                         checks_txt.append(f"\n  {stmt}", style="#a1a1aa")
-                    cmd_str = self._format_check_command(chk.command)
-                    if cmd_str and cmd_str != stmt:
-                        checks_txt.append(f"\n  $ {cmd_str}", style="#71717a")
-                    proof = self._summarize_check_proof(chk)
-                    if proof:
+                    result_line = self._humanize_check_result(chk)
+                    if result_line:
                         checks_txt.append(
-                            f"\n  Proof: {proof}",
+                            f"\n  Result: {result_line}",
                             style="#71717a" if chk.passed else "#f38ba8",
                         )
 
@@ -2032,7 +2097,9 @@ class MachinaTUI(App[None]):
 
                 if not g.passed and g.sanitized_trace:
                     for ln in self._extract_failure_lines(g.sanitized_trace):
-                        checks_txt.append(f"\n╰ {ln[:100]}", style="#f38ba8")
+                        clean_ln = self._humanize_text(ln)
+                        if clean_ln:
+                            checks_txt.append(f"\n╰ {clean_ln[:100]}", style="#f38ba8")
 
                 tbl.add_row(target, status_txt, checks_txt, self._fmt_ms(g.duration_ms))
 
@@ -2049,10 +2116,23 @@ class MachinaTUI(App[None]):
     def _summarize_event_payload(payload: dict[str, Any]) -> str:
         if not payload:
             return ""
+        if "demos" in payload:
+            demos = payload["demos"]
+            if isinstance(demos, list) and demos:
+                notes_parts = [
+                    MachinaTUI._humanize_text(str(d["notes"]))
+                    for d in demos
+                    if isinstance(d, dict) and d.get("notes")
+                ]
+                if notes_parts:
+                    return "; ".join(notes_parts)[:70]
+                return "Walkthrough video recorded"
+            return "No walkthrough video recorded"
         if payload.get("message"):
-            return str(payload["message"])[:70]
+            return MachinaTUI._humanize_text(str(payload["message"]))[:70]
         if "merged_sha" in payload:
-            return f"commit {str(payload['merged_sha'])[:7]}"
+            sha = str(payload["merged_sha"] or "").strip()
+            return f"Merged commit {sha[:7]}" if sha else "Merged into integration branch"
         if "ready_tasks" in payload and isinstance(payload["ready_tasks"], list):
             return f"ready: {', '.join(str(t) for t in payload['ready_tasks'])}"
         if "branch_name" in payload:
@@ -2077,17 +2157,21 @@ class MachinaTUI(App[None]):
         if "approved" in payload:
             return "approved" if payload["approved"] else "rejected"
         if "reason" in payload:
-            return str(payload["reason"])[:70]
+            return MachinaTUI._humanize_text(str(payload["reason"]))[:70]
         if "gate_id" in payload:
-            return str(payload["gate_id"])
+            return "Verification check recorded"
         parts: list[str] = []
-        for k, v in list(payload.items())[:2]:
-            if v is None:
+        for k, v in payload.items():
+            if len(parts) >= 2:
+                break
+            if v is None or isinstance(v, (dict, list)):
                 continue
             if k == "duration_ms" and isinstance(v, (int, float)) and not isinstance(v, bool):
                 parts.append(MachinaTUI._fmt_ms(int(v)))
             else:
-                parts.append(f"{k}={v}")
+                val = MachinaTUI._humanize_text(str(v))
+                if val and not any(ch in val for ch in ("{", "[", "}")):
+                    parts.append(f"{k}={val}")
         return " · ".join(parts)[:70]
 
     @staticmethod
@@ -2155,6 +2239,160 @@ class MachinaTUI(App[None]):
             tbl.add_row(ts, task_txt, label, note or "—")
 
         return tbl
+
+    def _build_report_tab(self, active: RunRecord) -> RenderableType:
+        """Render a plain, human-readable Agile delivery report using Rich tables."""
+        blocks: list[RenderableType] = []
+
+        hdr = Text()
+        hdr.append(self._humanize_text(active.title or active.id), style="bold #f4f4f5")
+        hdr.append("  ·  ", style="#52525b")
+        hdr.append(active.profile.value.capitalize(), style="bold #c4b5fd")
+        hdr.append("  ·  ", style="#52525b")
+        status_label = active.status.value.replace("_", " ").capitalize()
+        hdr.append(
+            status_label,
+            style="#a6e3a1" if active.status == RunStatus.COMPLETED else "#a1a1aa",
+        )
+        blocks.append(hdr)
+        blocks.append(Rule(style="#8b5cf6"))
+
+        # Summary KPI row
+        proofs = self._resolve_ac_proofs()
+        total_acs = len(proofs)
+        passed_acs = sum(1 for st, _ in proofs.values() if st == "passed")
+        total_tasks = len(self.active_tasks)
+        merged_tasks = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
+        total_gates = len(self.active_gates)
+        passed_gates = sum(1 for g in self.active_gates if g.passed)
+
+        summary_tbl = Table(
+            box=box.ROUNDED,
+            border_style="#8b5cf6",
+            header_style="bold #c4b5fd",
+            show_lines=False,
+            pad_edge=True,
+            padding=(0, 1),
+            expand=True,
+        )
+        summary_tbl.add_column("User Stories", justify="center", style="#e4e4e7")
+        summary_tbl.add_column("Criteria Verified", justify="center", style="#e4e4e7")
+        summary_tbl.add_column("Tasks Delivered", justify="center", style="#e4e4e7")
+        summary_tbl.add_column("Quality Checks", justify="center", style="#e4e4e7")
+        summary_tbl.add_row(
+            str(len(self.active_stories)),
+            f"{passed_acs}/{total_acs}" if total_acs else "0",
+            f"{merged_tasks}/{total_tasks}" if total_tasks else "0",
+            f"{passed_gates}/{total_gates}" if total_gates else "0",
+        )
+        blocks.append(Text("Delivery Summary", style="bold #c4b5fd"))
+        blocks.append(summary_tbl)
+
+        # User stories section
+        if self.active_stories:
+            blocks.append(Text(""))
+            blocks.append(Text("User Stories", style="bold #c4b5fd"))
+            st_tbl = Table(
+                box=box.ROUNDED,
+                border_style="#8b5cf6",
+                header_style="bold #c4b5fd",
+                show_lines=True,
+                pad_edge=True,
+                padding=(0, 1),
+                expand=True,
+            )
+            st_tbl.add_column("Story", width=8, no_wrap=True, style="bold #e4e4e7")
+            st_tbl.add_column("Summary", ratio=2, style="#e4e4e7")
+            st_tbl.add_column("Criteria", width=12, no_wrap=True, justify="center", style="#a1a1aa")
+            st_tbl.add_column("Status", width=14, no_wrap=True)
+            for story in self.active_stories:
+                ac_ids = [ac.id for ac in story.acceptance_criteria]
+                ac_passed = sum(1 for aid in ac_ids if proofs.get(aid, ("pending", ""))[0] == "passed")
+                ac_failed = sum(1 for aid in ac_ids if proofs.get(aid, ("pending", ""))[0] == "failed")
+                if ac_ids and ac_passed == len(ac_ids):
+                    st_txt = Text("✓ Verified", style="#a6e3a1")
+                elif ac_failed:
+                    st_txt = Text("✗ Needs attention", style="#f38ba8")
+                else:
+                    st_txt = Text("○ Pending", style="#a1a1aa")
+                st_tbl.add_row(
+                    story.id,
+                    self._humanize_text(story.title),
+                    f"{ac_passed}/{len(ac_ids)}" if ac_ids else "0",
+                    st_txt,
+                )
+            blocks.append(st_tbl)
+
+        # Tasks section
+        if self.active_tasks:
+            blocks.append(Text(""))
+            blocks.append(Text("Tasks Delivered", style="bold #c4b5fd"))
+            t_tbl = Table(
+                box=box.ROUNDED,
+                border_style="#8b5cf6",
+                header_style="bold #c4b5fd",
+                show_lines=False,
+                pad_edge=True,
+                padding=(0, 1),
+                expand=True,
+            )
+            t_tbl.add_column("Task", width=8, no_wrap=True, style="bold #e4e4e7")
+            t_tbl.add_column("Title", ratio=2, style="#e4e4e7")
+            t_tbl.add_column("Status", width=14, no_wrap=True)
+            t_tbl.add_column("Owner", width=18, no_wrap=True, style="#a1a1aa")
+            for task in self.active_tasks:
+                st_label = task.status.value.replace("_", " ").capitalize()
+                if task.status in (TaskStatus.MERGED, TaskStatus.VERIFIED):
+                    t_style = "#a6e3a1"
+                elif task.status in (TaskStatus.FAILED, TaskStatus.ESCALATED):
+                    t_style = "#f38ba8"
+                elif task.status == TaskStatus.IN_PROGRESS:
+                    t_style = "#c4b5fd"
+                else:
+                    t_style = "#a1a1aa"
+                owner = task.model_name or task.claimed_by or "Unassigned"
+                t_tbl.add_row(
+                    task.id,
+                    self._humanize_text(task.title),
+                    Text(st_label, style=t_style),
+                    self._humanize_text(owner),
+                )
+            blocks.append(t_tbl)
+
+        # Verification checks section
+        if self.active_gates:
+            blocks.append(Text(""))
+            blocks.append(Text("Quality Checks", style="bold #c4b5fd"))
+            g_tbl = Table(
+                box=box.ROUNDED,
+                border_style="#8b5cf6",
+                header_style="bold #c4b5fd",
+                show_lines=False,
+                pad_edge=True,
+                padding=(0, 1),
+                expand=True,
+            )
+            g_tbl.add_column("Stage", width=12, no_wrap=True, style="bold #e4e4e7")
+            g_tbl.add_column("Target", width=10, no_wrap=True, style="#a1a1aa")
+            g_tbl.add_column("Result", width=10, no_wrap=True)
+            g_tbl.add_column("Outcome", ratio=1, style="#a1a1aa")
+            stage_names = {
+                GateType.DOR: "Ready",
+                GateType.DOD: "Done",
+                GateType.INTEGRATION: "Integration",
+            }
+            for g in self.active_gates:
+                stage = stage_names.get(g.gate_type, g.gate_type.value.capitalize())
+                target = g.task_id or "Baseline"
+                res_txt = Text("✓ Passed", style="#a6e3a1") if g.passed else Text("✗ Failed", style="#f38ba8")
+                if g.checks:
+                    outcome = self._humanize_check_result(g.checks[-1])
+                else:
+                    outcome = "Passed" if g.passed else "Check did not pass"
+                g_tbl.add_row(stage, target, res_txt, outcome)
+            blocks.append(g_tbl)
+
+        return Group(*blocks)
 
     async def _refresh_state(self) -> None:
         def _probe_docker() -> str | None:

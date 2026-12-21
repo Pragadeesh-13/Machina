@@ -2023,11 +2023,7 @@ class MachinaTUI(App[None]):
             self._show(Text("No images attached.", style="#a1a1aa"))
             return
         try:
-            updated = remove_attachment(
-                self._attached_images,
-                selector,
-                base_dir=self.repo_path,
-            )
+            updated = remove_attachment(self._attached_images, selector, base_dir=self.repo_path)
         except ValueError as exc:
             self._show(Text(f"Detach failed: {exc}", style="#f38ba8"))
             return

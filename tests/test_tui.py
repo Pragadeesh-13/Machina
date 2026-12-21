@@ -1198,3 +1198,108 @@ def test_build_report_tab_agile_group() -> None:
     assert "`" not in out
     assert "====" not in out
     assert "(exit 0)" not in out
+
+
+def test_pipeline_stages_and_stories_verifying_and_merging() -> None:
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-live-1",
+        title="Live stage updates",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-live-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_stories = [
+        Story(
+            id="S1",
+            run_id="run-live-1",
+            title="Live verification status",
+            story_text="Show verifying and merging stages live.",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-1", given="g1", when="w1", then="t1"),
+            ],
+        )
+    ]
+
+    # Verifying state: IN_PROGRESS task with "checking quality" or "verifying"
+    app.active_tasks = [
+        TaskRecord(
+            run_id="run-live-1",
+            id="T1",
+            title="Verify task",
+            allowed_files=["src/machina/tui.py"],
+            status=TaskStatus.IN_PROGRESS,
+            status_message="Checking quality & acceptance tests…",
+        )
+    ]
+    assert app._is_verifying_now() is True
+    assert app._is_merging_now(run) is False
+    _, stages = app._pipeline_stages(run)
+    stage_map = dict(stages)
+    assert stage_map["SPRINT"] == "done"
+    assert stage_map["DoD"] == "active"
+    assert stage_map["MERGE"] == "pending"
+
+    assert app._resolve_ac_proofs() == {"AC-1": ("verifying", "Verifying…")}
+    console = Console(width=140, record=True)
+    console.print(app._build_stories_tab(run))
+    out = console.export_text()
+    assert "✦ AC-1" in out
+    assert "Verifying…" in out
+
+    # Merging state via RunStatus.INTEGRATING
+    app.active_tasks = [
+        TaskRecord(
+            run_id="run-live-1",
+            id="T1",
+            title="Merge task",
+            allowed_files=["src/machina/tui.py"],
+            status=TaskStatus.VERIFIED,
+            status_message="Verified — ready to merge",
+        )
+    ]
+    integrating_run = run.model_copy(update={"status": RunStatus.INTEGRATING})
+    assert app._is_verifying_now() is False
+    assert app._is_merging_now(integrating_run) is True
+    _, stages = app._pipeline_stages(integrating_run)
+    stage_map = dict(stages)
+    assert stage_map["SPRINT"] == "done"
+    assert stage_map["DoD"] == "done"
+    assert stage_map["MERGE"] == "active"
+
+    # Merging state via task status_message containing "merging"
+    app.active_tasks = [
+        TaskRecord(
+            run_id="run-live-1",
+            id="T1",
+            title="Merge task",
+            allowed_files=["src/machina/tui.py"],
+            status=TaskStatus.VERIFIED,
+            status_message="Merging into integration branch…",
+        )
+    ]
+    assert app._is_merging_now(run) is True
+    _, stages = app._pipeline_stages(run)
+    stage_map = dict(stages)
+    assert stage_map["SPRINT"] == "done"
+    assert stage_map["DoD"] == "done"
+    assert stage_map["MERGE"] == "active"
+
+    # All merged -> MERGE is done even if run status is still INTEGRATING
+    app.active_tasks = [
+        TaskRecord(
+            run_id="run-live-1",
+            id="T1",
+            title="Merged task",
+            allowed_files=["src/machina/tui.py"],
+            status=TaskStatus.MERGED,
+            status_message="Completed & merged",
+        )
+    ]
+    _, stages = app._pipeline_stages(integrating_run)
+    stage_map = dict(stages)
+    assert stage_map["MERGE"] == "done"

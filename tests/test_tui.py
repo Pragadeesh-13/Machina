@@ -3254,3 +3254,268 @@ async def test_store_get_run_state_signature_single_query() -> None:
     assert sig == (2, 3, "2026-12-21 21:00:00+00", 4, "2026-12-21 21:05:00+00", 9, 42)
 
 
+@pytest.mark.asyncio
+async def test_threads_slash_command_persists_separate_plan_and_exec_threads(
+    tmp_path: Path,
+) -> None:
+    from machina.config import detect_repo_config, load_config, save_config
+
+    save_config(tmp_path, detect_repo_config(tmp_path))
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        await app._handle_slash_command("/threads")
+        log_text = str(app.query_one("#command-log", Static).render())
+        assert "Reusable T3 Code threads" in log_text
+
+        await app._handle_slash_command("/threads plan plan-001")
+        await app._handle_slash_command("/threads exec exec-002")
+        assert app._t3_plan_thread_id == "plan-001"
+        assert app._t3_exec_thread_id == "exec-002"
+        assert app.query_one("#ho-thread", Input).value == "exec-002"
+
+        cfg = load_config(tmp_path)
+        assert cfg.defaults.t3_plan_thread_id == "plan-001"
+        assert cfg.defaults.t3_exec_thread_id == "exec-002"
+
+        await app._handle_slash_command("/threads plan new")
+        assert app._t3_plan_thread_id == ""
+        assert app._t3_exec_thread_id == "exec-002"
+        cfg2 = load_config(tmp_path)
+        assert cfg2.defaults.t3_plan_thread_id is None
+        assert cfg2.defaults.t3_exec_thread_id == "exec-002"
+
+        await app._handle_slash_command("/threads clear")
+        assert app._t3_plan_thread_id == ""
+        assert app._t3_exec_thread_id == ""
+        cfg3 = load_config(tmp_path)
+        assert cfg3.defaults.t3_plan_thread_id is None
+        assert cfg3.defaults.t3_exec_thread_id is None
+
+
+@pytest.mark.asyncio
+async def test_handoff_thread_input_reuses_overrides_or_starts_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+
+    from machina.config import detect_repo_config, load_config, save_config
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_exec_thread_id = "exec-saved-1"
+    cfg.defaults.t3_plan_thread_id = "plan-saved-9"
+    save_config(tmp_path, cfg)
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/bin/t3" if name == "t3" else None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(list(cmd))
+        if cmd[:3] == ["/fake/bin/t3", "thread", "send"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"threadId": cmd[4]}), stderr=""
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"threadId": f"exec-new-{len(calls)}"}),
+            stderr="",
+        )
+
+    monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
+    monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        assert app._t3_exec_thread_id == "exec-saved-1"
+        assert app._t3_plan_thread_id == "plan-saved-9"
+
+        # 1. Pre-filled saved exec thread is reused
+        await app._show_handoff(RunProfile.FEATURE, "Add dark mode")
+        assert app.query_one("#ho-thread", Input).value == "exec-saved-1"
+        await app._handle_handoff_action("ho-send-t3", title_override="[run] Add dark mode")
+        assert calls[0] == ["/fake/bin/t3", "thread", "send", "--json", "exec-saved-1", "-"]
+        assert "Reused T3 Code thread" in str(app.query_one("#command-log", Static).render())
+
+        # 2. Entering a custom thread ID targets that thread and saves it
+        await app._show_handoff(RunProfile.BUGFIX, "Fix crash")
+        app.query_one("#ho-thread", Input).value = "exec-custom-7"
+        await app._handle_handoff_action("ho-send-t3", title_override="[run] Fix crash")
+        assert calls[1] == ["/fake/bin/t3", "thread", "send", "--json", "exec-custom-7", "-"]
+        assert load_config(tmp_path).defaults.t3_exec_thread_id == "exec-custom-7"
+
+        # 3. Entering 'new' forces a fresh thread and saves the new ID
+        await app._show_handoff(RunProfile.FEATURE, "New module")
+        app.query_one("#ho-thread", Input).value = "new"
+        await app._handle_handoff_action("ho-send-t3", title_override="[run] New module")
+        assert calls[2][1:3] == ["thread", "start"]
+        assert load_config(tmp_path).defaults.t3_exec_thread_id == "exec-new-3"
+        # Plan thread stayed completely untouched / separate
+        assert load_config(tmp_path).defaults.t3_plan_thread_id == "plan-saved-9"
+
+
+@pytest.mark.asyncio
+async def test_planning_agent_reuses_saved_plan_thread_across_new_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+
+    from machina.config import detect_repo_config, load_config, save_config
+    from machina.planning_docs import create_planning_session
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_plan_thread_id = "plan-global-1"
+    cfg.defaults.t3_exec_thread_id = "exec-global-2"
+    save_config(tmp_path, cfg)
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/bin/t3" if name == "t3" else None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"threadId": "plan-global-1"}), stderr=""
+        )
+
+    monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
+    monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        session = create_planning_session(
+            tmp_path, profile=RunProfile.FEATURE, intent="Add reusable threads"
+        )
+        await app._launch_planning_agent(session)
+
+        assert len(calls) == 1
+        assert calls[0] == ["/fake/bin/t3", "thread", "send", "--json", "plan-global-1", "-"]
+        assert load_config(tmp_path).defaults.t3_plan_thread_id == "plan-global-1"
+        assert load_config(tmp_path).defaults.t3_exec_thread_id == "exec-global-2"
+
+
+@pytest.mark.asyncio
+async def test_thought_picker_defaults_medium_and_persists_choice(tmp_path: Path) -> None:
+    from textual.containers import Vertical
+
+    from machina.config import detect_repo_config, load_config, save_config
+
+    save_config(tmp_path, detect_repo_config(tmp_path))
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        assert app._t3_thought_level == "medium"
+        assert "Think: medium" in str(app.query_one("#thought-picker-btn", Static).render())
+        assert "medium" in str(app.query_one("#sidebar-content", Static).render())
+
+        await pilot.click("#thought-picker-btn")
+        assert app.query_one("#thought-picker-box", Vertical).display is True
+
+        await pilot.click("#thought-opt-high")
+        assert app._t3_thought_level == "high"
+        assert app.query_one("#thought-picker-box", Vertical).display is False
+        assert "Think: high" in str(app.query_one("#thought-picker-btn", Static).render())
+        assert load_config(tmp_path).defaults.t3_thought_level == "high"
+
+
+@pytest.mark.asyncio
+async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: Path) -> None:
+    from textual.containers import Vertical
+
+    from machina.config import detect_repo_config, load_config, save_config
+
+    save_config(tmp_path, detect_repo_config(tmp_path))
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        assert "Threads: new" in str(app.query_one("#threads-picker-btn", Static).render())
+
+        await pilot.click("#threads-picker-btn")
+        assert app.query_one("#threads-picker-box", Vertical).display is True
+
+        app.query_one("#tp-plan-input", Input).value = "plan-ui-1"
+        await pilot.click("#tp-plan-save")
+        app.query_one("#tp-exec-input", Input).value = "exec-ui-2"
+        await pilot.click("#tp-exec-save")
+
+        assert app._t3_plan_thread_id == "plan-ui-1"
+        assert app._t3_exec_thread_id == "exec-ui-2"
+        assert "Threads 2/2" in str(app.query_one("#threads-picker-btn", Static).render())
+        sidebar = str(app.query_one("#sidebar-content", Static).render())
+        assert "plan-ui-1" in sidebar
+        assert "exec-ui-2" in sidebar
+        cfg = load_config(tmp_path)
+        assert cfg.defaults.t3_plan_thread_id == "plan-ui-1"
+        assert cfg.defaults.t3_exec_thread_id == "exec-ui-2"
+
+        await pilot.click("#tp-plan-new")
+        assert app._t3_plan_thread_id == ""
+        assert "Threads 1/2" in str(app.query_one("#threads-picker-btn", Static).render())
+
+        await pilot.click("#tp-clear-both")
+        assert app._t3_plan_thread_id == ""
+        assert app._t3_exec_thread_id == ""
+        assert "Threads: new" in str(app.query_one("#threads-picker-btn", Static).render())
+
+
+@pytest.mark.asyncio
+async def test_thread_creation_passes_medium_thought_level_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+
+    from machina.config import detect_repo_config, save_config
+    from machina.planning_docs import create_planning_session
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_provider = "antigravity"
+    cfg.defaults.t3_model = "gemini-helium"
+    save_config(tmp_path, cfg)
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/bin/t3" if name == "t3" else None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"threadId": f"t-{len(calls)}"}), stderr=""
+        )
+
+    monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
+    monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        # 1. Planning thread creation passes thought_level=medium
+        session = create_planning_session(
+            tmp_path, profile=RunProfile.FEATURE, intent="Test medium thinking"
+        )
+        await app._launch_planning_agent(session)
+        assert "thought_level=medium" in calls[0]
+
+        # 2. Execution/handoff thread creation passes thought_level=medium
+        await app._show_handoff(RunProfile.FEATURE, "Exec with medium thinking")
+        app.query_one("#ho-thread", Input).value = "new"
+        await app._handle_handoff_action("ho-send-t3", title_override="[run] Exec test")
+        assert "thought_level=medium" in calls[1]
+
+

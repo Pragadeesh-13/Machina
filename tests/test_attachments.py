@@ -40,22 +40,23 @@ def test_normalize_image_path_variants(tmp_path: Path, monkeypatch: pytest.Monke
     assert normalize_image_path('""') == ""
     assert normalize_image_path("''") == ""
 
-    assert normalize_image_path("  '/tmp/a b.png'  ") == "/tmp/a b.png"
-    assert normalize_image_path('  "/tmp/a b.jpg"  ') == "/tmp/a b.jpg"
-    assert normalize_image_path(r"/tmp/my\ photo\ \(1\).png") == "/tmp/my photo (1).png"
-    assert normalize_image_path(r"/tmp/it\'s\ \"fine\".webp") == '/tmp/it\'s "fine".webp'
+    assert normalize_image_path("  '/tmp/a b.png'  ") == str(Path("/tmp/a b.png"))
+    assert normalize_image_path('  "/tmp/a b.jpg"  ') == str(Path("/tmp/a b.jpg"))
+    assert normalize_image_path(r"/tmp/my\ photo\ \(1\).png") == str(Path("/tmp/my photo (1).png"))
+    assert normalize_image_path(r"/tmp/it\'s\ \"fine\".webp") == str(Path('/tmp/it\'s "fine".webp'))
 
     uri = f"file://{quote('/tmp/my photo 1.png')}"
-    assert normalize_image_path(uri) == "/tmp/my photo 1.png"
+    assert normalize_image_path(uri) == str(Path("/tmp/my photo 1.png"))
 
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     assert normalize_image_path("~/shot.png") == str(fake_home / "shot.png")
 
     rel = normalize_image_path("sub/pic.png", base_dir=tmp_path)
     assert rel == str((tmp_path / "sub" / "pic.png").resolve())
-    assert normalize_image_path("sub/pic.png") == "sub/pic.png"
+    assert normalize_image_path("sub/pic.png") == str(Path("sub/pic.png"))
 
 
 def test_is_probably_image_path() -> None:
@@ -93,6 +94,7 @@ def test_validate_image_path_accepts_valid_variants(
     assert validate_image_path(str(upper)) == upper.resolve()
     # Tilde-prefixed
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert validate_image_path("~/my photo (1).png") == expected
 
 
@@ -122,12 +124,15 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
     for p in (p1, p2, p3, spaced):
         p.write_bytes(b"img")
 
-    symlink = tmp_path / "first_link.png"
-    symlink.symlink_to(p1)
-
     items = dedupe_attachments([], p1)
     items = dedupe_attachments(items, p1)
-    items = dedupe_attachments(items, symlink)
+    symlink = tmp_path / "first_link.png"
+    try:
+        symlink.symlink_to(p1)
+    except OSError:
+        pass
+    else:
+        items = dedupe_attachments(items, symlink)
     items = dedupe_attachments(items, p2)
     items = dedupe_attachments(items, p3)
     items = dedupe_attachments(items, spaced)
@@ -155,6 +160,7 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
 
     # Remove by tilde-prefixed path
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert remove_attachment(items, "~/second.jpg") == [
         p1.resolve(),
         p3.resolve(),
@@ -173,7 +179,8 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
         p2.resolve(),
         spaced.resolve(),
     ]
-    assert remove_attachment(items, str(symlink)) == [p2.resolve(), p3.resolve(), spaced.resolve()]
+    if symlink.exists():
+        assert remove_attachment(items, str(symlink)) == [p2.resolve(), p3.resolve(), spaced.resolve()]
 
     # Remove by resolved path
     after_path = remove_attachment(items, str(p3.resolve()))

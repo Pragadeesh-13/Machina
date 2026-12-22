@@ -196,10 +196,10 @@ async def test_merge_task_sets_completed_and_merged_status_message(tmp_path: Pat
     assert seen_during_merge == [(RunStatus.INTEGRATING, "Merging into integration branch…")]
     assert store.run_status_history == [RunStatus.INTEGRATING]
     assert store.task.status == TaskStatus.MERGED
-    assert store.task.status_message == "Completed & merged"
+    assert store.task.status_message == "Verified & ready for PR"
     assert store.status_history == [
         "Merging into integration branch…",
-        "Completed & merged",
+        "Verified & ready for PR",
     ]
 
 

@@ -176,6 +176,8 @@ _KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset(
         "/doctor",
         "/init",
         "/model",
+        "/threads",
+        "/thread",
     }
 )
 
@@ -366,7 +368,8 @@ class MachinaTUI(App[None]):
         margin: 0 0 1 0;
     }
 
-    #handoff-models {
+    #handoff-models,
+    #handoff-thread {
         height: 1;
         margin: 0 0 1 0;
         align: left middle;
@@ -627,6 +630,7 @@ class MachinaTUI(App[None]):
         ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/model", "Pick or set T3 Code model (/model [<provider> <model>|clear])", False),
+        ("/threads", "Manage reusable plan & exec T3 threads (/threads [plan|exec <id|new|clear>|clear])", False),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
         ("/start-postgres", "Start Postgres via Docker Compose & init schema", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
@@ -686,6 +690,8 @@ class MachinaTUI(App[None]):
         self._review_t3_thread_id: str | None = None
         self._t3_provider: str = ""
         self._t3_model: str = ""
+        self._t3_plan_thread_id: str = ""
+        self._t3_exec_thread_id: str = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -735,6 +741,15 @@ class MachinaTUI(App[None]):
                         classes="ho-input",
                         select_on_focus=False,
                     )
+                with Horizontal(id="handoff-thread"):
+                    yield Static("Thread:", classes="ho-field-label")
+                    yield Input(
+                        value=os.environ.get("MACHINA_T3_EXEC_THREAD_ID", ""),
+                        placeholder="saved id, custom id, or 'new' for fresh thread",
+                        id="ho-thread",
+                        classes="ho-input",
+                        select_on_focus=False,
+                    )
                 with Horizontal(id="handoff-actions"):
                     yield Static("Send to T3 Code", id="ho-send-t3", classes="action-btn -approve")
                     yield Static("Copy", id="ho-copy", classes="action-btn -neutral")
@@ -777,7 +792,9 @@ class MachinaTUI(App[None]):
         self.query_one("#stream").can_focus = False
         self.query_one("#sidebar").can_focus = False
         self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
+        self._t3_plan_thread_id, self._t3_exec_thread_id = self._resolve_initial_t3_threads()
         self._sync_model_widgets()
+        self._sync_thread_widgets()
         self._update_responsive_logo()
         self._focus_prompt()
         await self._refresh_state()
@@ -808,6 +825,82 @@ class MachinaTUI(App[None]):
             cfg_prov = ""
             cfg_model = ""
         return (env_prov or cfg_prov, env_model or cfg_model)
+
+    def _resolve_initial_t3_threads(self) -> tuple[str, str]:
+        env_plan = os.environ.get("MACHINA_T3_PLAN_THREAD_ID", "").strip()
+        env_exec = os.environ.get("MACHINA_T3_EXEC_THREAD_ID", "").strip()
+        cfg_plan = ""
+        cfg_exec = ""
+        try:
+            cfg = load_config(self.repo_path)
+            cfg_plan = (cfg.defaults.t3_plan_thread_id or "").strip()
+            cfg_exec = (cfg.defaults.t3_exec_thread_id or "").strip()
+        except Exception:  # noqa: BLE001
+            cfg_plan = ""
+            cfg_exec = ""
+        return (env_plan or cfg_plan, env_exec or cfg_exec)
+
+    def _sync_thread_widgets(self) -> None:
+        with contextlib.suppress(Exception):
+            self.query_one("#ho-thread", Input).value = self._t3_exec_thread_id
+
+    def _persist_t3_thread(self, role: str, thread_id: str | None) -> bool:
+        clean = (thread_id or "").strip() or None
+        if clean and clean.lower() in ("new", "fresh", "clear", "reset"):
+            clean = None
+        if role == "plan":
+            self._t3_plan_thread_id = clean or ""
+        else:
+            self._t3_exec_thread_id = clean or ""
+            self._sync_thread_widgets()
+        try:
+            try:
+                cfg = load_config(self.repo_path)
+            except FileNotFoundError:
+                cfg = detect_repo_config(self.repo_path)
+            if role == "plan":
+                cfg.defaults.t3_plan_thread_id = clean
+            else:
+                cfg.defaults.t3_exec_thread_id = clean
+            save_config(self.repo_path, cfg)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _apply_t3_thread(self, role: str, thread_id: str | None) -> None:
+        clean = (thread_id or "").strip() or None
+        if clean and clean.lower() in ("new", "fresh", "clear", "reset"):
+            clean = None
+        saved = self._persist_t3_thread(role, clean)
+        label = "Planning" if role == "plan" else "Execution"
+        if clean:
+            suffix = " (saved)" if saved else ""
+            self._show(
+                Text(f"✓ {label} thread set to {clean}{suffix}", style="#a6e3a1")
+            )
+        else:
+            self._show(
+                Text(f"✓ {label} thread cleared — next run starts a fresh thread.", style="#a6e3a1")
+            )
+
+    def _format_threads_status(self) -> Text:
+        txt = Text()
+        txt.append("Reusable T3 Code threads\n", style="bold #c4b5fd")
+        txt.append("  plan : ", style="#71717a")
+        txt.append(
+            self._t3_plan_thread_id or "(none — next plan starts fresh)",
+            style="#f4f4f5" if self._t3_plan_thread_id else "#71717a",
+        )
+        txt.append("\n  exec : ", style="#71717a")
+        txt.append(
+            self._t3_exec_thread_id or "(none — next run starts fresh)",
+            style="#f4f4f5" if self._t3_exec_thread_id else "#71717a",
+        )
+        txt.append(
+            "\n\nUsage: /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
+            style="#71717a",
+        )
+        return txt
 
     def _model_picker_label(self) -> str:
         if self._t3_model:
@@ -1021,7 +1114,7 @@ class MachinaTUI(App[None]):
         box = self.query_one("#handoff-box", Vertical)
         if not box.display:
             return None
-        for iid in ("#ho-provider", "#ho-model"):
+        for iid in ("#ho-provider", "#ho-model", "#ho-thread"):
             inp = self.query_one(iid, Input)
             if inp.region.contains(int(event.screen_x), int(event.screen_y)):
                 return inp
@@ -1299,7 +1392,7 @@ class MachinaTUI(App[None]):
             self._set_guided_profile(None if self._selected_profile == prof else prof)
             return
         if wid is not None and wid.startswith("ho-"):
-            if wid in ("ho-provider", "ho-model"):
+            if wid in ("ho-provider", "ho-model", "ho-thread"):
                 return
             await self._handle_handoff_action(wid)
             return
@@ -3712,6 +3805,7 @@ class MachinaTUI(App[None]):
             f"Ready prompt · {profile.value} · {self.repo_path.name}"
         )
         self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
+        self.query_one("#ho-thread", Input).value = self._t3_exec_thread_id
         self.query_one("#handoff-box", Vertical).display = True
 
     def _hide_handoff(self) -> None:
@@ -3749,6 +3843,10 @@ class MachinaTUI(App[None]):
         if widget_id == "ho-send-t3":
             prov = self.query_one("#ho-provider", Input).value.strip()
             model = self.query_one("#ho-model", Input).value.strip()
+            thread_raw = self.query_one("#ho-thread", Input).value.strip()
+            existing_thread_id: str | None = (
+                None if thread_raw.lower() in ("", "new", "fresh") else thread_raw
+            )
             repo = repo_override or str(self.repo_path)
             title = title_override or f"[{profile.value}] {intent[:48]}"
 
@@ -3806,6 +3904,8 @@ class MachinaTUI(App[None]):
             self._show(sending)
 
             try:
+                reused_thread = False
+                fell_back_thread = False
                 if self._injected_t3_launcher is not None:
                     thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
                 else:
@@ -3814,6 +3914,7 @@ class MachinaTUI(App[None]):
                         repo_path=repo,
                         title=title,
                         prompt_text=prompt_text,
+                        existing_thread_id=existing_thread_id,
                         provider=prov,
                         model=model,
                         timeout=30,
@@ -3821,13 +3922,23 @@ class MachinaTUI(App[None]):
                         run_fn=subprocess.run,
                     )
                     thread_id = result.thread_id
+                    reused_thread = result.reused
+                    fell_back_thread = result.fell_back
+
+                if thread_id:
+                    self._persist_t3_thread("exec", str(thread_id))
 
                 self._hide_handoff()
                 ok = Text()
                 ok.append("✓ ", style="#a6e3a1")
-                ok.append("Started in T3 Code", style="bold #f4f4f5")
+                if reused_thread:
+                    ok.append("Reused T3 Code thread", style="bold #f4f4f5")
+                else:
+                    ok.append("Started in T3 Code", style="bold #f4f4f5")
                 if thread_id:
                     ok.append(f" ({thread_id})", style=_BRAND_PURPLE)
+                if fell_back_thread:
+                    ok.append(" (previous thread unavailable — started fresh)", style="#71717a")
                 ok.append("\n  Live progress will appear under ONGOING automatically.", style="#71717a")
                 self._show(ok)
             except Exception as exc:  # noqa: BLE001
@@ -3863,6 +3974,7 @@ class MachinaTUI(App[None]):
                 if self._review_draft_id in (None, session.draft_id)
                 else None
             )
+            or (self._t3_plan_thread_id or None)
         )
         try:
             if self._injected_t3_launcher is not None:
@@ -3894,6 +4006,7 @@ class MachinaTUI(App[None]):
                 resolved_id = str(thread_id)
                 self._review_t3_thread_id = resolved_id
                 session.t3_thread_id = resolved_id
+                self._persist_t3_thread("plan", resolved_id)
                 latest = load_planning_session(session_repo, session.draft_id) or session
                 latest.t3_thread_id = resolved_id
                 save_planning_session(session_repo, latest)
@@ -4010,7 +4123,7 @@ class MachinaTUI(App[None]):
             self.query_one("#guided-bar", Horizontal).display = True
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id in ("ho-provider", "ho-model"):
+        if event.input.id in ("ho-provider", "ho-model", "ho-thread"):
             await self._handle_handoff_action("ho-send-t3")
             return
         raw = event.value.strip()
@@ -4259,6 +4372,45 @@ class MachinaTUI(App[None]):
             self._show(
                 Text(
                     "Usage: /model  |  /model <provider> <model>  |  /model clear",
+                    style="#f38ba8",
+                )
+            )
+            return
+
+        if cmd in ("/threads", "/thread"):
+            if not args:
+                self._show(self._format_threads_status())
+                return
+            sub = args[0].lower()
+            if sub in ("clear", "reset"):
+                self._persist_t3_thread("plan", None)
+                self._persist_t3_thread("exec", None)
+                self._show(
+                    Text(
+                        "✓ Cleared saved plan and exec threads — next runs start fresh.",
+                        style="#a6e3a1",
+                    )
+                )
+                return
+            if sub in ("plan", "exec"):
+                if len(args) == 1:
+                    current = (
+                        self._t3_plan_thread_id if sub == "plan" else self._t3_exec_thread_id
+                    )
+                    label = "Planning" if sub == "plan" else "Execution"
+                    self._show(
+                        Text(
+                            f"{label} thread: {current or '(none — next run starts fresh)'}",
+                            style=_BRAND_PURPLE if current else "#71717a",
+                        )
+                    )
+                    return
+                target = " ".join(args[1:]).strip()
+                self._apply_t3_thread(sub, target)
+                return
+            self._show(
+                Text(
+                    "Usage: /threads  |  /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
                     style="#f38ba8",
                 )
             )

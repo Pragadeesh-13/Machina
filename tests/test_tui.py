@@ -495,6 +495,7 @@ async def test_tui_attach_controls_removed_and_inline_paste(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from unittest.mock import patch
+
     from textual import events
 
     img1 = tmp_path / "mockup.png"

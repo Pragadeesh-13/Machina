@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
+from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
@@ -174,7 +174,7 @@ def save_clipboard_image(temp_dir: Path | None = None) -> Path | None:
             if first.exists() and first.is_file() and first.suffix.lower() in IMAGE_EXTENSIONS:
                 return first.resolve()
             return None
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
     # 2. Platform CLI fallbacks.

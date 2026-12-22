@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -127,3 +131,103 @@ def format_intent_with_attachments(intent: str, attachments: Sequence[Path | str
         return base
     lines = "\n".join(f"- {path}" for path in attachments)
     return f"{base}\n\nAttached images:\n{lines}"
+
+
+def save_clipboard_image(temp_dir: Path | None = None) -> Path | None:
+    """Save raw clipboard image data to a temporary PNG file and return its path.
+
+    Best-effort cross-platform helper: tries Pillow's ImageGrab first if available,
+    then falls back to platform clipboard utilities (PowerShell on Windows,
+    pngpaste on macOS, wl-paste/xclip on Linux). Returns None when no image is
+    present on the clipboard or extraction is unavailable.
+    """
+    target_dir = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(prefix="machina-paste-", suffix=".png", dir=str(target_dir))
+    tmp_path = Path(raw_tmp)
+
+    def _cleanup() -> None:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    try:
+        import os
+
+        os.close(fd)
+    except OSError:
+        pass
+
+    # 1. Try Pillow ImageGrab if installed (supports Windows/macOS/some Linux setups).
+    try:
+        from PIL import Image, ImageGrab  # type: ignore[import-not-found]
+
+        grabbed = ImageGrab.grabclipboard()
+        if isinstance(grabbed, Image.Image):
+            grabbed.save(tmp_path, format="PNG")
+            if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                return tmp_path.resolve()
+        elif isinstance(grabbed, list) and grabbed:
+            _cleanup()
+            first = Path(str(grabbed[0]))
+            if first.exists() and first.is_file() and first.suffix.lower() in IMAGE_EXTENSIONS:
+                return first.resolve()
+            return None
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+    # 2. Platform CLI fallbacks.
+    try:
+        if sys.platform == "win32":
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "Add-Type -AssemblyName System.Drawing; "
+                "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+                f"if ($null -ne $img) {{ $img.Save('{str(tmp_path).replace(chr(39), chr(39)*2)}', "
+                "[System.Drawing.Imaging.ImageFormat]::Png); exit 0 }}; exit 1"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                return tmp_path.resolve()
+        elif sys.platform == "darwin":
+            if shutil.which("pngpaste"):
+                proc = subprocess.run(
+                    ["pngpaste", str(tmp_path)],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                    return tmp_path.resolve()
+        else:
+            if shutil.which("wl-paste"):
+                proc = subprocess.run(
+                    ["wl-paste", "--no-newline", "--type", "image/png"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    tmp_path.write_bytes(proc.stdout)
+                    return tmp_path.resolve()
+            if shutil.which("xclip"):
+                proc = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    tmp_path.write_bytes(proc.stdout)
+                    return tmp_path.resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    _cleanup()
+    return None

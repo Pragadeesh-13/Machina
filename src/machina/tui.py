@@ -413,13 +413,6 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
-    #guided-label {
-        width: auto;
-        height: 1;
-        color: #71717a;
-        margin: 0 1 0 0;
-    }
-
     .profile-chip {
         width: auto;
         height: 1;
@@ -851,13 +844,12 @@ class MachinaTUI(App[None]):
                     yield Static("Clear both", id="tp-clear-both", classes="action-btn -danger")
                     yield Static("Close", id="tp-close", classes="action-btn -neutral")
             with Horizontal(id="guided-bar"):
-                yield Static("New run:", id="guided-label")
                 yield Static("Feature", id="prof-feature", classes="profile-chip")
                 yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
                 yield Static("Optimize", id="prof-optimize", classes="profile-chip")
                 yield Static("Model: pick…", id="model-picker-btn", classes="model-chip")
                 yield Static("Think: medium", id="thought-picker-btn", classes="model-chip")
-                yield Static("Threads", id="threads-picker-btn", classes="model-chip")
+                yield Static("Threads: new", id="threads-picker-btn", classes="model-chip")
                 yield Static("", id="guided-hint")
             with Horizontal(id="attachments-bar"):
                 pass

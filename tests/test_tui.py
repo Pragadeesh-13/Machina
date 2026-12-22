@@ -321,7 +321,7 @@ async def test_tui_logo_is_responsive_across_widths() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
+async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Path) -> None:
     store = InMemoryStore()
     store.runs["run-a"] = RunRecord(
         id="run-a",
@@ -344,7 +344,7 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
     store.tasks["run-a"] = {}
     store.tasks["run-b"] = {}
 
-    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
         # Switch off the initial New Run view to inspect run-a
@@ -371,7 +371,8 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         await pilot.pause()
         assert app.active_run_id == "run-b"
         assert app.query_one("#act-approve").display is False
-        assert app.query_one("#act-create-pr").display is True
+        assert app.query_one("#act-merge-pr").display is False
+        assert app.query_one("#action-bar").display is False
 
         # 3. Slash autocomplete menu opens on '/', navigates with arrows, escapes cleanly
         await pilot.click("#prompt-box")
@@ -435,7 +436,9 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         await pilot.pause()
         assert app._review_active is False
         assert app.query_one("#handoff-box").display is True
-        assert "machina_submit_plan" in str(app.query_one("#handoff-prompt", Static).render())
+        ho_txt = str(app.query_one("#handoff-prompt", Static).render())
+        assert "Do NOT re-plan from scratch" in ho_txt
+        assert "machina_claim_task" in ho_txt
 
         app._injected_t3_launcher = _fake_t3
         await pilot.click("#ho-send-t3")
@@ -468,9 +471,9 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         assert "machina_claim_task" in launched[1][2]
         assert "run-b" in launched[1][2]
 
-        # 6. Stop & Clear removes the active ongoing run and switches away
-        assert app.query_one("#act-stop-clear").display is True
-        await pilot.click("#act-stop-clear")
+        # 6. Stop & Clear button removed from UI; /stop still removes the active ongoing run
+        assert not app.query("#act-stop-clear")
+        await app._handle_slash_command("/stop")
         await pilot.pause()
         assert "run-b" not in store.runs
         assert "Stopped & cleared Beta fix" in str(app.query_one("#command-log", Static).render())
@@ -3584,6 +3587,7 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
             "thought-picker-box",
             "threads-picker-btn",
             "threads-picker-box",
+            "demo-video-btn",
         ]
 
         # SYSTEM no longer duplicates Model / Think / Plan / Exec
@@ -3835,7 +3839,7 @@ async def test_tui_fast_mode_sidebar_icon_compact_timeline_and_mark_done(tmp_pat
         assert "100%" in board_done
         assert "Ran fast burst" in board_done
         assert "Completed" in board_done
-        assert app.query_one("#act-create-pr", Static).display is True
+        assert app.query_one("#act-merge-pr", Static).display is False
         assert app.query_one("#act-mark-done", Static).display is False
 
 
@@ -4047,9 +4051,25 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> N
         await app._refresh_state(force=True)
         await pilot.pause()
 
-        # Ongoing fast run shows Stop Turn + Mark Run Done + Stop & Clear
-        assert app.query_one("#act-stop-turn", Static).display is True
+        # Ongoing fast run flips #prompt-send into stop icon (■) + shows Mark Run Done
+        send_btn = app.query_one("#prompt-send", Static)
+        assert send_btn.has_class("-stop")
+        assert "■" in str(send_btn.render())
+        assert not app.query("#act-stop-turn")
         assert app.query_one("#act-mark-done", Static).display is True
+
+        # Opening New Run immediately resets #prompt-send back to ▶ (never stuck on ■)
+        app._open_new_run_page()
+        await pilot.pause()
+        assert not send_btn.has_class("-stop")
+        assert "▶" in str(send_btn.render())
+
+        # Return to the ongoing run and verify Diff tab
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert send_btn.has_class("-stop")
 
         # Switch to Diff tab and verify inline diff output
         app.action_set_tab("diff")
@@ -4061,10 +4081,10 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> N
         assert "-x = 1" in diff_txt
         assert "+x = 2" in diff_txt
 
-        # Clicking Stop Turn keeps the run & Conversation history (does not delete)
+        # Clicking ■ stop icon in #prompt-box keeps the run & Conversation history (does not delete)
         app.action_set_tab("overview")
         await pilot.pause()
-        await pilot.click("#act-stop-turn")
+        await pilot.click("#prompt-send")
         await pilot.pause()
 
         assert len(app.runs) == 1
@@ -4072,16 +4092,47 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> N
         assert app.runs[0].baseline_metrics.get("status_message") == "Turn stopped — ready to steer"
         assert len(app.runs[0].baseline_metrics.get("turns") or []) == 1
 
-        # Completed run without PR URL shows Create PR; once pr_url is set, shows Merge PR
-        assert app.query_one("#act-create-pr", Static).display is True
+        # Completed run without PR URL hides Merge PR; once pr_url is set, shows Merge PR in #tab-row
+        assert not app.query("#act-create-pr")
         assert app.query_one("#act-merge-pr", Static).display is False
+        assert app.query_one("#action-bar").display is False
 
         await store.set_run_pr_url(run.id, "https://github.com/org/repo/pull/99")
         await app._refresh_state(force=True)
         await pilot.pause()
 
-        assert app.query_one("#act-create-pr", Static).display is False
         assert app.query_one("#act-merge-pr", Static).display is True
+        assert app.query_one("#action-bar").display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: Path) -> None:
+    """PR Video toggle persists demo.enabled in config.yaml and updates Fast Mode prompt."""
+    from machina.config import detect_repo_config, load_config, save_config
+
+    save_config(tmp_path, detect_repo_config(tmp_path))
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        btn = app.query_one("#demo-video-btn", Static)
+        assert app._demo_video_enabled is True
+        assert "PR Video: ON" in str(btn.render())
+        assert "VHS demo" in app._build_fast_prompt(RunProfile.FEATURE, "demo change")
+
+        await pilot.click("#demo-video-btn")
+        await pilot.pause()
+        assert app._demo_video_enabled is False
+        assert "PR Video: OFF" in str(btn.render())
+        assert load_config(tmp_path).demo.enabled is False
+        assert "skip recording a PR demo video" in app._build_fast_prompt(
+            RunProfile.FEATURE, "demo change"
+        )
+
+        await pilot.click("#demo-video-btn")
+        await pilot.pause()
+        assert app._demo_video_enabled is True
+        assert load_config(tmp_path).demo.enabled is True
 
 
 

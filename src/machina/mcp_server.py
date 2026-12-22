@@ -32,6 +32,7 @@ async def machina_submit_plan(
     tasks: list[dict[str, Any]],
     holdouts: dict[str, str],
     run_id: str | None = None,
+    pre_approved: bool = False,
 ) -> dict[str, Any]:
     """Create a Machina run, persist artifacts & hidden holdouts outside worktrees, and run DoR."""
     parsed_profile = RunProfile(profile)
@@ -61,6 +62,7 @@ async def machina_submit_plan(
             holdouts=holdouts,
             run_id=run_id,
             run_dor=True,
+            pre_approved=pre_approved,
         )
 
     return await _with_engine(_run)
@@ -148,6 +150,7 @@ async def machina_complete_fast_run(
     summary: str,
     status: str = "completed",
     files_changed: list[str] | None = None,
+    pr_url: str | None = None,
 ) -> dict[str, Any]:
     """Mark a Fast Mode burst completed (or failed/aborted) and send its summary to Machina TUI."""
 
@@ -157,6 +160,7 @@ async def machina_complete_fast_run(
             summary,
             status=status,
             files_changed=files_changed,
+            pr_url=pr_url,
         )
 
     return await _with_engine(_run)

@@ -492,6 +492,10 @@ def complete_fast(
         list[str] | None,
         typer.Option("--file", "-f", help="Changed file path (repeatable)."),
     ] = None,
+    pr_url: Annotated[
+        str | None,
+        typer.Option("--pr-url", help="Auto-created GitHub Pull Request URL for this fast burst."),
+    ] = None,
 ) -> None:
     """Mark a Fast Mode burst completed and send its summary to the Machina TUI."""
     resolved_summary = sys.stdin.read().strip() if summary.strip() == "-" else summary
@@ -505,6 +509,7 @@ def complete_fast(
                 resolved_summary,
                 status=run_status,
                 files_changed=files_changed,
+                pr_url=pr_url,
             )
 
     try:

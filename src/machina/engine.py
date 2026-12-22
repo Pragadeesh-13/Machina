@@ -71,6 +71,7 @@ class MachinaEngine:
         run_id: str | None = None,
         title: str | None = None,
         run_dor: bool = True,
+        pre_approved: bool = False,
     ) -> dict[str, Any]:
         """Create a run, persist `.machina/runs/<id>/` artifacts + holdouts, and run DoR."""
         repo_path = repo_path.resolve()
@@ -152,6 +153,10 @@ class MachinaEngine:
         if run_dor:
             dor_state = await self.run_dor(rid)
             result.update(dor_state)
+            if pre_approved and dor_state.get("dor_passed"):
+                approved_state = await self.approve_run(rid, approved=True)
+                result.update(approved_state)
+                result["awaiting_approval"] = False
         return result
 
     async def run_dor(self, run_id: str) -> dict[str, Any]:
@@ -430,7 +435,7 @@ class MachinaEngine:
             run_id,
             task_id,
             status=TaskStatus.MERGED,
-            status_message="Completed & merged",
+            status_message="Verified & ready for PR",
         )
         await self.store.append_event(
             run_id,
@@ -462,6 +467,7 @@ class MachinaEngine:
         *,
         status: str = "completed",
         files_changed: list[str] | None = None,
+        pr_url: str | None = None,
     ) -> dict[str, Any]:
         """Complete a Fast Mode burst and persist its agent summary for the Machina TUI."""
         run = await self.store.get_run(run_id)
@@ -509,6 +515,9 @@ class MachinaEngine:
             metrics["turns"] = turns[-30:]
 
         await self.store.update_run_metrics(run_id, metrics)
+        clean_pr_url = (pr_url or "").strip() or None
+        if clean_pr_url:
+            await self.store.set_run_pr_url(run_id, clean_pr_url)
         await self.store.update_run_status(run_id, target_status)
         await self.store.append_event(
             run_id,
@@ -517,12 +526,14 @@ class MachinaEngine:
                 "status": target_status.value,
                 "summary": clean_summary[:300],
                 "files_changed": clean_files[:15],
+                "pr_url": clean_pr_url,
             },
         )
         return {
             "run_id": run_id,
             "status": target_status.value,
             "summary": clean_summary,
+            "pr_url": clean_pr_url,
             "files_changed": clean_files,
         }
 

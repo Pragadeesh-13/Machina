@@ -411,6 +411,18 @@ class MachinaTUI(App[None]):
         align: right middle;
     }
 
+    #tab-row-actions {
+        width: auto;
+        height: 1;
+        align: right middle;
+    }
+
+    #act-merge-pr {
+        margin: 0 0 0 1;
+        padding: 0 1;
+        display: none;
+    }
+
     #tab-bar {
         width: 1fr;
         height: 1;
@@ -901,6 +913,14 @@ class MachinaTUI(App[None]):
     #prompt-send:hover {
         color: #c4b5fd;
     }
+
+    #prompt-send.-stop {
+        color: #f38ba8;
+    }
+
+    #prompt-send.-stop:hover {
+        color: #fda4af;
+    }
     """
 
     BINDINGS: ClassVar[list[Binding]] = [
@@ -1013,6 +1033,7 @@ class MachinaTUI(App[None]):
         self._t3_thought_level: str = _DEFAULT_T3_THOUGHT_LEVEL
         self._t3_plan_thread_id: str = ""
         self._t3_exec_thread_id: str = ""
+        self._demo_video_enabled: bool = True
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -1021,13 +1042,16 @@ class MachinaTUI(App[None]):
                     yield Static(_render_logo(), id="logo")
                     with Horizontal(id="top-actions", classes="btn-group"):
                         yield Static("◫ Open", id="top-sidebar-btn", classes="top-util-btn")
-                with Horizontal(id="tab-row"), Horizontal(id="tab-bar"):
-                    yield Static("Overview", id="tab-overview", classes="tab-item -active")
-                    yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
-                    yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
-                    yield Static("Events", id="tab-events", classes="tab-item")
-                    yield Static("Diff", id="tab-diff", classes="tab-item")
-                    yield Static("Report", id="tab-report", classes="tab-item")
+                with Horizontal(id="tab-row"):
+                    with Horizontal(id="tab-bar"):
+                        yield Static("Overview", id="tab-overview", classes="tab-item -active")
+                        yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
+                        yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
+                        yield Static("Events", id="tab-events", classes="tab-item")
+                        yield Static("Diff", id="tab-diff", classes="tab-item")
+                        yield Static("Report", id="tab-report", classes="tab-item")
+                    with Horizontal(id="tab-row-actions", classes="btn-group"):
+                        yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
                 yield Static("", id="live-board")
                 with Horizontal(id="action-bar"):
                     yield Static("", id="action-label")
@@ -1039,11 +1063,7 @@ class MachinaTUI(App[None]):
                     )
                     yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
                     yield Static("Abort", id="act-abort", classes="action-btn -danger")
-                    yield Static("⏹ Stop Turn", id="act-stop-turn", classes="action-btn -neutral")
                     yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
-                    yield Static("Create PR", id="act-create-pr", classes="action-btn -approve")
-                    yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
-                    yield Static("Stop & Clear", id="act-stop-clear", classes="action-btn -danger")
                     yield Static(
                         "Propose Change", id="act-propose-change", classes="action-btn -neutral"
                     )
@@ -1173,6 +1193,7 @@ class MachinaTUI(App[None]):
                     with Horizontal(id="tp-footer-actions", classes="tp-actions"):
                         yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
                         yield Static("Close", id="tp-close", classes="action-btn -neutral")
+                yield Static("● Video: ON", id="demo-video-btn", classes="sb-chip")
             yield Static("", id="agent-thread-status")
             yield Static(
                 "tab tabs · ^n run · ^b hide\n^l clear · ^c quit",
@@ -1185,9 +1206,11 @@ class MachinaTUI(App[None]):
         self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
         self._t3_thought_level = self._resolve_initial_t3_thought_level()
         self._t3_plan_thread_id, self._t3_exec_thread_id = self._resolve_initial_t3_threads()
+        self._demo_video_enabled = self._resolve_initial_demo_video()
         self._sync_model_widgets()
         self._sync_thought_widgets()
         self._sync_thread_widgets()
+        self._sync_demo_video_widget()
         self._sync_guided_bar()
         self._sync_sidebar_toggle_btn()
         self._update_agent_thread_status()
@@ -1221,6 +1244,51 @@ class MachinaTUI(App[None]):
             cfg_prov = ""
             cfg_model = ""
         return (env_prov or cfg_prov, env_model or cfg_model)
+
+    def _resolve_initial_demo_video(self) -> bool:
+        try:
+            return bool(load_config(self.repo_path).demo.enabled)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _sync_demo_video_widget(self) -> None:
+        with contextlib.suppress(Exception):
+            btn = self.query_one("#demo-video-btn", Static)
+            txt = Text()
+            if self._demo_video_enabled:
+                txt.append("● ", style="#a6e3a1")
+                txt.append("PR Video: ON", style="#a6e3a1")
+            else:
+                txt.append("○ ", style="#71717a")
+                txt.append("PR Video: OFF", style="#71717a")
+            btn.update(txt)
+
+    def _toggle_demo_video(self) -> None:
+        self._demo_video_enabled = not self._demo_video_enabled
+        self._sync_demo_video_widget()
+        state_label = "ON" if self._demo_video_enabled else "OFF"
+        try:
+            try:
+                cfg = load_config(self.repo_path)
+            except FileNotFoundError:
+                cfg = detect_repo_config(self.repo_path)
+            cfg.demo.enabled = self._demo_video_enabled
+            save_config(self.repo_path, cfg)
+            self._show(
+                Text(
+                    f"✓ PR video recording {state_label} (saved)",
+                    style="#a6e3a1" if self._demo_video_enabled else "#a1a1aa",
+                ),
+                ttl=4.5,
+            )
+        except Exception:  # noqa: BLE001
+            self._show(
+                Text(
+                    f"✓ PR video recording {state_label}",
+                    style="#a6e3a1" if self._demo_video_enabled else "#a1a1aa",
+                ),
+                ttl=4.5,
+            )
 
     def _resolve_initial_t3_threads(self) -> tuple[str, str]:
         env_plan = os.environ.get("MACHINA_T3_PLAN_THREAD_ID", "").strip()
@@ -1702,11 +1770,27 @@ class MachinaTUI(App[None]):
 
     def _open_new_run_page(self) -> None:
         self._new_run_page = True
+        self._review_active = False
+        self._review_stage = "dor"
+        self._review_profile = None
+        self._review_intent = ""
+        self._review_run_id = None
+        self._review_dor = None
+        self._review_dod = None
+        self._review_proposing_change = False
+        self._review_draft_id = None
+        self._review_status = "ready_for_review"
+        self._review_via_agent = False
+        self._review_t3_thread_id = None
+        self._planning_in_progress = False
+        self._plan_started_at = None
+        self._pending_handoff_run_id = None
         self._hide_handoff()
         self._show("")
         self._sync_guided_bar()
-        self._update_sidebar()
-        self._render_live_board()
+        self._update_action_bar(None)
+        self._update_sidebar(force=True)
+        self._render_live_board(force=True)
         self._set_guided_profile(RunProfile.FEATURE)
         self._focus_prompt()
 
@@ -1920,9 +2004,6 @@ class MachinaTUI(App[None]):
             self._pending_handoff_fast = False
             await self._handle_handoff_action("ho-send-t3", repo_override=repo, title_override=title)
             return True
-        if widget_id == "act-stop-turn":
-            await self._stop_turn_only(active)
-            return True
         if widget_id == "act-mark-done":
             await self._complete_fast_run(active)
             return True
@@ -1978,6 +2059,17 @@ class MachinaTUI(App[None]):
             self._focus_prompt()
             return
         if wid == "prompt-send":
+            active = self._active_run()
+            if (
+                active is not None
+                and not self._new_run_page
+                and not self._review_active
+                and not self._is_completed_run(active)
+                and self.query_one("#prompt-send", Static).has_class("-stop")
+            ):
+                await self._stop_turn_only(active)
+                self._focus_prompt()
+                return
             prompt = self.query_one("#prompt-input", Input)
             await prompt.action_submit()
             self._focus_prompt()
@@ -2049,6 +2141,9 @@ class MachinaTUI(App[None]):
         if wid is not None and wid.startswith("thought-opt-"):
             level = wid.removeprefix("thought-opt-")
             self._apply_t3_thought_level(level)
+            return
+        if wid == "demo-video-btn":
+            self._toggle_demo_video()
             return
         if wid == "threads-picker-btn":
             self._toggle_threads_picker()
@@ -2462,9 +2557,15 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             widget = self.query_one("#agent-thread-status", Static)
             txt = Text()
+            ongoing, _ = self._partition_runs()
+            active_plan_run = next(
+                (r for r in ongoing if r.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)),
+                None,
+            )
             plan_running = bool(
                 self._planning_in_progress
                 or self._review_status in ("drafting", "revising")
+                or active_plan_run is not None
             )
             plan_id = (
                 (self._t3_plan_thread_id[:7] + "…")
@@ -2477,6 +2578,18 @@ class MachinaTUI(App[None]):
                 if self._plan_started_at is not None:
                     elapsed = time.monotonic() - self._plan_started_at
                     txt.append(f" {self._format_runtime_short(elapsed)}", style="#71717a")
+                elif active_plan_run is not None:
+                    anchor = active_plan_run.updated_at or active_plan_run.created_at
+                    if anchor is not None:
+                        now = (
+                            datetime.now(anchor.tzinfo)
+                            if anchor.tzinfo is not None
+                            else datetime.now()
+                        )
+                        txt.append(
+                            f" {self._format_runtime_short((now - anchor).total_seconds())}",
+                            style="#71717a",
+                        )
             else:
                 txt.append("● idle", style="#71717a")
                 txt.append(
@@ -2486,17 +2599,11 @@ class MachinaTUI(App[None]):
 
             txt.append("\n")
 
-            ongoing, _ = self._partition_runs()
             active_exec = next(
                 (
                     r
                     for r in ongoing
-                    if r.status
-                    in (
-                        RunStatus.RUNNING,
-                        RunStatus.INTEGRATING,
-                        RunStatus.DOR_PENDING,
-                    )
+                    if r.status in (RunStatus.RUNNING, RunStatus.INTEGRATING)
                 ),
                 None,
             )
@@ -2508,14 +2615,14 @@ class MachinaTUI(App[None]):
             txt.append("Exec ", style="#a1a1aa")
             if active_exec is not None:
                 txt.append("✦ running", style="#a6e3a1")
-                if active_exec.created_at is not None:
-                    created = active_exec.created_at
+                anchor = active_exec.updated_at or active_exec.created_at
+                if anchor is not None:
                     now = (
-                        datetime.now(created.tzinfo)
-                        if created.tzinfo is not None
+                        datetime.now(anchor.tzinfo)
+                        if anchor.tzinfo is not None
                         else datetime.now()
                     )
-                    elapsed_exec = (now - created).total_seconds()
+                    elapsed_exec = (now - anchor).total_seconds()
                     txt.append(f" {self._format_runtime_short(elapsed_exec)}", style="#71717a")
             else:
                 txt.append("● idle", style="#71717a")
@@ -2908,6 +3015,8 @@ class MachinaTUI(App[None]):
         )
 
     def _board_render_key(self) -> tuple[Any, ...]:
+        if self._pending_handoff is not None and self._pending_handoff_run_id is None:
+            return ("handoff_new_run", self._pending_handoff[0].value, self._pending_handoff[1])
         if self._review_active:
             return (
                 "review",
@@ -3027,10 +3136,24 @@ class MachinaTUI(App[None]):
             tab_bar.display = False
             self._action_context = ("", None)
             self.query_one("#action-bar", Horizontal).display = False
+            self.query_one("#act-merge-pr", Static).display = False
+            self._sync_prompt_send_btn(None)
             fresh = Text()
             fresh.append("New run\n", style="bold #f4f4f5")
             fresh.append(
                 "Pick Feature, Bugfix, or Optimize below, then describe what you want to build.",
+                style="#71717a",
+            )
+            board.update(fresh)
+            return
+        if self._pending_handoff is not None and self._pending_handoff_run_id is None:
+            tab_bar.display = False
+            self._update_action_bar(None)
+            self.query_one("#act-merge-pr", Static).display = False
+            fresh = Text()
+            fresh.append("Ready to launch\n", style="bold #f4f4f5")
+            fresh.append(
+                "Review the prompt below and click Send to T3 Code to start this run.",
                 style="#71717a",
             )
             board.update(fresh)
@@ -3246,7 +3369,22 @@ class MachinaTUI(App[None]):
         except Exception as exc:  # noqa: BLE001
             self._show(Text(f"✗ Merge PR failed: {exc}", style="#f38ba8"))
 
+    def _sync_prompt_send_btn(self, active: RunRecord | None) -> None:
+        """Show red ■ stop icon only when viewing an ongoing run; otherwise ▶."""
+        is_stop_active = bool(
+            active is not None
+            and not self._new_run_page
+            and not self._review_active
+            and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
+            and not self._is_completed_run(active)
+        )
+        with contextlib.suppress(Exception):
+            send_btn = self.query_one("#prompt-send", Static)
+            send_btn.set_class(is_stop_active, "-stop")
+            send_btn.update("■ " if is_stop_active else "▶ ")
+
     def _update_action_bar(self, active: RunRecord | None) -> None:
+        self._sync_prompt_send_btn(active)
         bar = self.query_one("#action-bar", Horizontal)
         label = self.query_one("#action-label", Static)
         btn_approve = self.query_one("#act-approve", Static)
@@ -3255,11 +3393,8 @@ class MachinaTUI(App[None]):
         btn_grant = self.query_one("#act-grant-retries", Static)
         btn_manual = self.query_one("#act-manual-fix", Static)
         btn_abort = self.query_one("#act-abort", Static)
-        btn_stop_turn = self.query_one("#act-stop-turn", Static)
         btn_mark_done = self.query_one("#act-mark-done", Static)
-        btn_create_pr = self.query_one("#act-create-pr", Static)
         btn_merge_pr = self.query_one("#act-merge-pr", Static)
-        btn_stop = self.query_one("#act-stop-clear", Static)
         btn_propose = self.query_one("#act-propose-change", Static)
         btn_confirm = self.query_one("#act-confirm-review", Static)
         btn_cancel = self.query_one("#act-cancel-review", Static)
@@ -3272,18 +3407,31 @@ class MachinaTUI(App[None]):
                 btn_grant,
                 btn_manual,
                 btn_abort,
-                btn_stop_turn,
                 btn_mark_done,
-                btn_create_pr,
-                btn_merge_pr,
-                btn_stop,
                 btn_propose,
                 btn_confirm,
                 btn_cancel,
             ):
                 b.display = False
 
+        # Merge PR lives in #tab-row as the sole PR action on completed runs with an open PR
+        pr_merged = bool((active.baseline_metrics or {}).get("pr_merged")) if active else False
+        btn_merge_pr.display = bool(
+            active is not None
+            and not self._new_run_page
+            and not self._review_active
+            and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
+            and active.status == RunStatus.COMPLETED
+            and active.pr_url
+            and not pr_merged
+        )
+
         if self._review_active:
+            if self._review_status != "ready_for_review":
+                self._action_context = ("review_loading", self._review_stage)
+                _hide_all()
+                bar.display = False
+                return
             new_ctx: tuple[str, str | None] = ("review", self._review_stage)
             self._action_context = new_ctx
             label.update("DoR review:" if self._review_stage == "dor" else "DoD review:")
@@ -3301,7 +3449,6 @@ class MachinaTUI(App[None]):
             return
 
         is_ongoing = not self._is_completed_run(active)
-        pr_merged = bool((active.baseline_metrics or {}).get("pr_merged"))
         escalated = next(
             (t for t in self.active_tasks if t.status == TaskStatus.ESCALATED),
             None,
@@ -3317,10 +3464,6 @@ class MachinaTUI(App[None]):
             new_ctx = ("ready", ",".join(t.id for t in ready_tasks))
         elif is_ongoing:
             new_ctx = ("ongoing", active.id)
-        elif active.status == RunStatus.COMPLETED and active.pr_url and not pr_merged:
-            new_ctx = ("pr_merge", active.pr_url)
-        elif active.status == RunStatus.COMPLETED and not active.pr_url and not pr_merged:
-            new_ctx = ("pr_create", active.id)
         else:
             new_ctx = ("", None)
 
@@ -3332,43 +3475,22 @@ class MachinaTUI(App[None]):
 
         if kind == "fast_ongoing":
             label.update("⚡ Fast burst:")
-            btn_stop_turn.display = True
             btn_mark_done.display = True
-            btn_stop.display = True
             bar.display = True
         elif kind == "approval":
             label.update("Action:")
             btn_approve.display = True
             btn_reject.display = True
-            btn_stop.display = True
             bar.display = True
         elif kind == "ready" and ref_id is not None:
             label.update(f"{ref_id} ready:")
             btn_run_t3.display = True
-            btn_stop_turn.display = True
-            btn_mark_done.display = True
-            btn_stop.display = True
             bar.display = True
         elif kind == "escalated" and ref_id is not None:
             label.update(f"{ref_id} escalated:")
             btn_grant.display = True
             btn_manual.display = True
             btn_abort.display = True
-            btn_stop.display = True
-            bar.display = True
-        elif kind == "ongoing":
-            label.update("Ongoing:")
-            btn_stop_turn.display = True
-            btn_mark_done.display = True
-            btn_stop.display = True
-            bar.display = True
-        elif kind == "pr_merge":
-            label.update("Pull Request:")
-            btn_merge_pr.display = True
-            bar.display = True
-        elif kind == "pr_create":
-            label.update("Ship:")
-            btn_create_pr.display = True
             bar.display = True
         else:
             bar.display = False
@@ -3566,32 +3688,6 @@ class MachinaTUI(App[None]):
                 blocks.append(Text(""))
         return blocks
 
-    def _build_live_feed_blocks(self, active: RunRecord) -> list[RenderableType]:
-        """Render the last 4 live audit/status events while a run is active."""
-        if self._is_completed_run(active) or not self.active_events:
-            return []
-        recent = list(reversed(self.active_events[:4]))
-        blocks: list[RenderableType] = [Text("Live Feed", style="bold #71717a")]
-        for ev in recent:
-            created = getattr(ev, "created_at", None)
-            ts = created.strftime("%H:%M:%S") if created is not None else "—"
-            payload = getattr(ev, "payload", None) or {}
-            detail = (
-                str(payload.get("message") or payload.get("summary") or payload.get("status") or "")
-                .strip()
-            )
-            line = Text()
-            line.append(f"  {ts}  ", style="#52525b")
-            line.append(str(getattr(ev, "event_type", "")), style="#c4b5fd")
-            task_id = getattr(ev, "task_id", None)
-            if task_id:
-                line.append(f" ({task_id})", style="#71717a")
-            if detail:
-                short = detail if len(detail) <= 72 else f"{detail[:71]}…"
-                line.append(f"  {short}", style="#a1a1aa")
-            blocks.append(line)
-        return blocks
-
     def _build_diff_tab(self, active: RunRecord) -> RenderableType:
         """Render an inline git diff viewer (stat + syntax-colored unified diff)."""
         repo = Path(active.repo_path or self.repo_path)
@@ -3688,6 +3784,7 @@ class MachinaTUI(App[None]):
         run_heading = active.title or active.id
         stage_secs = self._stage_seconds(active)
 
+        pr_merged = bool((active.baseline_metrics or {}).get("pr_merged"))
         stage_copy: dict[str, tuple[str, str, str, str]] = {
             "BURST": ("Fast burst", "Running fast burst", "Ran fast burst", "Fast burst failed"),
             "PLAN": ("Plan", "Planning", "Planned", "Planning failed"),
@@ -3695,7 +3792,11 @@ class MachinaTUI(App[None]):
             "APPROVE": ("Approve", "Awaiting approval", "Approved", "Approval aborted"),
             "SPRINT": ("Run sprint", "Running sprint", "Built sprint", "Sprint failed"),
             "DoD": ("Verify DoD", "Verifying DoD", "Verified DoD", "DoD verification failed"),
-            "MERGE": ("Merge", "Merging", "Merged", "Merge failed"),
+            "MERGE": (
+                ("Merge PR", "Merging PR", "Merged PR", "Merge failed")
+                if pr_merged
+                else ("Integrate", "Integrating", "Integrated", "Integration failed")
+            ),
             "DONE": ("Complete", "Completing", "Completed", "Run failed"),
         }
 
@@ -3804,17 +3905,13 @@ class MachinaTUI(App[None]):
             fast_blocks.append(meta)
 
             convo_blocks = self._build_conversation_blocks(active)
-            feed_blocks = self._build_live_feed_blocks(active)
-            if feed_blocks:
-                fast_blocks.append(Text(""))
-                fast_blocks.extend(feed_blocks)
             if convo_blocks:
                 fast_blocks.append(Text(""))
                 fast_blocks.extend(convo_blocks)
             elif not self._is_completed_run(active):
                 fast_blocks.append(
                     Text(
-                        "  Waiting for model response (or click ⏹ Stop Turn / ✓ Mark Run Done).",
+                        "  Waiting for model response (click ■ in the prompt box to stop).",
                         style="#71717a",
                     )
                 )
@@ -3835,7 +3932,11 @@ class MachinaTUI(App[None]):
         task_blocks: list[RenderableType] = [Text("Tasks", style="bold #71717a")]
         for idx_t, task in enumerate(self.active_tasks):
             if task.status == TaskStatus.MERGED:
-                glyph, color, state_label = "✓", "#a6e3a1", "merged"
+                glyph, color, state_label = (
+                    ("✓", "#a6e3a1", "merged")
+                    if pr_merged
+                    else ("✓", "#a6e3a1", "ready for PR")
+                )
             elif task.status == TaskStatus.VERIFIED:
                 glyph, color, state_label = "✓", _BRAND_PURPLE, "verified"
             elif task.status == TaskStatus.IN_PROGRESS:
@@ -3901,13 +4002,19 @@ class MachinaTUI(App[None]):
             status_msg = task.status_message.strip()
             if not status_msg:
                 if task.status == TaskStatus.MERGED:
-                    status_msg = "Verified in Docker & merged to integration"
+                    status_msg = (
+                        "Verified & PR merged"
+                        if pr_merged
+                        else "Verified & ready for PR (not merged yet)"
+                    )
                 elif task.status == TaskStatus.VERIFIED:
                     status_msg = "Passed DoD & holdout checks"
                 elif task.status == TaskStatus.IN_PROGRESS:
                     status_msg = "Working in isolated git worktree..."
                 elif task.status == TaskStatus.READY:
                     status_msg = "Waiting for agent to claim"
+            elif not pr_merged and status_msg.lower() == "completed & merged":
+                status_msg = "Verified & ready for PR"
             if status_msg:
                 sub.append("   ", style="#52525b")
                 sub.append(
@@ -3920,10 +4027,7 @@ class MachinaTUI(App[None]):
                 task_blocks.append(Text(""))
 
         convo_blocks = self._build_conversation_blocks(active)
-        feed_blocks = self._build_live_feed_blocks(active)
         tail: list[RenderableType] = []
-        if feed_blocks:
-            tail.extend([Rule(style="#3f3f46"), *feed_blocks])
         if convo_blocks:
             tail.extend([Rule(style="#3f3f46"), *convo_blocks])
         return Group(
@@ -5077,21 +5181,42 @@ class MachinaTUI(App[None]):
         self, profile: RunProfile, intent: str, review_docs_text: str = ""
     ) -> str:
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
-        base = (
+        if review_docs_text.strip():
+            return (
+                f"Execute the approved `{profile.value}` run in `{self.repo_path}` "
+                "using the registered `machina` MCP server.\n\n"
+                f"Request: {formatted_intent}\n\n"
+                "IMPORTANT: The user already reviewed and approved the DoR, DoD, and "
+                "Acceptance Criteria below in the planning phase. Do NOT re-plan from "
+                "scratch and do NOT ask the user to approve DoR again.\n\n"
+                "Follow these steps strictly:\n"
+                "1. Register the pre-approved stories/ACs/tasks below via "
+                "`machina_submit_plan(..., pre_approved=True)` so automated DoR verifies "
+                "and immediately unlocks Wave 0 without pausing for a second approval.\n"
+                "2. Implement each task inside its isolated worktree (`machina_claim_task`), "
+                "streaming brief progress via `machina_report_status`.\n"
+                "3. Verify each task against the approved DoD & holdout tests "
+                "(`machina_verify_task`) and integrate (`machina_merge_task`).\n"
+                "4. Send your final summary via `machina_log_output` in clean Markdown "
+                "(headings, bullet lists, inline code, verification results, PR link) "
+                "— never a dense single paragraph.\n\n"
+                f"{review_docs_text.strip()}"
+            )
+        return (
             f"Use the registered `machina` MCP server to execute a `{profile.value}` run "
             f"in `{self.repo_path}`.\n\n"
             f"Request: {formatted_intent}\n\n"
             "Follow all Machina stages strictly:\n"
             "1. Call `machina_submit_plan` with user stories, Given/When/Then ACs, contract, "
             "task DAG, and hidden holdout tests.\n"
-            "2. Check `machina_get_dor_status` and pause for approval if awaiting sign-off.\n"
+            "2. Check `machina_get_dor_status` and pause for approval only if awaiting sign-off.\n"
             "3. For each ready task: `machina_claim_task`, stream concise progress via "
             "`machina_report_status`, implement inside the isolated worktree, verify with "
-            "`machina_verify_task`, and merge with `machina_merge_task`."
+            "`machina_verify_task`, and merge with `machina_merge_task`.\n"
+            "4. Send your final summary via `machina_log_output` in clean Markdown "
+            "(headings, bullet lists, inline code, verification results, PR link) "
+            "— never a dense single paragraph."
         )
-        if review_docs_text.strip():
-            return f"{base}\n\n{review_docs_text.strip()}"
-        return base
 
     async def _show_handoff(
         self,
@@ -5108,6 +5233,9 @@ class MachinaTUI(App[None]):
         self._pending_handoff = (profile, intent, prompt_text)
         self._pending_handoff_fast = False
         self._pending_handoff_run_id = continue_run_id
+        self._review_status = "ready_for_review"
+        self._planning_in_progress = False
+        self._plan_started_at = None
         self._attached_images.clear()
         await self._refresh_attachments_bar()
         self._set_guided_profile(None)
@@ -5123,12 +5251,15 @@ class MachinaTUI(App[None]):
         self.query_one("#handoff-title", Static).update(hdr)
         self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
         self.query_one("#handoff-box", Vertical).display = True
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
 
     def _hide_handoff(self) -> None:
         self._pending_handoff = None
         self._pending_handoff_fast = False
         self._pending_handoff_run_id = None
         self.query_one("#handoff-box", Vertical).display = False
+        self._render_live_board(force=True)
         self._focus_prompt()
 
     async def _handle_handoff_action(
@@ -5218,8 +5349,9 @@ class MachinaTUI(App[None]):
                             f'run_id="{reuse_run_id}", message="...")` or run `{cli_status}`.\n'
                             f"When finished, report your result back to Machina by calling "
                             f'`machina_complete_fast_run(run_id="{reuse_run_id}", '
-                            f'summary="<concise result>", files_changed=[...])` via the `machina` '
-                            f"MCP server (or run `{cli_done}` with optional `--file <path>` flags)."
+                            f'summary="<concise result>", files_changed=[...], pr_url="<url>")` '
+                            f"via the `machina` MCP server (or run `{cli_done}` with optional "
+                            f"`--file <path>` and `--pr-url <url>` flags)."
                         )
                     else:
                         cli_out = (
@@ -5302,9 +5434,9 @@ class MachinaTUI(App[None]):
                             f'run_id="{rid}", message="...")` or run `{cli_status}`.\n'
                             f"When finished, report your result back to Machina by calling "
                             f'`machina_complete_fast_run(run_id="{rid}", summary="<concise result>", '
-                            f"files_changed=[...])` via the `machina` MCP server "
+                            f'files_changed=[...], pr_url="<url>")` via the `machina` MCP server '
                             f"(or if the `machina` MCP server is unavailable, run `{cli_fallback}` "
-                            f"with optional `--file <path>` flags)."
+                            f"with optional `--file <path>` and `--pr-url <url>` flags)."
                         )
                     else:
                         cli_out = (
@@ -5481,12 +5613,20 @@ class MachinaTUI(App[None]):
 
     def _build_fast_prompt(self, profile: RunProfile, intent: str) -> str:
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
+        demo_step = (
+            "record a brief VHS demo navigating the change "
+            "(if `.machina/demo.tape` exists and `vhs` is available) and upload it "
+            "to the `machina-demos` release, then push and open a GitHub PR with "
+            "the summary and demo video embedded."
+            if self._demo_video_enabled
+            else "skip recording a PR demo video, then push and open a GitHub PR with the summary."
+        )
         return (
             f"FAST MODE ({profile.value}) in `{self.repo_path}`.\n\n"
             f"Request: {formatted_intent}\n\n"
             "Skip Machina planning, DoR, approval, and DoD/holdout gates. "
-            "Implement the change directly in the repo, run quick targeted local "
-            "checks if relevant, and report back concisely."
+            "Implement the change directly on a branch, run quick targeted local "
+            f"checks if relevant, {demo_step} Report the PR URL back concisely."
         )
 
     async def _start_fast_run(
@@ -5518,6 +5658,8 @@ class MachinaTUI(App[None]):
         )
         self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
         self.query_one("#handoff-box", Vertical).display = True
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
         self._show(
             Text(
                 f"⚡ Fast {profile.value} burst ready — skipping planning, DoR & DoD.",
@@ -5579,6 +5721,7 @@ class MachinaTUI(App[None]):
         self._review_run_id = continue_run_id
         self._review_proposing_change = False
         self._new_run_page = False
+        self._show("")
         self._set_guided_profile(None)
 
         if use_t3_agent:

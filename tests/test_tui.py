@@ -3519,3 +3519,145 @@ async def test_thread_creation_passes_medium_thought_level_by_default(
         assert "thought_level=medium" in calls[1]
 
 
+@pytest.mark.asyncio
+async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path) -> None:
+    """AC-1, AC-2, AC-3: button clusters, actions menu mutual exclusion, and actions."""
+    from textual.containers import Vertical
+
+    store = InMemoryStore()
+    store.runs["run-grp-1"] = RunRecord(
+        id="run-grp-1",
+        title="Grouped UI test",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-grp-1/integration",
+        status=RunStatus.RUNNING,
+    )
+    store.tasks["run-grp-1"] = {}
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        # AC-1: exact groups and buttons exist
+        top_actions = app.query_one("#top-actions")
+        assert [c.id for c in top_actions.children] == [
+            "top-refresh-btn",
+            "top-sidebar-btn",
+            "top-menu-btn",
+        ]
+        assert app.query_one("#tab-row") is not None
+        tab_bar = app.query_one("#tab-bar")
+        assert [c.id for c in tab_bar.children] == [
+            "tab-overview",
+            "tab-stories",
+            "tab-gates",
+            "tab-events",
+            "tab-report",
+        ]
+
+        profile_group = app.query_one("#profile-group")
+        assert [c.id for c in profile_group.children] == [
+            "prof-feature",
+            "prof-bugfix",
+            "prof-optimize",
+        ]
+        settings_group = app.query_one("#settings-group")
+        assert [c.id for c in settings_group.children] == [
+            "model-picker-btn",
+            "thought-picker-btn",
+            "threads-picker-btn",
+        ]
+        actions_group = app.query_one("#actions-group")
+        assert [c.id for c in actions_group.children] == ["actions-menu-btn"]
+
+        # Verify guided bar controls fit cleanly inside 110x36 viewport
+        guided_bar = app.query_one("#guided-bar")
+        actions_btn = app.query_one("#actions-menu-btn")
+        assert actions_btn.region.right <= guided_bar.region.right
+
+        # AC-2: toggling via #actions-menu-btn and #top-menu-btn & mutual exclusion
+        actions_box = app.query_one("#actions-menu-box", Vertical)
+        model_box = app.query_one("#model-picker-box", Vertical)
+        thought_box = app.query_one("#thought-picker-box", Vertical)
+        threads_box = app.query_one("#threads-picker-box", Vertical)
+        assert actions_box.display is False
+
+        await pilot.click("#actions-menu-btn")
+        await pilot.pause()
+        assert actions_box.display is True
+
+        await pilot.click("#model-picker-btn")
+        await pilot.pause()
+        assert model_box.display is True
+        assert actions_box.display is False
+
+        await pilot.click("#top-menu-btn")
+        await pilot.pause()
+        assert actions_box.display is True
+        assert model_box.display is False
+        assert thought_box.display is False
+        assert threads_box.display is False
+
+        await pilot.click("#thought-picker-btn")
+        await pilot.pause()
+        assert thought_box.display is True
+        assert actions_box.display is False
+
+        await pilot.click("#actions-menu-btn")
+        await pilot.pause()
+        assert actions_box.display is True
+        assert thought_box.display is False
+
+        await pilot.click("#threads-picker-btn")
+        await pilot.pause()
+        assert threads_box.display is True
+        assert actions_box.display is False
+
+        # AC-3: clicking #menu-act-sidebar toggles sidebar and closes menu
+        sidebar = app.query_one("#sidebar")
+        assert sidebar.display is True
+        await pilot.click("#actions-menu-btn")
+        await pilot.pause()
+        assert actions_box.display is True
+        await pilot.click("#menu-act-sidebar")
+        await pilot.pause()
+        assert actions_box.display is False
+        assert sidebar.display is False
+
+        # Toggle sidebar back via #top-sidebar-btn
+        await pilot.click("#top-sidebar-btn")
+        await pilot.pause()
+        assert sidebar.display is True
+
+        # AC-3: clicking #menu-act-threads closes actions menu and opens threads picker
+        await pilot.click("#actions-menu-btn")
+        await pilot.pause()
+        await pilot.click("#menu-act-threads")
+        await pilot.pause()
+        assert actions_box.display is False
+        assert threads_box.display is True
+
+        # AC-3: clicking #menu-act-clear clears output log and closes actions menu
+        app._show("temporary log output")
+        assert "temporary log output" in str(app.query_one("#command-log", Static).render())
+        await pilot.click("#actions-menu-btn")
+        await pilot.pause()
+        assert actions_box.display is True
+        assert threads_box.display is False
+        await pilot.click("#menu-act-clear")
+        await pilot.pause()
+        assert actions_box.display is False
+        assert "temporary log output" not in str(app.query_one("#command-log", Static).render())
+
+        # Escape closes #actions-menu-box
+        await pilot.click("#top-menu-btn")
+        await pilot.pause()
+        assert actions_box.display is True
+        await pilot.press("escape")
+        await pilot.pause()
+        assert actions_box.display is False
+
+
+

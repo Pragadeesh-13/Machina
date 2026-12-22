@@ -104,6 +104,8 @@ async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
     app = MachinaTUI(store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(100, 36)) as pilot:
         await pilot.pause()
+        app.action_set_tab("overview")
+        await pilot.pause()
 
         assert app.pg_online is True
         assert len(app.active_tasks) == 3
@@ -345,6 +347,10 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
     app = MachinaTUI(store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
+        # Switch off the initial New Run view to inspect run-a
+        run_a_line = next(start for start, _, rid in app._sidebar_run_lines if rid == "run-a")
+        await pilot.click("#sidebar-content", offset=(2, run_a_line))
+        await pilot.pause()
 
         # 1. Contextual action bar visible for awaiting_approval run
         bar = app.query_one("#action-bar")
@@ -354,6 +360,9 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
 
         # 2. Clicking the second run in the sidebar switches active_run_id
         assert app.active_run_id == "run-a"
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
         target_line = next(start for start, _, rid in app._sidebar_run_lines if rid == "run-b")
         await pilot.click(
             "#sidebar-content",
@@ -361,7 +370,8 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         )
         await pilot.pause()
         assert app.active_run_id == "run-b"
-        assert app.query_one("#action-bar").display is False
+        assert app.query_one("#act-approve").display is False
+        assert app.query_one("#act-create-pr").display is True
 
         # 3. Slash autocomplete menu opens on '/', navigates with arrows, escapes cleanly
         await pilot.click("#prompt-box")
@@ -387,7 +397,9 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         assert app.active_tab == "events"
         assert menu.display is False
 
-        # 4. Guided new-run prompt box: pick Feature/Bugfix/Optimize, cancel with Esc
+        # 4. Guided new-run prompt box: open New Run, pick Feature/Bugfix/Optimize, cancel with Esc
+        await app._handle_slash_command("/new")
+        await pilot.pause()
         assert app.query_one("#guided-bar").display is True
         await pilot.click("#prof-bugfix")
         await pilot.pause()
@@ -463,7 +475,7 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         assert "run-b" not in store.runs
         assert "Stopped & cleared Beta fix" in str(app.query_one("#command-log", Static).render())
 
-        # 7. /new opens a clean fresh page (hides tabs & action bar) and Esc returns
+        # 7. /new opens a clean fresh page (hides tabs & action bar) and Esc clears profile
         await pilot.click("#prompt-box")
         prompt.value = "/new"
         await pilot.press("enter")
@@ -474,8 +486,8 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click() -> None:
         assert app._selected_profile == RunProfile.FEATURE
         await pilot.press("escape")
         await pilot.pause()
-        assert app._new_run_page is False
-        assert app.query_one("#tab-bar").display is True
+        assert app._new_run_page is True
+        assert app._selected_profile is None
 
 
 @pytest.mark.asyncio
@@ -1840,6 +1852,7 @@ async def test_sidebar_styling_glyphs_and_tick_shimmer() -> None:
         app.runs = runs
         app.active_run_id = "r-ok"
         app.active_tab = "events"
+        app._completed_expanded = True
         app._shimmer_frame = 0
         app._update_sidebar()
 
@@ -1848,8 +1861,9 @@ async def test_sidebar_styling_glyphs_and_tick_shimmer() -> None:
         assert isinstance(rendered, Text)
 
         # Section headers
-        for heading in ("SYSTEM", "ONGOING (4)", "COMPLETED (3)", "SHORTCUTS"):
+        for heading in ("SYSTEM", "ONGOING (4)", "COMPLETED (3)"):
             assert "bold #a78bfa" in _span_styles(rendered, heading)
+        assert "tab" in str(app.query_one("#sidebar-keys", Static).render())
 
         # SYSTEM online/offline
         assert "#f38ba8" in _span_styles(rendered, "offline")
@@ -1874,10 +1888,10 @@ async def test_sidebar_styling_glyphs_and_tick_shimmer() -> None:
         assert "#fbbf24" in _span_styles(rendered, "bugfix")
         assert "#2dd4bf" in _span_styles(rendered, "optimize")
 
-        # Shortcut keys and descriptions
+        # Shortcut keys footer lives in #sidebar-keys
+        keys_text = str(app.query_one("#sidebar-keys", Static).render())
         for key in ("tab", "^n", "^b", "^l", "^c"):
-            assert "#8b5cf6" in _span_styles(rendered, key)
-        assert "#a1a1aa" in _span_styles(rendered, "switch tab")
+            assert key in keys_text
 
         # _tick_shimmer advances frame & updates sidebar even when viewing completed run / other tab
         frame_before = app._shimmer_frame
@@ -2680,7 +2694,7 @@ async def test_tui_model_picker_slash_command_and_config_preload(
         assert ho_model.value == "gemini-4-neon"
         assert "Model: gemini-4-neon" in str(btn.render())
         assert "antigravity / gemini-4-neon" in str(app.query_one("#command-log", Static).render())
-        assert "Model  gemini-4-neon" in str(app.query_one("#sidebar-content", Static).render())
+        assert "Model  gemini-4-neon" not in str(app.query_one("#sidebar-content", Static).render())
 
         cfg = load_config(tmp_path)
         assert cfg.defaults.t3_provider == "antigravity"
@@ -2706,7 +2720,7 @@ async def test_tui_model_picker_slash_command_and_config_preload(
         assert ho_prov.value == "codex"
         assert ho_model.value == "gpt-6-luna"
         assert "Model: gpt-6-luna" in str(btn.render())
-        assert "Model  gpt-6-luna" in str(app.query_one("#sidebar-content", Static).render())
+        assert "Model  gpt-6-luna" not in str(app.query_one("#sidebar-content", Static).render())
 
         cfg2 = load_config(tmp_path)
         assert cfg2.defaults.t3_provider == "codex"
@@ -2719,7 +2733,7 @@ async def test_tui_model_picker_slash_command_and_config_preload(
         assert app2.query_one("#ho-provider", Input).value == "codex"
         assert app2.query_one("#ho-model", Input).value == "gpt-6-luna"
         assert "Model: gpt-6-luna" in str(app2.query_one("#model-picker-btn", Static).render())
-        assert "Model  gpt-6-luna" in str(app2.query_one("#sidebar-content", Static).render())
+        assert "Model  gpt-6-luna" not in str(app2.query_one("#sidebar-content", Static).render())
 
         # /model clear resets saved provider/model
         prompt2 = app2.query_one("#prompt-input", Input)
@@ -3087,6 +3101,8 @@ async def test_tui_refresh_skips_unchanged_db_queries_and_widget_redraws(
 
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
+        app.action_set_tab("overview")
+        await pilot.pause()
 
         sb_widget = app.query_one("#sidebar-content", Static)
         board_widget = app.query_one("#live-board", Static)
@@ -3418,7 +3434,7 @@ async def test_thought_picker_defaults_medium_and_persists_choice(tmp_path: Path
         await pilot.pause()
         assert app._t3_thought_level == "medium"
         assert "Think: medium" in str(app.query_one("#thought-picker-btn", Static).render())
-        assert "medium" in str(app.query_one("#sidebar-content", Static).render())
+        assert "Think" not in str(app.query_one("#sidebar-content", Static).render())
 
         await pilot.click("#thought-picker-btn")
         assert app.query_one("#thought-picker-box", Vertical).display is True
@@ -3455,8 +3471,8 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
         assert app._t3_exec_thread_id == "exec-ui-2"
         assert "Threads 2/2" in str(app.query_one("#threads-picker-btn", Static).render())
         sidebar = str(app.query_one("#sidebar-content", Static).render())
-        assert "plan-ui-1" in sidebar
-        assert "exec-ui-2" in sidebar
+        assert "plan-ui-1" not in sidebar
+        assert "exec-ui-2" not in sidebar
         cfg = load_config(tmp_path)
         assert cfg.defaults.t3_plan_thread_id == "plan-ui-1"
         assert cfg.defaults.t3_exec_thread_id == "exec-ui-2"
@@ -3540,13 +3556,9 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
 
-        # AC-1: exact groups and buttons exist
+        # AC-1: top bar has compact sidebar toggle; sidebar has New Run, Hide, clean SYSTEM, vertical AGENT, no ACTIONS
         top_actions = app.query_one("#top-actions")
-        assert [c.id for c in top_actions.children] == [
-            "top-refresh-btn",
-            "top-sidebar-btn",
-            "top-menu-btn",
-        ]
+        assert [c.id for c in top_actions.children] == ["top-sidebar-btn"]
         assert app.query_one("#tab-row") is not None
         tab_bar = app.query_one("#tab-bar")
         assert [c.id for c in tab_bar.children] == [
@@ -3554,8 +3566,66 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
             "tab-stories",
             "tab-gates",
             "tab-events",
+            "tab-diff",
             "tab-report",
         ]
+
+        sidebar = app.query_one("#sidebar")
+        assert sidebar.query_one("#sb-new-run-btn") is not None
+        assert sidebar.query_one("#sb-hide-btn") is not None
+        assert not sidebar.query("#actions-group")
+        assert sidebar.query_one("#sidebar-keys") is not None
+
+        settings_group = sidebar.query_one("#settings-group")
+        assert [c.id for c in settings_group.children] == [
+            "model-picker-btn",
+            "model-picker-box",
+            "thought-picker-btn",
+            "thought-picker-box",
+            "threads-picker-btn",
+            "threads-picker-box",
+        ]
+
+        # SYSTEM no longer duplicates Model / Think / Plan / Exec
+        sb_text = str(sidebar.query_one("#sidebar-content", Static).render())
+        assert "Postgres" in sb_text
+        assert "Docker" in sb_text
+        assert "Model" not in sb_text
+        assert "Think" not in sb_text
+        assert "Plan" not in sb_text
+        assert "Exec" not in sb_text
+        assert "▾ ONGOING (1)" in sb_text
+        assert "▸ COMPLETED (0)" in sb_text
+
+        # App opens directly on New Run; Tab cycles Feature -> Bugfix -> Optimize -> Feature
+        guided_bar = app.query_one("#guided-bar")
+        assert app._new_run_page is True
+        assert guided_bar.display is True
+        assert "What's on your mind:" in str(app.query_one("#guided-label", Static).render())
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._new_run_page is True
+        assert app._selected_profile == RunProfile.FEATURE
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.BUGFIX
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.OPTIMIZE
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.FEATURE
+
+        # Switching to an existing run hides guided bar; + New Run brings it back
+        app.action_set_tab("overview")
+        await pilot.pause()
+        assert app._new_run_page is False
+        assert guided_bar.display is False
+
+        await pilot.click("#sb-new-run-btn")
+        await pilot.pause()
+        assert app._new_run_page is True
+        assert guided_bar.display is True
 
         profile_group = app.query_one("#profile-group")
         assert [c.id for c in profile_group.children] == [
@@ -3563,101 +3633,460 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
             "prof-bugfix",
             "prof-optimize",
         ]
-        settings_group = app.query_one("#settings-group")
-        assert [c.id for c in settings_group.children] == [
-            "model-picker-btn",
-            "thought-picker-btn",
-            "threads-picker-btn",
-        ]
-        actions_group = app.query_one("#actions-group")
-        assert [c.id for c in actions_group.children] == ["actions-menu-btn"]
+        assert app.query_one("#prof-optimize").region.right <= guided_bar.region.right
 
-        # Verify guided bar controls fit cleanly inside 110x36 viewport
-        guided_bar = app.query_one("#guided-bar")
-        actions_btn = app.query_one("#actions-menu-btn")
-        assert actions_btn.region.right <= guided_bar.region.right
+        # Toggle ONGOING collapse/expand via arrow header
+        assert app._ongoing_expanded is True
+        sb_widget = sidebar.query_one("#sidebar-content", Static)
+        assert app._sidebar_ongoing_header_line is not None
+        await pilot.click(
+            "#sidebar-content",
+            offset=(2, app._sidebar_ongoing_header_line),
+        )
+        await pilot.pause()
+        assert app._ongoing_expanded is False
+        assert "▸ ONGOING (1)" in str(sb_widget.render())
+        assert "Grouped UI test" not in str(sb_widget.render())
 
-        # AC-2: toggling via #actions-menu-btn and #top-menu-btn & mutual exclusion
-        actions_box = app.query_one("#actions-menu-box", Vertical)
+        # Expand again
+        await pilot.click(
+            "#sidebar-content",
+            offset=(2, app._sidebar_ongoing_header_line),
+        )
+        await pilot.pause()
+        assert app._ongoing_expanded is True
+        assert "▾ ONGOING (1)" in str(sb_widget.render())
+
+        # Sidebar Hide & Open buttons
+        top_sb_btn = app.query_one("#top-sidebar-btn", Static)
+        assert "Open" in str(top_sb_btn.render())
+        assert sidebar.display is True
+        assert top_sb_btn.display is False
+
+        # Agent thread status shows separate Plan and Exec lines
+        status_text = str(sidebar.query_one("#agent-thread-status", Static).render())
+        status_lines = status_text.splitlines()
+        assert len(status_lines) == 2
+        assert status_lines[0].startswith("Plan ")
+        assert "idle" in status_lines[0]
+        assert status_lines[1].startswith("Exec ")
+        assert "running" in status_lines[1]
+
+        await pilot.click("#sb-hide-btn")
+        await pilot.pause()
+        assert sidebar.display is False
+        assert top_sb_btn.display is True
+        await pilot.click("#top-sidebar-btn")
+        await pilot.pause()
+        assert sidebar.display is True
+        assert top_sb_btn.display is False
+
+        # Escape clears selected profile and stays on New Run
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._selected_profile is None
+        assert app._new_run_page is True
+        assert guided_bar.display is True
+
+        # Vertical AGENT picker buttons remain mutually exclusive
         model_box = app.query_one("#model-picker-box", Vertical)
         thought_box = app.query_one("#thought-picker-box", Vertical)
         threads_box = app.query_one("#threads-picker-box", Vertical)
-        assert actions_box.display is False
-
-        await pilot.click("#actions-menu-btn")
-        await pilot.pause()
-        assert actions_box.display is True
 
         await pilot.click("#model-picker-btn")
         await pilot.pause()
         assert model_box.display is True
-        assert actions_box.display is False
-
-        await pilot.click("#top-menu-btn")
-        await pilot.pause()
-        assert actions_box.display is True
-        assert model_box.display is False
-        assert thought_box.display is False
-        assert threads_box.display is False
 
         await pilot.click("#thought-picker-btn")
         await pilot.pause()
         assert thought_box.display is True
-        assert actions_box.display is False
-
-        await pilot.click("#actions-menu-btn")
-        await pilot.pause()
-        assert actions_box.display is True
-        assert thought_box.display is False
+        assert model_box.display is False
 
         await pilot.click("#threads-picker-btn")
         await pilot.pause()
         assert threads_box.display is True
-        assert actions_box.display is False
+        assert thought_box.display is False
 
-        # AC-3: clicking #menu-act-sidebar toggles sidebar and closes menu
-        sidebar = app.query_one("#sidebar")
-        assert sidebar.display is True
-        await pilot.click("#actions-menu-btn")
-        await pilot.pause()
-        assert actions_box.display is True
-        await pilot.click("#menu-act-sidebar")
-        await pilot.pause()
-        assert actions_box.display is False
-        assert sidebar.display is False
-
-        # Toggle sidebar back via #top-sidebar-btn
-        await pilot.click("#top-sidebar-btn")
-        await pilot.pause()
-        assert sidebar.display is True
-
-        # AC-3: clicking #menu-act-threads closes actions menu and opens threads picker
-        await pilot.click("#actions-menu-btn")
-        await pilot.pause()
-        await pilot.click("#menu-act-threads")
-        await pilot.pause()
-        assert actions_box.display is False
-        assert threads_box.display is True
-
-        # AC-3: clicking #menu-act-clear clears output log and closes actions menu
-        app._show("temporary log output")
-        assert "temporary log output" in str(app.query_one("#command-log", Static).render())
-        await pilot.click("#actions-menu-btn")
-        await pilot.pause()
-        assert actions_box.display is True
-        assert threads_box.display is False
-        await pilot.click("#menu-act-clear")
-        await pilot.pause()
-        assert actions_box.display is False
-        assert "temporary log output" not in str(app.query_one("#command-log", Static).render())
-
-        # Escape closes #actions-menu-box
-        await pilot.click("#top-menu-btn")
-        await pilot.pause()
-        assert actions_box.display is True
+        # Escape closes #threads-picker-box
         await pilot.press("escape")
         await pilot.pause()
-        assert actions_box.display is False
+        assert threads_box.display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
+    """Fast Mode lets users launch Feature/Bugfix/Optimize bursts without planning/DoR/DoD."""
+    from textual.containers import Vertical
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+
+        fast_btn = app.query_one("#fast-mode-btn", Static)
+        assert app._fast_mode is False
+        assert "Fast" in str(fast_btn.render())
+
+        await pilot.click("#fast-mode-btn")
+        await pilot.pause()
+        assert app._fast_mode is True
+        assert "Fast: ON" in str(fast_btn.render())
+
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        prompt.value = "tweak sidebar spacing"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app._review_active is False
+        assert app._new_run_page is True
+        handoff = app.query_one("#handoff-box", Vertical)
+        assert handoff.display is True
+        ho_prompt = str(app.query_one("#handoff-prompt", Static).render())
+        assert "FAST MODE (feature)" in ho_prompt
+        assert "tweak sidebar spacing" in ho_prompt
+        assert "Skip Machina planning, DoR, approval, and DoD/holdout gates" in ho_prompt
+
+        await app._handle_slash_command("/fast off")
+        await pilot.pause()
+        assert app._fast_mode is False
+        assert str(fast_btn.render()).strip() == "⚡ Fast"
+
+
+@pytest.mark.asyncio
+async def test_tui_fast_mode_sidebar_icon_compact_timeline_and_mark_done(tmp_path: Path) -> None:
+    """Fast Mode runs appear under ONGOING & COMPLETED with ⚡, compact timeline, and Mark Done."""
+    from rich.console import Console
+
+    dispatched: list[tuple[str, str, str]] = []
+
+    async def _fake_launcher(repo: str, title: str, prompt_text: str) -> str:
+        dispatched.append((repo, title, prompt_text))
+        return "thread-fast-1"
+
+    store = InMemoryStore()
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_launcher,
+    )
+    async with app.run_test(size=(120, 38)) as pilot:
+        await pilot.pause()
+
+        # Enable Fast Mode and submit a bugfix burst
+        await pilot.click("#fast-mode-btn")
+        await pilot.click("#prof-bugfix")
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        prompt.value = "fix sidebar padding"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # Dispatch to T3 Code
+        await pilot.click("#ho-send-t3")
+        await pilot.pause()
+
+        assert len(dispatched) == 1
+        assert "[fast:bugfix]" in dispatched[0][1]
+        assert "machina_submit_plan" not in dispatched[0][2]
+
+        # Run is created as RUNNING + fast mode and shown in ONGOING with ⚡
+        assert len(app.runs) == 1
+        run = app.runs[0]
+        assert run.status == RunStatus.RUNNING
+        assert run.baseline_metrics.get("mode") == "fast"
+        assert app._new_run_page is False
+        assert app.active_run_id == run.id
+
+        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
+        assert "ONGOING (1)" in sidebar_text
+        assert "⚡ fix sidebar paddin" in sidebar_text
+        assert "bugfix · fast · running" in sidebar_text
+
+        # Overview renders compact 2-step Fast timeline (no DoR/DoD stages) + Mark Done button
+        c1 = Console(record=True, width=120)
+        c1.print(app.query_one("#live-board", Static).content)
+        board_text = c1.export_text()
+        assert "⚡ fix sidebar padding" in board_text
+        assert "FAST" in board_text
+        assert "Running fast burst" in board_text
+        assert "Check DoR" not in board_text
+        assert "Verify DoD" not in board_text
+        assert app.query_one("#act-mark-done", Static).display is True
+
+        # Clicking Mark Done moves it to COMPLETED (still keeping ⚡ in sidebar)
+        await pilot.click("#act-mark-done")
+        await pilot.pause()
+
+        assert app.runs[0].status == RunStatus.COMPLETED
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        sidebar_done = str(app.query_one("#sidebar-content", Static).render())
+        assert "ONGOING (0)" in sidebar_done
+        assert "COMPLETED (1)" in sidebar_done
+        assert "✓ ⚡ fix sidebar paddin" in sidebar_done
+        assert "bugfix · fast" in sidebar_done
+
+        c2 = Console(record=True, width=120)
+        c2.print(app.query_one("#live-board", Static).content)
+        board_done = c2.export_text()
+        assert "100%" in board_done
+        assert "Ran fast burst" in board_done
+        assert "Completed" in board_done
+        assert app.query_one("#act-create-pr", Static).display is True
+        assert app.query_one("#act-mark-done", Static).display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_fast_mode_completes_via_mcp_tool(tmp_path: Path) -> None:
+    """Fast Mode prompt instructs T3 agent to call machina_complete_fast_run and displays result."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from rich.console import Console
+
+    from machina.engine import MachinaEngine
+
+    dispatched: list[tuple[str, str, str]] = []
+
+    async def _fake_launcher(repo: str, title: str, prompt_text: str) -> str:
+        dispatched.append((repo, title, prompt_text))
+        return "mcp:exec-1"
+
+    store = InMemoryStore()
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_launcher,
+    )
+    async with app.run_test(size=(120, 38)) as pilot:
+        await pilot.pause()
+
+        await pilot.click("#fast-mode-btn")
+        await pilot.click("#prof-bugfix")
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        prompt.value = "demo fast burst"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        await pilot.click("#ho-send-t3")
+        await pilot.pause()
+
+        assert len(app.runs) == 1
+        run = app.runs[0]
+        assert run.status == RunStatus.RUNNING
+        assert f'machina_complete_fast_run(run_id="{run.id}"' in dispatched[0][2]
+
+        # Simulate the T3 Code agent calling machina_complete_fast_run via MCP
+        res = await MachinaEngine(store, checkpointer=MemorySaver()).complete_fast_run(  # type: ignore[arg-type]
+            run.id,
+            "Demo test acknowledged. No changes needed.",
+            files_changed=["src/machina/tui.py"],
+        )
+        assert res["status"] == "completed"
+
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        assert app.runs[0].status == RunStatus.COMPLETED
+        assert app.runs[0].baseline_metrics.get("completed_via") == "mcp"
+        assert (
+            app.runs[0].baseline_metrics.get("summary")
+            == "Demo test acknowledged. No changes needed."
+        )
+
+        c = Console(record=True, width=120)
+        c.print(app.query_one("#live-board", Static).content)
+        board = c.export_text()
+        assert "100%" in board
+        assert "Conversation" in board
+        assert "Demo test acknowledged. No changes needed." in board
+        assert "src/machina/tui.py" in board
+        assert "thread mcp:" not in board
+
+        # Continue iterating in the SAME fast run (turn 2) — auto-dispatches without handoff box
+        prompt.focus()
+        prompt.value = "second follow-up burst"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app.query_one("#handoff-box").display is False
+        assert len(app.runs) == 1
+        assert app.runs[0].id == run.id
+        assert app.runs[0].status == RunStatus.RUNNING
+
+        eng = MachinaEngine(store, checkpointer=MemorySaver())  # type: ignore[arg-type]
+        await eng.update_fast_status(run.id, "Editing sidebar styles")
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        c_live = Console(record=True, width=120)
+        c_live.print(app.query_one("#live-board", Static).content)
+        live_board = c_live.export_text()
+        assert "Editing sidebar styles" in live_board
+        assert "thread mcp:" not in live_board
+
+        await eng.complete_fast_run(run.id, "Applied follow-up fix.")
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        c2 = Console(record=True, width=120)
+        c2.print(app.query_one("#live-board", Static).content)
+        board2 = c2.export_text()
+        assert "Demo test acknowledged. No changes needed." in board2
+        assert "second follow-up burst" in board2
+        assert "Applied follow-up fix." in board2
+
+
+@pytest.mark.asyncio
+async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path) -> None:
+    """Normal runs support continual follow-up (Updating DoR/DoD), Conversation output, and TTL toast."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from rich.console import Console
+
+    from machina.engine import MachinaEngine
+
+    store = InMemoryStore()
+    run = await store.create_run(
+        RunRecord(
+            id="run-loop01",
+            title="Initial feature run",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="machina/run-loop01/integration",
+            status=RunStatus.COMPLETED,
+        )
+    )
+    eng = MachinaEngine(store, checkpointer=MemorySaver())  # type: ignore[arg-type]
+    await eng.record_run_output(run.id, "Implemented initial feature cleanly.", task_id="T1")
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 38)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        # Normal run Overview shows Conversation with model output
+        c = Console(record=True, width=120)
+        c.print(app.query_one("#live-board", Static).content)
+        board = c.export_text()
+        assert "Conversation" in board
+        assert "Implemented initial feature cleanly." in board
+
+        # Auto-dismiss toast clears after TTL
+        app._show("Temporary toast", ttl=0.05)
+        assert "Temporary toast" in str(app.query_one("#command-log", Static).render())
+        await pilot.pause(0.15)
+        assert str(app.query_one("#command-log", Static).render()).strip() == ""
+
+        # Typing a follow-up in a completed normal run enters Updating DoR review for the same run
+        prompt = app.query_one("#prompt-input", Input)
+        prompt.value = "add dark mode toggle too"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app._review_active is True
+        assert app._review_run_id == run.id
+        c_rev = Console(record=True, width=120)
+        c_rev.print(app.query_one("#live-board", Static).content)
+        rev_board = c_rev.export_text()
+        assert "Updating Run" in rev_board
+        assert "Updated Definition of Ready" in rev_board
+
+
+@pytest.mark.asyncio
+async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> None:
+    """Diff tab renders inline git diff; Stop Turn preserves history; PR buttons toggle cleanly."""
+    import subprocess
+
+    from rich.console import Console
+
+    # Set up a minimal git repo with a working-tree diff
+    def _setup_git() -> str:
+        subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@t.dev"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=tmp_path, check=True)
+        sample = tmp_path / "hello.py"
+        sample.write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+        sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        sample.write_text("x = 2\ny = 3\n", encoding="utf-8")
+        return sha
+
+    base_sha = _setup_git()
+
+    store = InMemoryStore()
+    run = await store.create_run(
+        RunRecord(
+            id="run-diff01",
+            title="Test diff & PR controls",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit=base_sha,
+            integration_branch="fast",
+            status=RunStatus.RUNNING,
+            baseline_metrics={
+                "mode": "fast",
+                "turns": [{"role": "user", "text": "bump x to 2"}],
+            },
+        )
+    )
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 38)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        # Ongoing fast run shows Stop Turn + Mark Run Done + Stop & Clear
+        assert app.query_one("#act-stop-turn", Static).display is True
+        assert app.query_one("#act-mark-done", Static).display is True
+
+        # Switch to Diff tab and verify inline diff output
+        app.action_set_tab("diff")
+        await pilot.pause()
+        c = Console(record=True, width=120)
+        c.print(app.query_one("#live-board", Static).content)
+        diff_txt = c.export_text()
+        assert "hello.py" in diff_txt
+        assert "-x = 1" in diff_txt
+        assert "+x = 2" in diff_txt
+
+        # Clicking Stop Turn keeps the run & Conversation history (does not delete)
+        app.action_set_tab("overview")
+        await pilot.pause()
+        await pilot.click("#act-stop-turn")
+        await pilot.pause()
+
+        assert len(app.runs) == 1
+        assert app.runs[0].status == RunStatus.COMPLETED
+        assert app.runs[0].baseline_metrics.get("status_message") == "Turn stopped — ready to steer"
+        assert len(app.runs[0].baseline_metrics.get("turns") or []) == 1
+
+        # Completed run without PR URL shows Create PR; once pr_url is set, shows Merge PR
+        assert app.query_one("#act-create-pr", Static).display is True
+        assert app.query_one("#act-merge-pr", Static).display is False
+
+        await store.set_run_pr_url(run.id, "https://github.com/org/repo/pull/99")
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        assert app.query_one("#act-create-pr", Static).display is False
+        assert app.query_one("#act-merge-pr", Static).display is True
+
+
+
+
+
 
 
 

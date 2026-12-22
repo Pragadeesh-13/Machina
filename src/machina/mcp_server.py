@@ -143,6 +143,59 @@ async def machina_report_status(
 
 
 @mcp.tool()
+async def machina_complete_fast_run(
+    run_id: str,
+    summary: str,
+    status: str = "completed",
+    files_changed: list[str] | None = None,
+) -> dict[str, Any]:
+    """Mark a Fast Mode burst completed (or failed/aborted) and send its summary to Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.complete_fast_run(
+            run_id,
+            summary,
+            status=status,
+            files_changed=files_changed,
+        )
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_fast_status(run_id: str, message: str) -> dict[str, Any]:
+    """Stream a concise live status message for an ongoing Fast Mode burst to Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.update_fast_status(run_id, message)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_log_output(
+    run_id: str,
+    summary: str,
+    task_id: str | None = None,
+    files_changed: list[str] | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Append a model output summary to a run's Conversation log in Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.record_run_output(
+            run_id,
+            summary,
+            role="assistant",
+            task_id=task_id,
+            files_changed=files_changed,
+            model=model,
+        )
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
 async def machina_verify_task(run_id: str, task_id: str) -> dict[str, Any]:
     """Run the Docker-only DoD gate for a claimed task; returns pass/fail and sanitized trace."""
 

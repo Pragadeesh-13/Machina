@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Annotated
+
+os.environ.setdefault("ESCDELAY", "15")
 
 import psycopg
 import typer
@@ -472,6 +475,107 @@ def status(
     except (psycopg.Error, OSError, RuntimeError) as exc:
         console.print(f"[red]Could not read Machina status from PostgreSQL:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+
+
+@app.command("complete-fast")
+def complete_fast(
+    run_id: Annotated[str, typer.Argument(help="Fast Mode run ID to complete.")],
+    summary: Annotated[
+        str,
+        typer.Option("--summary", "-s", help="Concise result summary to display in Machina."),
+    ] = "",
+    run_status: Annotated[
+        str,
+        typer.Option("--status", help="Final status: completed, failed, or aborted."),
+    ] = "completed",
+    files_changed: Annotated[
+        list[str] | None,
+        typer.Option("--file", "-f", help="Changed file path (repeatable)."),
+    ] = None,
+) -> None:
+    """Mark a Fast Mode burst completed and send its summary to the Machina TUI."""
+    resolved_summary = sys.stdin.read().strip() if summary.strip() == "-" else summary
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            await store.setup()
+            engine = MachinaEngine(store)
+            return await engine.complete_fast_run(
+                run_id,
+                resolved_summary,
+                status=run_status,
+                files_changed=files_changed,
+            )
+
+    try:
+        res = asyncio.run(_run())
+    except (ValueError, psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Could not complete fast run {run_id}:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Fast run {res['run_id']}[/green] -> status={res['status']}")
+
+
+@app.command("fast-status")
+def fast_status(
+    run_id: Annotated[str, typer.Argument(help="Fast Mode run ID to update.")],
+    message: Annotated[str, typer.Argument(help="Concise live status message.")],
+) -> None:
+    """Update the live status line for an ongoing Fast Mode burst in Machina TUI."""
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            await store.setup()
+            engine = MachinaEngine(store)
+            return await engine.update_fast_status(run_id, message)
+
+    try:
+        res = asyncio.run(_run())
+    except (ValueError, psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Could not update fast status for {run_id}:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]{res['run_id']}[/green] -> {res['status_message']}")
+
+
+@app.command("log-output")
+def log_output(
+    run_id: Annotated[str, typer.Argument(help="Run ID to append model output to.")],
+    summary: Annotated[
+        str,
+        typer.Option("--summary", "-s", help="Model output summary (or '-' to read stdin)."),
+    ] = "",
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task", "-t", help="Optional task ID associated with this output."),
+    ] = None,
+    files_changed: Annotated[
+        list[str] | None,
+        typer.Option("--file", "-f", help="Changed file path (repeatable)."),
+    ] = None,
+) -> None:
+    """Append a model response turn to any Machina run's Conversation log."""
+    resolved_summary = sys.stdin.read().strip() if summary.strip() == "-" else summary
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            await store.setup()
+            engine = MachinaEngine(store)
+            return await engine.record_run_output(
+                run_id,
+                resolved_summary,
+                role="assistant",
+                task_id=task_id,
+                files_changed=files_changed,
+            )
+
+    try:
+        res = asyncio.run(_run())
+    except (ValueError, psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Could not log output for {run_id}:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]{res['run_id']}[/green] -> logged turn #{res['turns_count']}")
 
 
 @app.command()

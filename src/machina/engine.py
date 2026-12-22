@@ -454,3 +454,130 @@ class MachinaEngine:
             "unlocked_tasks": [t.id for t in refreshed_tasks if t.status == TaskStatus.READY],
             "pr_url": refreshed_run.pr_url if refreshed_run else None,
         }
+
+    async def complete_fast_run(
+        self,
+        run_id: str,
+        summary: str,
+        *,
+        status: str = "completed",
+        files_changed: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Complete a Fast Mode burst and persist its agent summary for the Machina TUI."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+
+        status_key = status.strip().lower()
+        status_map = {
+            "completed": RunStatus.COMPLETED,
+            "done": RunStatus.COMPLETED,
+            "failed": RunStatus.FAILED,
+            "aborted": RunStatus.ABORTED,
+        }
+        if status_key not in status_map:
+            raise ValueError(
+                f"Invalid status {status!r}; expected 'completed', 'failed', or 'aborted'"
+            )
+        target_status = status_map[status_key]
+
+        metrics = dict(run.baseline_metrics or {})
+        metrics["mode"] = "fast"
+        clean_summary = summary.strip()[:2000]
+        metrics["summary"] = clean_summary
+        metrics["completed_via"] = "mcp"
+        metrics["status_message"] = (
+            "Ready for follow-up"
+            if target_status == RunStatus.COMPLETED
+            else f"Burst {target_status.value}"
+        )
+        clean_files = [f.strip() for f in (files_changed or []) if f and f.strip()]
+        if clean_files:
+            metrics["files_changed"] = clean_files[:30]
+
+        turns = list(metrics.get("turns") or [])
+        if clean_summary or clean_files:
+            turns.append(
+                {
+                    "role": "assistant",
+                    "text": clean_summary,
+                    "files_changed": clean_files[:30],
+                    "model": str(metrics.get("model") or ""),
+                    "status": target_status.value,
+                }
+            )
+            metrics["turns"] = turns[-30:]
+
+        await self.store.update_run_metrics(run_id, metrics)
+        await self.store.update_run_status(run_id, target_status)
+        await self.store.append_event(
+            run_id,
+            "fast_burst_completed" if target_status == RunStatus.COMPLETED else "fast_burst_failed",
+            {
+                "status": target_status.value,
+                "summary": clean_summary[:300],
+                "files_changed": clean_files[:15],
+            },
+        )
+        return {
+            "run_id": run_id,
+            "status": target_status.value,
+            "summary": clean_summary,
+            "files_changed": clean_files,
+        }
+
+    async def update_fast_status(self, run_id: str, message: str) -> dict[str, Any]:
+        """Update the live single-line status message for a Fast Mode burst."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        clean = message.strip()[:240]
+        metrics = dict(run.baseline_metrics or {})
+        metrics["mode"] = "fast"
+        metrics["status_message"] = clean
+        await self.store.update_run_metrics(run_id, metrics)
+        await self.store.append_event(run_id, "fast_status", {"message": clean})
+        return {"run_id": run_id, "status_message": clean}
+
+    async def record_run_output(
+        self,
+        run_id: str,
+        summary: str,
+        *,
+        role: str = "assistant",
+        task_id: str | None = None,
+        files_changed: list[str] | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Append a model/user output turn to a run's persistent conversation log."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        clean_text = summary.strip()[:2000]
+        clean_files = [f.strip() for f in (files_changed or []) if f and f.strip()]
+        metrics = dict(run.baseline_metrics or {})
+        turns = list(metrics.get("turns") or [])
+        turns.append(
+            {
+                "role": role,
+                "text": clean_text,
+                "task_id": task_id or "",
+                "files_changed": clean_files[:30],
+                "model": (model or str(metrics.get("model") or "")),
+            }
+        )
+        metrics["turns"] = turns[-30:]
+        if role == "assistant" and clean_text:
+            metrics["summary"] = clean_text
+        await self.store.update_run_metrics(run_id, metrics)
+        await self.store.append_event(
+            run_id,
+            "run_output",
+            {"role": role, "summary": clean_text[:300], "files_changed": clean_files[:15]},
+            task_id=task_id,
+        )
+        return {
+            "run_id": run_id,
+            "turns_count": len(metrics["turns"]),
+            "summary": clean_text,
+        }

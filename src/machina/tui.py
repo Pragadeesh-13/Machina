@@ -444,7 +444,7 @@ class MachinaTUI(App[None]):
         width: auto;
         height: 1;
         padding: 0 1;
-        margin: 0 1 0 1;
+        margin: 0 1 0 0;
         color: #c4b5fd;
         background: #1e1635;
     }
@@ -990,8 +990,8 @@ class MachinaTUI(App[None]):
     def _threads_picker_label(self) -> str:
         saved = int(bool(self._t3_plan_thread_id)) + int(bool(self._t3_exec_thread_id))
         if saved == 0:
-            return "Threads: fresh"
-        return f"Threads: {saved}/2"
+            return "Threads: new"
+        return f"Threads {saved}/2"
 
     def _toggle_threads_picker(self) -> None:
         box = self.query_one("#threads-picker-box", Vertical)
@@ -1855,23 +1855,23 @@ class MachinaTUI(App[None]):
         txt.append("Think  ", style="#e4e4e7")
         txt.append(f"{self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL}\n", style="#c4b5fd")
         plan_short = (
-            (self._t3_plan_thread_id[:12] + "…")
-            if len(self._t3_plan_thread_id) > 13
+            (self._t3_plan_thread_id[:9] + "…")
+            if len(self._t3_plan_thread_id) > 10
             else (self._t3_plan_thread_id or "fresh")
         )
         exec_short = (
-            (self._t3_exec_thread_id[:12] + "…")
-            if len(self._t3_exec_thread_id) > 13
+            (self._t3_exec_thread_id[:9] + "…")
+            if len(self._t3_exec_thread_id) > 10
             else (self._t3_exec_thread_id or "fresh")
         )
         txt.append("• ", style=_BRAND_PURPLE if self._t3_plan_thread_id else "#52525b")
-        txt.append("Plan   ", style="#e4e4e7")
+        txt.append("Plan  ", style="#e4e4e7")
         txt.append(
             f"{plan_short}\n",
             style="#a6e3a1" if self._t3_plan_thread_id else "#71717a",
         )
         txt.append("• ", style=_BRAND_PURPLE if self._t3_exec_thread_id else "#52525b")
-        txt.append("Exec   ", style="#e4e4e7")
+        txt.append("Exec  ", style="#e4e4e7")
         txt.append(
             f"{exec_short}\n",
             style="#a6e3a1" if self._t3_exec_thread_id else "#71717a",

@@ -3441,7 +3441,7 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
-        assert "Threads: fresh" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads: new" in str(app.query_one("#threads-picker-btn", Static).render())
 
         await pilot.click("#threads-picker-btn")
         assert app.query_one("#threads-picker-box", Vertical).display is True
@@ -3453,7 +3453,7 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
         assert app._t3_plan_thread_id == "plan-ui-1"
         assert app._t3_exec_thread_id == "exec-ui-2"
-        assert "Threads: 2/2" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads 2/2" in str(app.query_one("#threads-picker-btn", Static).render())
         sidebar = str(app.query_one("#sidebar-content", Static).render())
         assert "plan-ui-1" in sidebar
         assert "exec-ui-2" in sidebar
@@ -3463,12 +3463,12 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
         await pilot.click("#tp-plan-new")
         assert app._t3_plan_thread_id == ""
-        assert "Threads: 1/2" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads 1/2" in str(app.query_one("#threads-picker-btn", Static).render())
 
         await pilot.click("#tp-clear-both")
         assert app._t3_plan_thread_id == ""
         assert app._t3_exec_thread_id == ""
-        assert "Threads: fresh" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads: new" in str(app.query_one("#threads-picker-btn", Static).render())
 
 
 @pytest.mark.asyncio

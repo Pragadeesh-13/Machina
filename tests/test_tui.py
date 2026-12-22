@@ -507,14 +507,24 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         bar = app.query_one("#attachments-bar")
         assert bar.display is False
 
-        # Clicking '+' prefills '/attach ' and focuses prompt
-        await pilot.click("#prompt-attach")
-        await pilot.pause()
-        assert prompt.value == "/attach "
-        assert prompt.has_focus is True
+        # '+' attach button and /attach command are removed
+        assert list(app.query("#prompt-attach")) == []
+        assert all(cmd != "/attach" for cmd, _, _ in MachinaTUI._SLASH_COMMANDS)
 
-        # Attach via /attach command (relative path)
+        # /attach is excluded from slash autocomplete menu
+        prompt.value = "/at"
+        await pilot.pause()
+        assert "/attach" not in str(app.query_one("#slash-menu").render())
+
+        # /attach is no longer handled as an attach command
         prompt.value = "/attach mockup.png"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert bar.display is False
+        assert app._attached_images == []
+
+        # Attach via standalone relative image path (auto-attach)
+        prompt.value = "mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert bar.display is True
@@ -522,8 +532,8 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         chip0 = app.query_one("#att-chip-0", Static)
         assert "mockup.png" in str(chip0.render())
 
-        # Invalid /attach shows error without modifying attachments
-        prompt.value = "/attach missing.png"
+        # Invalid standalone image path shows error without modifying attachments
+        prompt.value = "./missing.png"
         await pilot.press("enter")
         await pilot.pause()
         assert "Attach failed" in str(app.query_one("#command-log", Static).render())
@@ -558,7 +568,7 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         assert bar.display is False
 
         # Re-attach and verify handoff prompt includes Attached images and clears bar
-        prompt.value = "/attach mockup.png"
+        prompt.value = "mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [img1.resolve()]
@@ -620,7 +630,7 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
                 )
 
         app._injected_planner = _FakePlanner()  # type: ignore[assignment]
-        prompt.value = "/attach mockup.png"
+        prompt.value = "mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [img1.resolve()]
@@ -651,13 +661,8 @@ async def test_tui_photo_attachments_hardening(
         bar = app.query_one("#attachments-bar")
         cmd_log = app.query_one("#command-log", Static)
 
-        # Clicking '+' with existing draft text preserves the draft and hints /attach <path>
-        prompt.value = "Fix button spacing in header"
-        await pilot.click("#prompt-attach")
-        await pilot.pause()
-        assert prompt.value == "Fix button spacing in header"
-        assert prompt.has_focus is True
-        assert "/attach <path>" in str(cmd_log.render())
+        # '#' prompt-attach icon is absent from the input box
+        assert list(app.query("#prompt-attach")) == []
 
         # Filenames with Rich markup brackets render literally in chips and handoff prompt
         prompt.value = str(bracket_img)
@@ -675,7 +680,7 @@ async def test_tui_photo_attachments_hardening(
         assert app._attached_images == []
         assert bar.display is False
 
-        prompt.value = '/attach "screen [1].png"'
+        prompt.value = '"screen [1].png"'
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [bracket_img.resolve()]
@@ -685,7 +690,7 @@ async def test_tui_photo_attachments_hardening(
         await pilot.pause()
         assert app._attached_images == []
 
-        prompt.value = "/attach screen [1].png"
+        prompt.value = "screen [1].png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [bracket_img.resolve()]

@@ -1,0 +1,53 @@
+{
+  "capturedAt": "2026-12-22T13:46:02Z",
+  "sources": [
+    "t3 usage tokens --since 2026-12-20 --until 2026-12-22",
+    "session transcript.jsonl (conversation 07d89d0d-6f72-4bd9-9038-d336e925315b)"
+  ],
+  "model": "gemini-4-helium",
+  "dailyBuckets": [
+    {
+      "day": "2026-12-21",
+      "label": "before_fresh_threads",
+      "sessions": 10,
+      "records": 384,
+      "uncachedInputTokens": 5735907,
+      "cachedInputTokens": 62648529,
+      "outputTokens": 226592,
+      "cacheHitRatePct": 91.6,
+      "uncachedInputPerRequest": 14937,
+      "costUsd": 15.00,
+      "costPerRequestUsd": 0.0391,
+      "cacheSavingsUsd": 89.27
+    },
+    {
+      "day": "2026-12-22",
+      "label": "after_reused_thread",
+      "sessions": 1,
+      "records": 108,
+      "uncachedInputTokens": 338197,
+      "cachedInputTokens": 10465306,
+      "outputTokens": 64932,
+      "cacheHitRatePct": 96.9,
+      "uncachedInputPerRequest": 3131,
+      "costUsd": 1.78,
+      "costPerRequestUsd": 0.0165,
+      "cacheSavingsUsd": 14.91
+    }
+  ],
+  "comparisonDeltas": {
+    "uncachedInputPerRequestPct": -79.0,
+    "cacheHitRatePts": 5.3,
+    "costPerRequestPct": -57.8
+  },
+  "sessionTurnEntry": [
+    { "turn": 1, "state": "cold", "firstUncachedInput": 16703, "firstCachedInput": 0, "sumInput": 16703, "sumCached": 0, "sumOutput": 31 },
+    { "turn": 2, "state": "cold", "firstUncachedInput": 16958, "firstCachedInput": 0, "sumInput": 168832, "sumCached": 3363779, "sumOutput": 25908 },
+    { "turn": 3, "state": "warm", "firstUncachedInput": 3700, "firstCachedInput": 95331, "sumInput": 16114, "sumCached": 587903, "sumOutput": 1703 },
+    { "turn": 4, "state": "warm", "firstUncachedInput": 2740, "firstCachedInput": 101357, "sumInput": 60078, "sumCached": 2566621, "sumOutput": 16336 },
+    { "turn": 5, "state": "warm", "firstUncachedInput": 3285, "firstCachedInput": 129710, "sumInput": 13649, "sumCached": 659727, "sumOutput": 2456 },
+    { "turn": 6, "state": "warm", "firstUncachedInput": 2201, "firstCachedInput": 134766, "sumInput": 27500, "sumCached": 1531620, "sumOutput": 6913 },
+    { "turn": 7, "state": "warm", "firstUncachedInput": 2678, "firstCachedInput": 147159, "sumInput": 15350, "sumCached": 760351, "sumOutput": 8182 },
+    { "turn": 8, "state": "warm", "firstUncachedInput": 2310, "firstCachedInput": 158318, "sumInput": 7964, "sumCached": 318866, "sumOutput": 1654 }
+  ]
+}

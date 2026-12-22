@@ -38,6 +38,7 @@ class DefaultsConfig(BaseModel):
     base_branch: str = "main"
     t3_provider: str | None = None
     t3_model: str | None = None
+    t3_thought_level: str | None = None
     t3_plan_thread_id: str | None = None
     t3_exec_thread_id: str | None = None
 

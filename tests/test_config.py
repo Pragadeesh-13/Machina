@@ -81,3 +81,19 @@ def test_defaults_t3_plan_and_exec_threads_roundtrip(tmp_path: Path) -> None:
     partial = load_config(tmp_path)
     assert partial.defaults.t3_plan_thread_id == "plan-thread-1"
     assert partial.defaults.t3_exec_thread_id is None
+
+
+def test_defaults_t3_thought_level_roundtrip(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    cfg = detect_repo_config(tmp_path)
+    assert cfg.defaults.t3_thought_level is None
+
+    cfg.defaults.t3_thought_level = "medium"
+    save_config(tmp_path, cfg)
+
+    loaded = load_config(tmp_path)
+    assert loaded.defaults.t3_thought_level == "medium"
+
+    loaded.defaults.t3_thought_level = "high"
+    save_config(tmp_path, loaded)
+    assert load_config(tmp_path).defaults.t3_thought_level == "high"

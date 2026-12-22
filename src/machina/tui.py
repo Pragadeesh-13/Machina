@@ -189,6 +189,9 @@ _T3_MODEL_PRESETS: list[tuple[str, str, str]] = [
     ("codex", "gpt-6-luna", "GPT-6 Luna (codex)"),
 ]
 
+_T3_THOUGHT_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+_DEFAULT_T3_THOUGHT_LEVEL: str = "medium"
+
 
 def _looks_like_explicit_image_path(raw: str) -> bool:
     """Return True when input uses explicit path syntax plus a supported image extension."""
@@ -451,7 +454,9 @@ class MachinaTUI(App[None]):
         background: #4c1d95;
     }
 
-    #model-picker-box {
+    #model-picker-box,
+    #thought-picker-box,
+    #threads-picker-box {
         height: auto;
         max-height: 12;
         border: round #8b5cf6;
@@ -461,10 +466,45 @@ class MachinaTUI(App[None]):
         display: none;
     }
 
-    #model-picker-header {
+    #model-picker-header,
+    #thought-picker-header,
+    #threads-picker-header {
         height: 1;
         color: #c4b5fd;
         text-style: bold;
+    }
+
+    .tp-row {
+        height: 1;
+        margin: 0 0 1 0;
+        align: left middle;
+    }
+
+    .tp-label {
+        width: 6;
+        height: 1;
+        color: #a1a1aa;
+    }
+
+    .tp-input {
+        width: 1fr;
+        height: 1;
+        border: none;
+        background: #14111f;
+        color: #f4f4f5;
+        padding: 0 1;
+        margin: 0 1 0 0;
+    }
+
+    .tp-input:focus {
+        border: none;
+        background: #221b38;
+        background-tint: transparent;
+    }
+
+    .tp-actions {
+        height: 1;
+        align: left middle;
     }
 
     .model-opt {
@@ -690,6 +730,7 @@ class MachinaTUI(App[None]):
         self._review_t3_thread_id: str | None = None
         self._t3_provider: str = ""
         self._t3_model: str = ""
+        self._t3_thought_level: str = _DEFAULT_T3_THOUGHT_LEVEL
         self._t3_plan_thread_id: str = ""
         self._t3_exec_thread_id: str = ""
 
@@ -768,12 +809,55 @@ class MachinaTUI(App[None]):
                         id=f"model-opt-{idx}",
                         classes="model-opt",
                     )
+            with Vertical(id="thought-picker-box"):
+                yield Static(
+                    "Thinking level (used when creating new T3 Code threads)",
+                    id="thought-picker-header",
+                )
+                for level in _T3_THOUGHT_LEVELS:
+                    yield Static(
+                        f"  {level}",
+                        id=f"thought-opt-{level}",
+                        classes="model-opt",
+                    )
+            with Vertical(id="threads-picker-box"):
+                yield Static(
+                    "T3 Code Threads · reuse context across runs (leave blank or click New for fresh)",
+                    id="threads-picker-header",
+                )
+                with Horizontal(classes="tp-row"):
+                    yield Static("Plan:", classes="tp-label")
+                    yield Input(
+                        value="",
+                        placeholder="fresh on next plan (or paste thread id)",
+                        id="tp-plan-input",
+                        classes="tp-input",
+                        select_on_focus=False,
+                    )
+                    yield Static("Save", id="tp-plan-save", classes="action-btn -approve")
+                    yield Static("New", id="tp-plan-new", classes="action-btn -neutral")
+                with Horizontal(classes="tp-row"):
+                    yield Static("Exec:", classes="tp-label")
+                    yield Input(
+                        value="",
+                        placeholder="fresh on next run (or paste thread id)",
+                        id="tp-exec-input",
+                        classes="tp-input",
+                        select_on_focus=False,
+                    )
+                    yield Static("Save", id="tp-exec-save", classes="action-btn -approve")
+                    yield Static("New", id="tp-exec-new", classes="action-btn -neutral")
+                with Horizontal(classes="tp-actions"):
+                    yield Static("Clear both", id="tp-clear-both", classes="action-btn -danger")
+                    yield Static("Close", id="tp-close", classes="action-btn -neutral")
             with Horizontal(id="guided-bar"):
                 yield Static("New run:", id="guided-label")
                 yield Static("Feature", id="prof-feature", classes="profile-chip")
                 yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
                 yield Static("Optimize", id="prof-optimize", classes="profile-chip")
                 yield Static("Model: pick…", id="model-picker-btn", classes="model-chip")
+                yield Static("Think: medium", id="thought-picker-btn", classes="model-chip")
+                yield Static("Threads", id="threads-picker-btn", classes="model-chip")
                 yield Static("", id="guided-hint")
             with Horizontal(id="attachments-bar"):
                 pass
@@ -792,8 +876,10 @@ class MachinaTUI(App[None]):
         self.query_one("#stream").can_focus = False
         self.query_one("#sidebar").can_focus = False
         self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
+        self._t3_thought_level = self._resolve_initial_t3_thought_level()
         self._t3_plan_thread_id, self._t3_exec_thread_id = self._resolve_initial_t3_threads()
         self._sync_model_widgets()
+        self._sync_thought_widgets()
         self._sync_thread_widgets()
         self._update_responsive_logo()
         self._focus_prompt()
@@ -840,9 +926,94 @@ class MachinaTUI(App[None]):
             cfg_exec = ""
         return (env_plan or cfg_plan, env_exec or cfg_exec)
 
+    def _resolve_initial_t3_thought_level(self) -> str:
+        env_level = os.environ.get("MACHINA_T3_THOUGHT_LEVEL", "").strip().lower()
+        if env_level in _T3_THOUGHT_LEVELS:
+            return env_level
+        with contextlib.suppress(Exception):
+            cfg = load_config(self.repo_path)
+            cfg_level = (cfg.defaults.t3_thought_level or "").strip().lower()
+            if cfg_level in _T3_THOUGHT_LEVELS:
+                return cfg_level
+        return _DEFAULT_T3_THOUGHT_LEVEL
+
+    def _thought_picker_label(self) -> str:
+        level = self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL
+        return f"Think: {level}"
+
+    def _sync_thought_widgets(self) -> None:
+        current = self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL
+        with contextlib.suppress(Exception):
+            self.query_one("#thought-picker-btn", Static).update(self._thought_picker_label())
+        for level in _T3_THOUGHT_LEVELS:
+            with contextlib.suppress(Exception):
+                opt = self.query_one(f"#thought-opt-{level}", Static)
+                is_active = current == level
+                prefix = "✓ " if is_active else "  "
+                opt.update(f"{prefix}{level}")
+                opt.set_class(is_active, "-selected")
+
+    def _toggle_thought_picker(self) -> None:
+        box = self.query_one("#thought-picker-box", Vertical)
+        if not box.display:
+            if self._slash_matches:
+                self._hide_slash_menu()
+            self.query_one("#model-picker-box", Vertical).display = False
+            self.query_one("#threads-picker-box", Vertical).display = False
+            self._sync_thought_widgets()
+            box.display = True
+        else:
+            box.display = False
+
+    def _apply_t3_thought_level(self, level: str) -> None:
+        clean = level.strip().lower()
+        if clean not in _T3_THOUGHT_LEVELS:
+            self._show(
+                Text("Thinking level must be one of: low, medium, high.", style="#f38ba8")
+            )
+            return
+        self._t3_thought_level = clean
+        self._sync_thought_widgets()
+        self.query_one("#thought-picker-box", Vertical).display = False
+        try:
+            try:
+                cfg = load_config(self.repo_path)
+            except FileNotFoundError:
+                cfg = detect_repo_config(self.repo_path)
+            cfg.defaults.t3_thought_level = clean
+            save_config(self.repo_path, cfg)
+            self._show(Text(f"✓ Thinking level set to {clean} (saved)", style="#a6e3a1"))
+        except Exception:  # noqa: BLE001
+            self._show(Text(f"✓ Thinking level set to {clean}", style="#a6e3a1"))
+        self._update_sidebar()
+
+    def _threads_picker_label(self) -> str:
+        saved = int(bool(self._t3_plan_thread_id)) + int(bool(self._t3_exec_thread_id))
+        if saved == 0:
+            return "Threads: fresh"
+        return f"Threads: {saved}/2"
+
+    def _toggle_threads_picker(self) -> None:
+        box = self.query_one("#threads-picker-box", Vertical)
+        if not box.display:
+            if self._slash_matches:
+                self._hide_slash_menu()
+            self.query_one("#model-picker-box", Vertical).display = False
+            self.query_one("#thought-picker-box", Vertical).display = False
+            self._sync_thread_widgets()
+            box.display = True
+        else:
+            box.display = False
+
     def _sync_thread_widgets(self) -> None:
         with contextlib.suppress(Exception):
             self.query_one("#ho-thread", Input).value = self._t3_exec_thread_id
+        with contextlib.suppress(Exception):
+            self.query_one("#tp-plan-input", Input).value = self._t3_plan_thread_id
+        with contextlib.suppress(Exception):
+            self.query_one("#tp-exec-input", Input).value = self._t3_exec_thread_id
+        with contextlib.suppress(Exception):
+            self.query_one("#threads-picker-btn", Static).update(self._threads_picker_label())
 
     def _persist_t3_thread(self, role: str, thread_id: str | None) -> bool:
         clean = (thread_id or "").strip() or None
@@ -852,7 +1023,9 @@ class MachinaTUI(App[None]):
             self._t3_plan_thread_id = clean or ""
         else:
             self._t3_exec_thread_id = clean or ""
-            self._sync_thread_widgets()
+        self._sync_thread_widgets()
+        with contextlib.suppress(Exception):
+            self._update_sidebar()
         try:
             try:
                 cfg = load_config(self.repo_path)
@@ -923,6 +1096,8 @@ class MachinaTUI(App[None]):
         if not box.display:
             if self._slash_matches:
                 self._hide_slash_menu()
+            self.query_one("#thought-picker-box", Vertical).display = False
+            self.query_one("#threads-picker-box", Vertical).display = False
             self._sync_model_widgets()
             box.display = True
         else:
@@ -1112,12 +1287,17 @@ class MachinaTUI(App[None]):
 
     def _click_hits_handoff_input(self, event: events.MouseEvent) -> Input | None:
         box = self.query_one("#handoff-box", Vertical)
-        if not box.display:
-            return None
-        for iid in ("#ho-provider", "#ho-model", "#ho-thread"):
-            inp = self.query_one(iid, Input)
-            if inp.region.contains(int(event.screen_x), int(event.screen_y)):
-                return inp
+        if box.display:
+            for iid in ("#ho-provider", "#ho-model", "#ho-thread"):
+                inp = self.query_one(iid, Input)
+                if inp.region.contains(int(event.screen_x), int(event.screen_y)):
+                    return inp
+        tbox = self.query_one("#threads-picker-box", Vertical)
+        if tbox.display:
+            for iid in ("#tp-plan-input", "#tp-exec-input"):
+                inp = self.query_one(iid, Input)
+                if inp.region.contains(int(event.screen_x), int(event.screen_y)):
+                    return inp
         return None
 
     async def on_mouse_down(self, event: events.MouseDown) -> None:
@@ -1374,6 +1554,42 @@ class MachinaTUI(App[None]):
         if wid == "model-picker-btn":
             self._toggle_model_picker()
             return
+        if wid == "thought-picker-btn":
+            self._toggle_thought_picker()
+            return
+        if wid is not None and wid.startswith("thought-opt-"):
+            level = wid.removeprefix("thought-opt-")
+            self._apply_t3_thought_level(level)
+            return
+        if wid == "threads-picker-btn":
+            self._toggle_threads_picker()
+            return
+        if wid == "tp-plan-save":
+            val = self.query_one("#tp-plan-input", Input).value.strip()
+            self._apply_t3_thread("plan", val or None)
+            return
+        if wid == "tp-plan-new":
+            self._apply_t3_thread("plan", None)
+            return
+        if wid == "tp-exec-save":
+            val = self.query_one("#tp-exec-input", Input).value.strip()
+            self._apply_t3_thread("exec", val or None)
+            return
+        if wid == "tp-exec-new":
+            self._apply_t3_thread("exec", None)
+            return
+        if wid == "tp-clear-both":
+            self._persist_t3_thread("plan", None)
+            self._persist_t3_thread("exec", None)
+            self._show(
+                Text("✓ Cleared saved plan and exec threads — next runs start fresh.", style="#a6e3a1")
+            )
+            return
+        if wid == "tp-close":
+            self.query_one("#threads-picker-box", Vertical).display = False
+            return
+        if wid in ("tp-plan-input", "tp-exec-input"):
+            return
         if wid is not None and wid.startswith("model-opt-"):
             try:
                 idx = int(wid.removeprefix("model-opt-"))
@@ -1425,6 +1641,16 @@ class MachinaTUI(App[None]):
                     return
             elif event.key == "escape" and self.query_one("#model-picker-box", Vertical).display:
                 self.query_one("#model-picker-box", Vertical).display = False
+                event.stop()
+                event.prevent_default()
+                return
+            elif event.key == "escape" and self.query_one("#thought-picker-box", Vertical).display:
+                self.query_one("#thought-picker-box", Vertical).display = False
+                event.stop()
+                event.prevent_default()
+                return
+            elif event.key == "escape" and self.query_one("#threads-picker-box", Vertical).display:
+                self.query_one("#threads-picker-box", Vertical).display = False
                 event.stop()
                 event.prevent_default()
                 return
@@ -1578,6 +1804,9 @@ class MachinaTUI(App[None]):
             self._starting_postgres,
             bool(self.docker_version),
             self._t3_model,
+            self._t3_thought_level,
+            self._t3_plan_thread_id,
+            self._t3_exec_thread_id,
             self._new_run_page,
             active.id if active is not None else None,
             len(ongoing),
@@ -1622,6 +1851,31 @@ class MachinaTUI(App[None]):
             txt.append("• ", style=_BRAND_PURPLE)
             txt.append("Model  ", style="#e4e4e7")
             txt.append(f"{self._t3_model}\n", style="#c4b5fd")
+        txt.append("• ", style=_BRAND_PURPLE)
+        txt.append("Think  ", style="#e4e4e7")
+        txt.append(f"{self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL}\n", style="#c4b5fd")
+        plan_short = (
+            (self._t3_plan_thread_id[:12] + "…")
+            if len(self._t3_plan_thread_id) > 13
+            else (self._t3_plan_thread_id or "fresh")
+        )
+        exec_short = (
+            (self._t3_exec_thread_id[:12] + "…")
+            if len(self._t3_exec_thread_id) > 13
+            else (self._t3_exec_thread_id or "fresh")
+        )
+        txt.append("• ", style=_BRAND_PURPLE if self._t3_plan_thread_id else "#52525b")
+        txt.append("Plan   ", style="#e4e4e7")
+        txt.append(
+            f"{plan_short}\n",
+            style="#a6e3a1" if self._t3_plan_thread_id else "#71717a",
+        )
+        txt.append("• ", style=_BRAND_PURPLE if self._t3_exec_thread_id else "#52525b")
+        txt.append("Exec   ", style="#e4e4e7")
+        txt.append(
+            f"{exec_short}\n",
+            style="#a6e3a1" if self._t3_exec_thread_id else "#71717a",
+        )
 
         ongoing, completed = self._partition_runs()
         active = self._active_run()
@@ -3917,6 +4171,7 @@ class MachinaTUI(App[None]):
                         existing_thread_id=existing_thread_id,
                         provider=prov,
                         model=model,
+                        thought_level=self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL,
                         timeout=30,
                         which_fn=shutil.which,
                         run_fn=subprocess.run,
@@ -3986,7 +4241,7 @@ class MachinaTUI(App[None]):
                 except Exception:  # noqa: BLE001
                     prov = self._t3_provider.strip()
                     model = self._t3_model.strip()
-                thought_level = "low" if prov.startswith("antigravity") else None
+                thought_level = self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL
                 result = await asyncio.to_thread(
                     dispatch_t3_prompt,
                     repo_path=repo,
@@ -4125,6 +4380,12 @@ class MachinaTUI(App[None]):
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id in ("ho-provider", "ho-model", "ho-thread"):
             await self._handle_handoff_action("ho-send-t3")
+            return
+        if event.input.id == "tp-plan-input":
+            self._apply_t3_thread("plan", event.value.strip() or None)
+            return
+        if event.input.id == "tp-exec-input":
+            self._apply_t3_thread("exec", event.value.strip() or None)
             return
         raw = event.value.strip()
         if self._slash_matches and raw.startswith("/") and " " not in raw:

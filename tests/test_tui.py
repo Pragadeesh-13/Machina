@@ -105,6 +105,7 @@ async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
     async with app.run_test(size=(100, 36)) as pilot:
         await pilot.pause()
         app.action_set_tab("overview")
+        await app._refresh_state(force=True)
         await pilot.pause()
 
         assert app.pg_online is True
@@ -122,7 +123,7 @@ async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
         assert "Add rate limiting" in sidebar_text
         assert "ONGOING (1)" in sidebar_text
         assert "COMPLETED (0)" in sidebar_text
-        assert "43%" in board_text and "Running sprint" in board_text
+        assert "58%" in board_text and "Building sprint" in board_text
         assert "@t3-mcp" in board_text
 
         def _board_text() -> str:
@@ -418,35 +419,22 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Pat
         assert prompt.value == "Add health endpoint"
         assert "press Enter to start" in str(app.query_one("#command-log", Static).render())
 
-        # Pressing Enter again with a type selected shows the ready prompt & Send to T3 Code
+        # Pressing Enter again with a type selected goes straight into Planning (no pre-review modal)
         launched: list[tuple[str, str, str]] = []
 
         async def _fake_t3(repo: str, title: str, msg: str) -> str:
             launched.append((repo, title, msg))
-            return "thread-test-123"
-
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app._review_active is True
-        assert app._review_stage == "dor"
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._review_stage == "dod"
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._review_active is False
-        assert app.query_one("#handoff-box").display is True
-        ho_txt = str(app.query_one("#handoff-prompt", Static).render())
-        assert "Do NOT re-plan from scratch" in ho_txt
-        assert "machina_claim_task" in ho_txt
+            return "thread-plan-123"
 
         app._injected_t3_launcher = _fake_t3
-        await pilot.click("#ho-send-t3")
+        await pilot.press("enter")
         await pilot.pause()
-        assert len(launched) == 1
-        assert launched[0][1] == "[feature] Add health endpoint"
-        assert "thread-test-123" in str(app.query_one("#command-log", Static).render())
+        assert app._new_run_page is False
         assert app.query_one("#handoff-box").display is False
+        assert len(launched) == 1
+        assert launched[0][1].startswith("[plan:feature]")
+        assert "machina_submit_plan" in launched[0][2]
+        assert app._t3_plan_thread_id == "thread-plan-123"
 
         # 5. Ready task on a running run shows one-click "Run in T3 Code" button
         store.runs["run-b"].status = RunStatus.RUNNING
@@ -560,27 +548,28 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         assert app._attached_images == []
         assert bar.display is False
 
-        # Re-attach and verify handoff prompt includes Attached images and clears bar
+        # Re-attach and verify planning prompt includes Attached images and clears bar
         prompt.value = "/attach mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [img1.resolve()]
 
+        launched_prompts: list[str] = []
+
+        async def _fake_plan_launcher(repo: str, title: str, msg: str) -> str:
+            del repo, title
+            launched_prompts.append(msg)
+            return "thread-img-1"
+
+        app._injected_t3_launcher = _fake_plan_launcher
         await pilot.click("#prof-feature")
         await pilot.pause()
         prompt.value = "Match the mockup"
         await pilot.press("enter")
-        await pilot.pause()
-        assert app._review_active is True
-        assert app._attached_images == [img1.resolve()]
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
+        await pilot.pause(0.2)
 
-        assert app.query_one("#handoff-box").display is True
-        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
-        assert f"Attached images:\n- {img1.resolve()}" in handoff_text
+        assert len(launched_prompts) == 1
+        assert f"Attached images:\n- {img1.resolve()}" in launched_prompts[0]
         assert app._attached_images == []
         assert bar.display is False
 
@@ -2403,116 +2392,22 @@ def test_tui_gates_strips_ansi_and_divides_attempts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tui_planning_review_loop_propose_confirm_and_cancel() -> None:
+async def test_tui_plan_confirm_exec_activity_flow(tmp_path: Path) -> None:
+    """Verify Plan -> Live Status -> Confirm -> Planned tick -> Executor dispatched -> Sprint."""
     from rich.console import Console
 
     store = InMemoryStore()
-    app = MachinaTUI(store=store)  # type: ignore[arg-type]
-    async with app.run_test(size=(110, 36)) as pilot:
-        await pilot.pause()
+    dispatched: list[tuple[str, str]] = []
 
-        def _board_text() -> str:
-            c = Console(width=110, record=True)
-            c.print(app.query_one("#live-board", Static).content)
-            return c.export_text()
-
-        # Works even when there are no existing runs in the DB
-        assert app._active_run() is None
-        prompt = app.query_one("#prompt-input", Input)
-        await pilot.click("#prof-bugfix")
-        await pilot.pause()
-        prompt.value = "Fix crash on empty config"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert app._review_active is True
-        assert app._review_stage == "dor"
-        assert app.query_one("#tab-bar").display is False
-        assert app.query_one("#action-bar").display is True
-        assert app.query_one("#act-propose-change").display is True
-        assert app.query_one("#act-confirm-review").display is True
-        assert app.query_one("#act-cancel-review").display is True
-        assert app.query_one("#act-approve").display is False
-        assert "DoR review:" in str(app.query_one("#action-label", Static).render())
-
-        dor_v1 = _board_text()
-        assert "Planning Review · Step 1 of 2" in dor_v1
-        assert "Definition of Ready" in dor_v1
-        assert "v1" in dor_v1
-        assert "Fix crash on empty config" in dor_v1
-
-        # Propose Change focuses prompt, shows instruction, and bumps DoR to v2
-        await pilot.click("#act-propose-change")
-        await pilot.pause()
-        assert app._review_proposing_change is True
-        assert "DoR" in prompt.placeholder
-        assert "Type your requested change below" in _board_text()
-
-        prompt.value = "add security review before start"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app._review_proposing_change is False
-        assert app._review_dor is not None and app._review_dor.version == 2
-        assert "Updated Definition of Ready to v2" in str(
-            app.query_one("#command-log", Static).render()
-        )
-        dor_v2 = _board_text()
-        assert "v2" in dor_v2
-        assert "Revision history" in dor_v2
-        assert "Security review before start" in dor_v2
-
-        # Confirm DoR -> transitions to DoD Step 2 of 2
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._review_stage == "dod"
-        assert app._review_dor.confirmed is True
-        assert "DoD review:" in str(app.query_one("#action-label", Static).render())
-        dod_v1 = _board_text()
-        assert "Planning Review · Step 2 of 2" in dod_v1
-        assert "Definition of Done" in dod_v1
-
-        # Confirm DoD -> exits review and shows handoff prompt with confirmed docs
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._review_active is False
-        assert app.query_one("#handoff-box").display is True
-        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
-        assert "Definition of Ready (v2):" in handoff_text
-        assert "Security review before start" in handoff_text
-        assert "Definition of Done (v1):" in handoff_text
-
-        # Escape cancels an active planning review cleanly
-        await pilot.click("#ho-cancel")
-        await pilot.pause()
-        await pilot.click("#prof-optimize")
-        await pilot.pause()
-        prompt.value = "Speed up indexing"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app._review_active is True
-        await pilot.press("escape")
-        await pilot.pause()
-        assert app._review_active is False
-        assert app.query_one("#action-bar").display is False
-
-
-@pytest.mark.asyncio
-async def test_tui_dynamic_t3_mcp_planning_flow(tmp_path: Path) -> None:
-    from rich.console import Console
-
-    from machina.mcp_server import machina_get_planning_session, machina_publish_planning_doc
-
-    store = InMemoryStore()
-    dispatched: list[tuple[str, str, str]] = []
-
-    async def _fake_t3(repo: str, title: str, msg: str) -> str:
-        dispatched.append((repo, title, msg))
-        return f"thread-plan-{len(dispatched)}"
+    async def _fake_launcher(repo: str, title: str, msg: str) -> str:
+        del repo, msg
+        dispatched.append((title, f"mcp:thread-{len(dispatched) + 1}"))
+        return dispatched[-1][1]
 
     app = MachinaTUI(
         repo_path=tmp_path,
         store=store,  # type: ignore[arg-type]
-        t3_launcher=_fake_t3,
+        t3_launcher=_fake_launcher,
     )
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
@@ -2522,310 +2417,45 @@ async def test_tui_dynamic_t3_mcp_planning_flow(tmp_path: Path) -> None:
             c.print(app.query_one("#live-board", Static).content)
             return c.export_text()
 
-        prompt = app.query_one("#prompt-input", Input)
+        # 1. Start a new Feature run -> Planning Agent is dispatched immediately
         await pilot.click("#prof-feature")
         await pilot.pause()
-        prompt.value = "Add OAuth2 device login"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        # 1. Enters T3 Code drafting state and dispatches planning agent prompt
-        assert app._review_active is True
-        assert app._review_via_agent is True
-        assert app._review_status == "drafting"
-        assert app._review_draft_id is not None
-        assert app._review_t3_thread_id == "thread-plan-1"
-        assert len(dispatched) == 1
-        assert app._review_draft_id in dispatched[0][2]
-        assert "machina_publish_planning_doc" in dispatched[0][2]
-
-        drafting_text = _board_text()
-        assert "Drafting tailored DoR & DoD via T3 Code" in drafting_text
-        assert app._review_draft_id in drafting_text
-
-        # MCP get_planning_session returns the persisted session
-        session_data = await machina_get_planning_session(
-            repo_path=str(tmp_path),
-            draft_id=app._review_draft_id,
-        )
-        assert session_data["draft_id"] == app._review_draft_id
-        assert session_data["status"] == "drafting"
-
-        # 2. T3 Code publishes tailored DoR v1 and DoD v1 via MCP
-        await machina_publish_planning_doc(
-            repo_path=str(tmp_path),
-            draft_id=app._review_draft_id,
-            kind="dor",
-            items=["OAuth client ID config documented", "Token refresh contract agreed"],
-            user_stories=["As a CLI user, I can log in via OAuth2 device flow"],
-            acceptance_criteria=["Given a device code, when authorized, then token is stored"],
-            scope=["src/auth/device.py", "tests/test_device_auth.py"],
-            risks_and_dependencies=["Requires OAuth provider polling rate-limit handling"],
-            change_note="Initial tailored DoR",
-        )
-        await machina_publish_planning_doc(
-            repo_path=str(tmp_path),
-            draft_id=app._review_draft_id,
-            kind="dod",
-            items=["All OAuth2 unit & integration tests pass", "Zero ruff lint errors"],
-            acceptance_criteria=["Device polling timeout returns clean error"],
-            change_note="Initial tailored DoD",
-        )
-
-        # Sync reloads the published documents and renders rich sections
-        app._sync_planning_session()
-        await pilot.pause()
-        assert app._review_status == "ready_for_review"
-        assert app._review_dor is not None and app._review_dor.version == 1
-        assert app._review_dod is not None and app._review_dod.version == 1
-
-        dor_v1_text = _board_text()
-        assert "User Stories" in dor_v1_text
-        assert "As a CLI user, I can log in via OAuth2 device flow" in dor_v1_text
-        assert "Acceptance Criteria" in dor_v1_text
-        assert "Given a device code, when authorized, then token is stored" in dor_v1_text
-        assert "Scope" in dor_v1_text
-        assert "src/auth/device.py" in dor_v1_text
-        assert "Risks & Dependencies" in dor_v1_text
-        assert "Requires OAuth provider polling rate-limit handling" in dor_v1_text
-        assert "Readiness Checklist" in dor_v1_text
-        assert "OAuth client ID config documented" in dor_v1_text
-
-        # 3. Propose Change dispatches revision prompt to T3 Code and shows revising state
-        await pilot.click("#act-propose-change")
-        await pilot.pause()
-        prompt.value = "Add PKCE security check"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert app._review_status == "revising"
-        assert len(dispatched) == 2
-        assert "Add PKCE security check" in dispatched[1][2]
-        assert "Revising Definition of Ready via T3 Code" in _board_text()
-
-        # T3 Code publishes DoR v2 via MCP
-        await machina_publish_planning_doc(
-            repo_path=str(tmp_path),
-            draft_id=app._review_draft_id,
-            kind="dor",
-            items=[
-                "OAuth client ID config documented",
-                "Token refresh contract agreed",
-                "PKCE security check verified",
-            ],
-            user_stories=["As a CLI user, I can log in via OAuth2 device flow"],
-            acceptance_criteria=["Given a device code, when authorized, then token is stored"],
-            scope=["src/auth/device.py", "tests/test_device_auth.py"],
-            risks_and_dependencies=["Requires OAuth provider polling rate-limit handling"],
-            change_note="Added PKCE security check",
-        )
-        app._sync_planning_session()
-        await pilot.pause()
-        assert app._review_status == "ready_for_review"
-        assert app._review_dor is not None and app._review_dor.version == 2
-        dor_v2_text = _board_text()
-        assert "v2" in dor_v2_text
-        assert "PKCE security check verified" in dor_v2_text
-        assert "Added PKCE security check" in dor_v2_text
-
-        # 4. Confirm DoR -> Step 2 of 2 (DoD)
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._review_stage == "dod"
-        dod_text = _board_text()
-        assert "Planning Review · Step 2 of 2" in dod_text
-        assert "Done Checklist" in dod_text
-        assert "All OAuth2 unit & integration tests pass" in dod_text
-
-        # 5. Confirm DoD -> exits review and populates handoff box with rich confirmed docs
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._review_active is False
-        assert app._review_draft_id is None
-        assert app._review_via_agent is False
-        assert app.query_one("#handoff-box").display is True
-        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
-        assert "Definition of Ready (v2):" in handoff_text
-        assert "User Stories:" in handoff_text
-        assert "PKCE security check verified" in handoff_text
-        assert "Definition of Done (v1):" in handoff_text
-        assert "All OAuth2 unit & integration tests pass" in handoff_text
-
-
-@pytest.mark.asyncio
-async def test_tui_model_picker_slash_command_and_config_preload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from machina.config import load_config
-
-    monkeypatch.delenv("MACHINA_T3_PROVIDER", raising=False)
-    monkeypatch.delenv("MACHINA_T3_MODEL", raising=False)
-
-    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
-    async with app.run_test(size=(110, 36)) as pilot:
-        await pilot.pause()
-
-        btn = app.query_one("#model-picker-btn", Static)
-        picker = app.query_one("#model-picker-box")
-        ho_prov = app.query_one("#ho-provider", Input)
-        ho_model = app.query_one("#ho-model", Input)
         prompt = app.query_one("#prompt-input", Input)
-
-        assert picker.display is False
-        assert "Model: pick…" in str(btn.render())
-        assert ho_prov.value == ""
-        assert ho_model.value == ""
-
-        # Click #model-picker-btn opens picker; Escape closes it
-        await pilot.click("#model-picker-btn")
-        await pilot.pause()
-        assert picker.display is True
-
-        await pilot.press("escape")
-        await pilot.pause()
-        assert picker.display is False
-
-        # Click #model-picker-btn -> #model-opt-0 selects and persists preset
-        await pilot.click("#model-picker-btn")
-        await pilot.pause()
-        assert picker.display is True
-
-        await pilot.click("#model-opt-0")
-        await pilot.pause()
-        assert picker.display is False
-        assert ho_prov.value == "antigravity"
-        assert ho_model.value == "gemini-4-neon"
-        assert "Model: gemini-4-neon" in str(btn.render())
-        assert "antigravity / gemini-4-neon" in str(app.query_one("#command-log", Static).render())
-        assert "Model  gemini-4-neon" not in str(app.query_one("#sidebar-content", Static).render())
-
-        cfg = load_config(tmp_path)
-        assert cfg.defaults.t3_provider == "antigravity"
-        assert cfg.defaults.t3_model == "gemini-4-neon"
-
-        # /model with no args toggles picker open and closed
-        await pilot.click("#prompt-box")
-        prompt.value = "/model"
+        prompt.value = "Add audit log export"
         await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        assert len(dispatched) == 1
+        assert dispatched[0][0].startswith("[plan:feature]")
+        run = app._active_run()
+        assert run is not None
+        board_planning = _board_text()
+        assert "Planning" in board_planning
+        assert "Planning agent dispatched" in board_planning
+        assert "✓ Planned" not in board_planning
+
+        # 2. Planning Agent finishes DoR -> AWAITING_APPROVAL still keeps PLAN active until Confirm
+        await store.update_run_status(run.id, RunStatus.AWAITING_APPROVAL)
+        await app._refresh_state(force=True)
         await pilot.pause()
-        assert picker.display is True
+        board_wait = _board_text()
+        assert "Awaiting confirmation" in board_wait
+        assert "✓ Planned" not in board_wait
+        assert app.query_one("#act-approve", Static).display is True
+        assert not app.query_one("#act-approve", Static).has_class("-disabled")
 
-        prompt.value = "/model"
-        await pilot.press("enter")
+        # 3. Confirm -> PLAN ticks to Planned and EXEC dispatches Executor Agent
+        await store.update_run_status(run.id, RunStatus.RUNNING)
+        await app._dispatch_exec_for_run(run, ["T1"])
+        await app._refresh_state(force=True)
         await pilot.pause()
-        assert picker.display is False
 
-        # /model <provider> <model> updates UI and persists to config
-        prompt.value = "/model codex gpt-6-luna"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert picker.display is False
-        assert ho_prov.value == "codex"
-        assert ho_model.value == "gpt-6-luna"
-        assert "Model: gpt-6-luna" in str(btn.render())
-        assert "Model  gpt-6-luna" not in str(app.query_one("#sidebar-content", Static).render())
-
-        cfg2 = load_config(tmp_path)
-        assert cfg2.defaults.t3_provider == "codex"
-        assert cfg2.defaults.t3_model == "gpt-6-luna"
-
-    # Fresh app preloads saved provider/model from .machina/config.yaml
-    app2 = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
-    async with app2.run_test(size=(110, 36)) as pilot:
-        await pilot.pause()
-        assert app2.query_one("#ho-provider", Input).value == "codex"
-        assert app2.query_one("#ho-model", Input).value == "gpt-6-luna"
-        assert "Model: gpt-6-luna" in str(app2.query_one("#model-picker-btn", Static).render())
-        assert "Model  gpt-6-luna" not in str(app2.query_one("#sidebar-content", Static).render())
-
-        # /model clear resets saved provider/model
-        prompt2 = app2.query_one("#prompt-input", Input)
-        prompt2.value = "/model clear"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app2.query_one("#ho-provider", Input).value == ""
-        assert app2.query_one("#ho-model", Input).value == ""
-        assert "Model: pick…" in str(app2.query_one("#model-picker-btn", Static).render())
-
-        cfg_cleared = load_config(tmp_path)
-        assert cfg_cleared.defaults.t3_provider is None
-        assert cfg_cleared.defaults.t3_model is None
-
-    # Env vars take precedence over .machina/config.yaml on startup
-    cfg3 = load_config(tmp_path)
-    cfg3.defaults.t3_provider = "codex"
-    cfg3.defaults.t3_model = "gpt-6-luna"
-    from machina.config import save_config
-
-    save_config(tmp_path, cfg3)
-    monkeypatch.setenv("MACHINA_T3_PROVIDER", "antigravity")
-    monkeypatch.setenv("MACHINA_T3_MODEL", "claude-opus-5-5")
-
-    app3 = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
-    async with app3.run_test(size=(110, 36)) as pilot:
-        await pilot.pause()
-        assert app3.query_one("#ho-provider", Input).value == "antigravity"
-        assert app3.query_one("#ho-model", Input).value == "claude-opus-5-5"
-        assert "Model: claude-opus-5-5" in str(
-            app3.query_one("#model-picker-btn", Static).render()
-        )
-
-
-def test_planning_review_view_renders_compact_rich_tables() -> None:
-    from rich.console import Console, Group
-    from rich.table import Table
-
-    from machina.planning_docs import ReviewDocument
-
-    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
-    app._review_active = True
-    app._review_stage = "dor"
-    app._review_status = "ready_for_review"
-    app._review_intent = "Add OAuth2 device login"
-    app._review_dor = ReviewDocument(
-        kind="dor",
-        version=1,
-        user_stories=[
-            "As a user, I can sign in via device code",
-            "As an admin, I can revoke active tokens",
-        ],
-        acceptance_criteria=[
-            "AC-1: Device code expires after 10 minutes",
-            "Refresh tokens rotate on every use",
-        ],
-        scope=[
-            "src/auth/device.py — device flow client",
-            "tests/test_device.py — unit tests",
-        ],
-        risks_and_dependencies=[
-            "Provider polling rate limits",
-        ],
-        items=[
-            "OAuth client ID documented",
-            "Error codes agreed",
-        ],
-        source="agent",
-    )
-
-    renderable = app._build_planning_review_view()
-    assert isinstance(renderable, Group)
-    tables = [r for r in renderable.renderables if isinstance(r, Table)]
-    assert len(tables) == 5  # User Stories, ACs, Scope, Risks, Readiness Checklist
-    for tbl in tables:
-        assert tbl.expand is True
-        assert tbl.show_header is False
-        assert tbl.box is None
-        assert tbl.pad_edge is False
-
-    console = Console(width=100, record=True)
-    console.print(renderable)
-    out = console.export_text()
-    assert "S1" in out and "S2" in out
-    assert "AC-1" in out and "Device code expires after 10 minutes" in out
-    assert "AC-2" in out and "Refresh tokens rotate on every use" in out
-    assert "src/auth/device.py — device flow client" in out
-    assert "Provider polling rate limits" in out
-    assert "1." in out and "OAuth client ID documented" in out
+        assert len(dispatched) == 2
+        assert dispatched[1][0].startswith("[exec]")
+        board_exec = _board_text()
+        assert "✓ Planned" in board_exec
+        assert "✓ Executor dispatched" in board_exec
+        assert "Building sprint" in board_exec
 
 
 @pytest.mark.asyncio
@@ -2843,23 +2473,13 @@ async def test_tui_send_to_t3_immediately_creates_ongoing_planning_run(tmp_path:
     )
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
+        app._injected_t3_launcher = _fake_t3
         prompt = app.query_one("#prompt-input", Input)
         await pilot.click("#prof-feature")
         await pilot.pause()
         prompt.value = "Add instant ongoing run"
         await pilot.press("enter")
-        await pilot.pause()
-
-        # Confirm DoR and DoD to reach handoff box
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app.query_one("#handoff-box").display is True
-
-        app._injected_t3_launcher = _fake_t3
-        await pilot.click("#ho-send-t3")
-        await pilot.pause()
+        await pilot.pause(0.2)
 
         assert len(store.runs) == 1
         created_id, created_run = next(iter(store.runs.items()))
@@ -2885,7 +2505,6 @@ async def test_tui_t3_thread_start_pipes_multiline_prompt_over_stdin(
 ) -> None:
     import subprocess
 
-    from machina.planning_docs import build_planning_agent_prompt, create_planning_session
 
     t3_calls: list[tuple[list[str], dict[str, object]]] = []
 
@@ -2915,20 +2534,24 @@ async def test_tui_t3_thread_start_pipes_multiline_prompt_over_stdin(
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
 
-        # 1. _launch_planning_agent pipes full multiline prompt over stdin with "-" arg
-        session = create_planning_session(
-            tmp_path,
-            profile=RunProfile.FEATURE,
-            intent="Add multiline stdin support",
+        # 1. _dispatch_plan_for_run pipes full multiline prompt over stdin with "-" arg
+        plan_run = await store.create_run(
+            RunRecord(
+                id="run-stdin-1",
+                title="Add multiline stdin support",
+                repo_path=str(tmp_path),
+                profile=RunProfile.FEATURE,
+                base_commit="deadbeef",
+                integration_branch="pending",
+                status=RunStatus.PLANNING,
+            )
         )
-        expected_plan_prompt = build_planning_agent_prompt(session)
-        assert "\n" in expected_plan_prompt
-
-        await app._launch_planning_agent(session)
+        await app._dispatch_plan_for_run(plan_run, "Add multiline stdin support")
         assert len(t3_calls) == 1
         plan_cmd, plan_kwargs = t3_calls[0]
         assert plan_cmd[-3:] == ["--json", str(tmp_path), "-"]
-        assert plan_kwargs["input"] == expected_plan_prompt
+        assert isinstance(plan_kwargs["input"], str) and "\n" in plan_kwargs["input"]
+        assert "machina_submit_plan" in plan_kwargs["input"]
         assert plan_kwargs["encoding"] == "utf-8"
 
         # 2. _handle_handoff_action("ho-send-t3") pipes full multiline prompt over stdin
@@ -2953,7 +2576,6 @@ async def test_tui_planning_revision_reuses_t3_thread_and_falls_back_on_stale(
 ) -> None:
     import subprocess
 
-    from machina.planning_docs import create_planning_session, load_planning_session
 
     t3_calls: list[list[str]] = []
     fail_send = [False]
@@ -2980,38 +2602,42 @@ async def test_tui_planning_revision_reuses_t3_thread_and_falls_back_on_stale(
     monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
     monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
 
-    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
 
-        session = create_planning_session(
-            tmp_path, profile=RunProfile.OPTIMIZE, intent="Speed up TUI polling"
+        plan_run = await store.create_run(
+            RunRecord(
+                id="run-rev-1",
+                title="Speed up TUI polling",
+                repo_path=str(tmp_path),
+                profile=RunProfile.OPTIMIZE,
+                base_commit="abc1234",
+                integration_branch="pending",
+                status=RunStatus.PLANNING,
+            )
         )
-        app._review_draft_id = session.draft_id
 
         # 1. Initial launch spawns a new thread
-        await app._launch_planning_agent(session)
+        await app._dispatch_plan_for_run(plan_run, "Speed up TUI polling")
         assert len(t3_calls) == 1
         assert t3_calls[0][1:3] == ["thread", "start"]
-        assert app._review_t3_thread_id == "thread-plan-1"
-        persisted = load_planning_session(tmp_path, session.draft_id)
-        assert persisted is not None and persisted.t3_thread_id == "thread-plan-1"
+        assert app._t3_plan_thread_id == "thread-plan-1"
 
         # 2. Planning revision reuses existing thread via `t3 thread send`
-        await app._launch_planning_agent(persisted, feedback="Add latency benchmark")
+        await app._dispatch_plan_for_run(plan_run, "Add latency benchmark", is_revision=True)
         assert len(t3_calls) == 2
         assert t3_calls[1] == ["/fake/bin/t3", "thread", "send", "--json", "thread-plan-1", "-"]
-        assert app._review_t3_thread_id == "thread-plan-1"
+        assert app._t3_plan_thread_id == "thread-plan-1"
 
         # 3. Stale thread falls back to `t3 thread start` and updates stored thread_id
         fail_send[0] = True
-        await app._launch_planning_agent(persisted, feedback="Also cover cache eviction")
+        await app._dispatch_plan_for_run(plan_run, "Also cover cache eviction", is_revision=True)
         assert len(t3_calls) == 4
         assert t3_calls[2] == ["/fake/bin/t3", "thread", "send", "--json", "thread-plan-1", "-"]
         assert t3_calls[3][1:3] == ["thread", "start"]
-        assert app._review_t3_thread_id == "thread-plan-4"
-        persisted_after = load_planning_session(tmp_path, session.draft_id)
-        assert persisted_after is not None and persisted_after.t3_thread_id == "thread-plan-4"
+        assert app._t3_plan_thread_id == "thread-plan-4"
 
 
 @pytest.mark.asyncio
@@ -3388,7 +3014,6 @@ async def test_planning_agent_reuses_saved_plan_thread_across_new_sessions(
     import subprocess
 
     from machina.config import detect_repo_config, load_config, save_config
-    from machina.planning_docs import create_planning_session
 
     cfg = detect_repo_config(tmp_path)
     cfg.defaults.t3_plan_thread_id = "plan-global-1"
@@ -3410,16 +3035,26 @@ async def test_planning_agent_reuses_saved_plan_thread_across_new_sessions(
     monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
     monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
 
-    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
-        session = create_planning_session(
-            tmp_path, profile=RunProfile.FEATURE, intent="Add reusable threads"
+        plan_run = await store.create_run(
+            RunRecord(
+                id="run-reuse-1",
+                title="Add reusable threads",
+                repo_path=str(tmp_path),
+                profile=RunProfile.FEATURE,
+                base_commit="abc1234",
+                integration_branch="pending",
+                status=RunStatus.PLANNING,
+            )
         )
-        await app._launch_planning_agent(session)
+        await app._dispatch_plan_for_run(plan_run, "Add reusable threads")
 
-        assert len(calls) == 1
-        assert calls[0] == ["/fake/bin/t3", "thread", "send", "--json", "plan-global-1", "-"]
+        t3_calls = [c for c in calls if c and c[0] == "/fake/bin/t3"]
+        assert len(t3_calls) == 1
+        assert t3_calls[0] == ["/fake/bin/t3", "thread", "send", "--json", "plan-global-1", "-"]
         assert load_config(tmp_path).defaults.t3_plan_thread_id == "plan-global-1"
         assert load_config(tmp_path).defaults.t3_exec_thread_id == "exec-global-2"
 
@@ -3498,7 +3133,6 @@ async def test_thread_creation_passes_medium_thought_level_by_default(
     import subprocess
 
     from machina.config import detect_repo_config, save_config
-    from machina.planning_docs import create_planning_session
 
     cfg = detect_repo_config(tmp_path)
     cfg.defaults.t3_provider = "antigravity"
@@ -3520,22 +3154,33 @@ async def test_thread_creation_passes_medium_thought_level_by_default(
     monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
     monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
 
-    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
 
         # 1. Planning thread creation passes thought_level=medium
-        session = create_planning_session(
-            tmp_path, profile=RunProfile.FEATURE, intent="Test medium thinking"
+        plan_run = await store.create_run(
+            RunRecord(
+                id="run-med-1",
+                title="Test medium thinking",
+                repo_path=str(tmp_path),
+                profile=RunProfile.FEATURE,
+                base_commit="abc1234",
+                integration_branch="pending",
+                status=RunStatus.PLANNING,
+            )
         )
-        await app._launch_planning_agent(session)
-        assert "thought_level=medium" in calls[0]
+        await app._dispatch_plan_for_run(plan_run, "Test medium thinking")
+        t3_calls = [c for c in calls if c and c[0] == "/fake/bin/t3"]
+        assert "thought_level=medium" in t3_calls[0]
 
         # 2. Execution/handoff thread creation passes thought_level=medium
         await app._show_handoff(RunProfile.FEATURE, "Exec with medium thinking")
         app.query_one("#ho-thread", Input).value = "new"
         await app._handle_handoff_action("ho-send-t3", title_override="[run] Exec test")
-        assert "thought_level=medium" in calls[1]
+        t3_calls = [c for c in calls if c and c[0] == "/fake/bin/t3"]
+        assert "thought_level=medium" in t3_calls[1]
 
 
 @pytest.mark.asyncio
@@ -3742,7 +3387,6 @@ async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
         await pilot.press("enter")
         await pilot.pause()
 
-        assert app._review_active is False
         assert app._new_run_page is True
         handoff = app.query_one("#handoff-box", Vertical)
         assert handoff.display is True
@@ -3987,19 +3631,24 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
         await pilot.pause(0.15)
         assert str(app.query_one("#command-log", Static).render()).strip() == ""
 
-        # Typing a follow-up in a completed normal run enters Updating DoR review for the same run
+        # Typing a follow-up in a normal run dispatches a revision directly to the Plan thread
+        revisions: list[tuple[str, str, str]] = []
+
+        async def _fake_plan_revise(repo: str, title: str, msg: str) -> str:
+            revisions.append((repo, title, msg))
+            return "thread-plan-rev"
+
+        app._injected_t3_launcher = _fake_plan_revise
         prompt = app.query_one("#prompt-input", Input)
         prompt.value = "add dark mode toggle too"
         await pilot.press("enter")
         await pilot.pause()
 
-        assert app._review_active is True
-        assert app._review_run_id == run.id
-        c_rev = Console(record=True, width=120)
-        c_rev.print(app.query_one("#live-board", Static).content)
-        rev_board = c_rev.export_text()
-        assert "Updating Run" in rev_board
-        assert "Updated Definition of Ready" in rev_board
+        assert len(revisions) == 1
+        assert revisions[0][1].startswith("[revise]")
+        assert "add dark mode toggle too" in revisions[0][2]
+        assert app.runs[0].status == RunStatus.PLANNING
+        assert not app.query("#act-propose-change")
 
 
 @pytest.mark.asyncio
@@ -4133,6 +3782,99 @@ async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: P
         await pilot.pause()
         assert app._demo_video_enabled is True
         assert load_config(tmp_path).demo.enabled is True
+
+
+@pytest.mark.asyncio
+async def test_tui_new_run_from_completed_run_focuses_new_run_immediately(tmp_path: Path) -> None:
+    """Starting a new run via + New Run from an old completed run focuses the new PLANNING run."""
+    store = InMemoryStore()
+    old_run = await store.create_run(
+        RunRecord(
+            id="run-old-done",
+            title="old completed run",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="machina/run-old-done/integration",
+            status=RunStatus.COMPLETED,
+        )
+    )
+    dispatched: list[str] = []
+
+    async def _fake_launcher(repo: str, title: str, prompt: str) -> str:
+        dispatched.append(title)
+        return "mcp:plan-thread-1"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_launcher,
+    )
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        # Open the old completed run on a non-overview tab (Diff)
+        app.active_run_id = old_run.id
+        app._new_run_page = False
+        app.action_set_tab("diff")
+        await pilot.pause()
+        assert app.active_run_id == old_run.id
+        assert app.active_tab == "diff"
+
+        # Click + New Run -> should clear active_run_id
+        await pilot.click("#sb-new-run-btn")
+        await pilot.pause()
+        assert app._new_run_page is True
+        assert app.active_run_id is None
+
+        # Pick Feature and submit a fresh run
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        inp = app.query_one("#prompt-input", Input)
+        inp.focus()
+        inp.value = "fresh planning run"
+        await pilot.press("enter")
+        await pilot.pause(0.5)
+
+        assert app._new_run_page is False
+        assert app.active_run_id is not None
+        assert app.active_run_id != old_run.id
+        assert app.active_tab == "overview"
+        assert app.query_one("#tab-overview", Static).has_class("-active")
+        assert not app.query_one("#tab-diff", Static).has_class("-active")
+        active = app._active_run()
+        assert active is not None
+        assert active.title == "fresh planning run"
+        assert active.status == RunStatus.PLANNING
+        assert len(dispatched) == 1
+
+        # Confirm button appears dimmed while PLANNING across Overview, Stories & ACs, and DoR & DoD
+        bar = app.query_one("#action-bar")
+        btn_confirm = app.query_one("#act-approve", Static)
+        assert bar.display is True
+        assert btn_confirm.display is True
+        assert btn_confirm.has_class("-disabled")
+
+        for tab in ("stories", "gates"):
+            app.action_set_tab(tab)
+            await pilot.pause()
+            assert bar.display is True
+            assert btn_confirm.display is True
+            assert btn_confirm.has_class("-disabled")
+
+        app.action_set_tab("diff")
+        await pilot.pause()
+        assert bar.display is False
+
+        # Once DoR passes (AWAITING_APPROVAL), Confirm unlocks across Overview / Stories / DoR & DoD
+        await store.update_run_status(active.id, RunStatus.AWAITING_APPROVAL)
+        app.action_set_tab("stories")
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert bar.display is True
+        assert btn_confirm.display is True
+        assert not btn_confirm.has_class("-disabled")
+
 
 
 

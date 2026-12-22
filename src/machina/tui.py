@@ -56,20 +56,6 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
-from machina.planning_docs import (
-    PlanningSession,
-    ReviewDocument,
-    apply_document_feedback,
-    build_planning_agent_prompt,
-    confirm_planning_stage,
-    create_planning_session,
-    default_dod_document,
-    default_dor_document,
-    format_review_docs_for_prompt,
-    load_planning_session,
-    save_planning_session,
-    submit_planning_feedback,
-)
 from machina.sandbox.docker_runner import (
     DockerRunner,
     DockerUnavailableError,
@@ -527,6 +513,17 @@ class MachinaTUI(App[None]):
     .action-btn.-neutral:hover {
         background: #4c1d95;
         color: #f4f4f5;
+    }
+
+    .action-btn.-disabled {
+        color: #52525b;
+        background: #14111f;
+        text-style: none;
+    }
+
+    .action-btn.-disabled:hover {
+        color: #52525b;
+        background: #14111f;
     }
 
     #handoff-box {
@@ -996,6 +993,7 @@ class MachinaTUI(App[None]):
         self._last_detail_key: tuple[Any, ...] | None = None
         self._last_sidebar_key: tuple[Any, ...] | None = None
         self._last_board_key: tuple[Any, ...] | None = None
+        self._refresh_gen: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
         self._sidebar_start_pg_line: int | None = None
         self._sidebar_ongoing_header_line: int | None = None
@@ -1016,18 +1014,6 @@ class MachinaTUI(App[None]):
         self._new_run_page: bool = True
         self._attached_images: list[Path] = []
         self._show_gen: int = 0
-        self._review_active: bool = False
-        self._review_stage: str = "dor"
-        self._review_profile: RunProfile | None = None
-        self._review_intent: str = ""
-        self._review_run_id: str | None = None
-        self._review_dor: ReviewDocument | None = None
-        self._review_dod: ReviewDocument | None = None
-        self._review_proposing_change: bool = False
-        self._review_draft_id: str | None = None
-        self._review_status: str = "ready_for_review"
-        self._review_via_agent: bool = False
-        self._review_t3_thread_id: str | None = None
         self._t3_provider: str = ""
         self._t3_model: str = ""
         self._t3_thought_level: str = _DEFAULT_T3_THOUGHT_LEVEL
@@ -1055,7 +1041,7 @@ class MachinaTUI(App[None]):
                 yield Static("", id="live-board")
                 with Horizontal(id="action-bar"):
                     yield Static("", id="action-label")
-                    yield Static("Approve DoR", id="act-approve", classes="action-btn -approve")
+                    yield Static("Confirm", id="act-approve", classes="action-btn -approve")
                     yield Static("Reject", id="act-reject", classes="action-btn -danger")
                     yield Static("Run in T3 Code", id="act-run-t3", classes="action-btn -approve")
                     yield Static(
@@ -1064,11 +1050,6 @@ class MachinaTUI(App[None]):
                     yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
                     yield Static("Abort", id="act-abort", classes="action-btn -danger")
                     yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
-                    yield Static(
-                        "Propose Change", id="act-propose-change", classes="action-btn -neutral"
-                    )
-                    yield Static("Confirm", id="act-confirm-review", classes="action-btn -approve")
-                    yield Static("Cancel", id="act-cancel-review", classes="action-btn -danger")
                 yield Static("", id="command-log")
             with Vertical(id="handoff-box"):
                 yield Static("", id="handoff-title")
@@ -1586,13 +1567,12 @@ class MachinaTUI(App[None]):
             and active is not None
             and not self._is_completed_run(active)
         )
-        render_review = self._review_active and self._review_status in ("drafting", "revising")
-        if not has_ongoing and not render_overview and not render_review:
+        if not has_ongoing and not render_overview:
             return
         self._shimmer_frame += 1
         if has_ongoing:
             self._update_sidebar()
-        if render_overview or render_review:
+        if render_overview:
             self._render_live_board()
 
     def _click_hits_prompt(self, event: events.MouseEvent) -> bool:
@@ -1755,7 +1735,7 @@ class MachinaTUI(App[None]):
     def _sync_guided_bar(self) -> None:
         with contextlib.suppress(Exception):
             self.query_one("#guided-bar").display = self._new_run_page
-            if not self._new_run_page and not self._review_active:
+            if not self._new_run_page:
                 active = self._active_run()
                 if active is not None:
                     prompt = self.query_one("#prompt-input", Input)
@@ -1763,25 +1743,28 @@ class MachinaTUI(App[None]):
                         prompt.placeholder = (
                             "⚡ Continue this fast run… (or /new for a fresh run)"
                         )
+                    elif active.status in (
+                        RunStatus.PLANNING,
+                        RunStatus.DOR_PENDING,
+                        RunStatus.AWAITING_APPROVAL,
+                    ):
+                        prompt.placeholder = (
+                            "Type changes to revise Stories / ACs / DoR, or click Confirm…"
+                        )
                     else:
                         prompt.placeholder = (
-                            "Continue this run (updates DoR & DoD)… (or /new for a fresh run)"
+                            "Continue this run (revises plan & ACs)… (or /new for a fresh run)"
                         )
 
     def _open_new_run_page(self) -> None:
         self._new_run_page = True
-        self._review_active = False
-        self._review_stage = "dor"
-        self._review_profile = None
-        self._review_intent = ""
-        self._review_run_id = None
-        self._review_dor = None
-        self._review_dod = None
-        self._review_proposing_change = False
-        self._review_draft_id = None
-        self._review_status = "ready_for_review"
-        self._review_via_agent = False
-        self._review_t3_thread_id = None
+        self.active_run_id = None
+        self.active_stories = []
+        self.active_tasks = []
+        self.active_gates = []
+        self.active_events = []
+        self._last_detail_key = None
+        self._refresh_gen += 1
         self._planning_in_progress = False
         self._plan_started_at = None
         self._pending_handoff_run_id = None
@@ -1835,136 +1818,22 @@ class MachinaTUI(App[None]):
         if self._click_hits_prompt(event):
             self._focus_prompt()
 
-    def _cancel_planning_review(self) -> None:
-        self._review_active = False
-        self._review_stage = "dor"
-        self._review_profile = None
-        self._review_intent = ""
-        self._review_run_id = None
-        self._review_dor = None
-        self._review_dod = None
-        self._review_proposing_change = False
-        self._review_draft_id = None
-        self._review_status = "ready_for_review"
-        self._review_via_agent = False
-        self._review_t3_thread_id = None
-        prompt = self.query_one("#prompt-input", Input)
-        prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
-        self._render_live_board()
-
-    async def _proceed_after_review(
-        self,
-        profile: RunProfile,
-        intent: str,
-        dor: ReviewDocument,
-        dod: ReviewDocument,
-        *,
-        continue_run_id: str | None = None,
-    ) -> None:
-        review_docs_text = format_review_docs_for_prompt(dor, dod)
-        if (
-            continue_run_id is None
-            and (self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"))
-        ):
-            await self._start_llm_run(profile, intent)
-            return
-        await self._show_handoff(
-            profile,
-            intent,
-            review_docs_text=review_docs_text,
-            continue_run_id=continue_run_id,
-            auto_send=continue_run_id is not None,
-        )
-
     async def _run_contextual_action(self, widget_id: str) -> bool:
-        if widget_id in ("act-propose-change", "act-confirm-review", "act-cancel-review"):
-            if not self._review_active:
-                return False
-            if widget_id == "act-cancel-review":
-                self._cancel_planning_review()
-                return True
-            if widget_id == "act-propose-change":
-                self._review_proposing_change = True
-                stage_label = "DoR" if self._review_stage == "dor" else "DoD"
-                prompt = self.query_one("#prompt-input", Input)
-                prompt.placeholder = (
-                    f"Describe the change to {stage_label} "
-                    "(e.g. add security review, remove 2)..."
-                )
-                self._focus_prompt()
-                self._render_live_board()
-                return True
-            if widget_id == "act-confirm-review":
-                if self._review_stage == "dor":
-                    if self._review_via_agent and self._review_dor is None:
-                        self._show(
-                            Text(
-                                "Waiting for T3 Code to publish Definition of Ready…",
-                                style="#c4b5fd",
-                            )
-                        )
-                        return True
-                    if self._review_via_agent and self._review_draft_id:
-                        confirm_planning_stage(self.repo_path, self._review_draft_id)
-                    if self._review_dor is not None:
-                        self._review_dor.confirmed = True
-                    self._review_stage = "dod"
-                    self._review_proposing_change = False
-                    prompt = self.query_one("#prompt-input", Input)
-                    prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
-                    self._render_live_board()
-                    return True
-                if self._review_stage == "dod":
-                    if self._review_via_agent and self._review_dod is None:
-                        self._show(
-                            Text(
-                                "Waiting for T3 Code to publish Definition of Done…",
-                                style="#c4b5fd",
-                            )
-                        )
-                        return True
-                    if (
-                        self._review_profile is None
-                        or self._review_dor is None
-                        or self._review_dod is None
-                    ):
-                        self._cancel_planning_review()
-                        return False
-                    if self._review_via_agent and self._review_draft_id:
-                        confirm_planning_stage(self.repo_path, self._review_draft_id)
-                    self._review_dod.confirmed = True
-                    profile = self._review_profile
-                    intent = self._review_intent
-                    continue_run_id = self._review_run_id
-                    dor = self._review_dor
-                    dod = self._review_dod
-                    self._review_active = False
-                    self._review_proposing_change = False
-                    self._review_stage = "dor"
-                    self._review_profile = None
-                    self._review_intent = ""
-                    self._review_run_id = None
-                    self._review_dor = None
-                    self._review_dod = None
-                    self._review_draft_id = None
-                    self._review_status = "ready_for_review"
-                    self._review_via_agent = False
-                    self._review_t3_thread_id = None
-                    prompt = self.query_one("#prompt-input", Input)
-                    prompt.placeholder = "Pick Feature / Bugfix / Optimize, or type / for commands"
-                    self._render_live_board()
-                    await self._proceed_after_review(
-                        profile, intent, dor, dod, continue_run_id=continue_run_id
-                    )
-                    self._focus_prompt()
-                    return True
-            return False
 
         active = self._active_run()
         if active is None:
             return False
         if widget_id == "act-approve":
-            await self._handle_slash_command(f"/approve {active.id}")
+            if active.status != RunStatus.AWAITING_APPROVAL:
+                self._show(
+                    Text(
+                        "Waiting for plan & DoR checks to finish before confirming…",
+                        style="#a1a1aa",
+                    ),
+                    ttl=3.0,
+                )
+                return True
+            await self._confirm_plan_and_dispatch_exec(active)
             return True
         if widget_id == "act-reject":
             try:
@@ -2063,7 +1932,6 @@ class MachinaTUI(App[None]):
             if (
                 active is not None
                 and not self._new_run_page
-                and not self._review_active
                 and not self._is_completed_run(active)
                 and self.query_one("#prompt-send", Static).has_class("-stop")
             ):
@@ -2193,7 +2061,7 @@ class MachinaTUI(App[None]):
                 prof = RunProfile(raw_prof)
             except ValueError:
                 return
-            self._set_guided_profile(None if self._selected_profile == prof else prof)
+            self._set_guided_profile(prof)
             return
         if wid is not None and wid.startswith("ho-"):
             if wid in ("ho-provider", "ho-model", "ho-thread"):
@@ -2247,11 +2115,6 @@ class MachinaTUI(App[None]):
                 event.stop()
                 event.prevent_default()
                 return
-            elif event.key == "escape" and self._review_active:
-                self._cancel_planning_review()
-                event.stop()
-                event.prevent_default()
-                return
             elif event.key == "escape" and self._pending_handoff is not None:
                 self._hide_handoff()
                 event.stop()
@@ -2267,6 +2130,8 @@ class MachinaTUI(App[None]):
         await super().on_event(event)
 
     def _active_run(self) -> RunRecord | None:
+        if self._new_run_page:
+            return None
         if not self.runs:
             return None
         if self.active_run_id is not None:
@@ -2564,7 +2429,6 @@ class MachinaTUI(App[None]):
             )
             plan_running = bool(
                 self._planning_in_progress
-                or self._review_status in ("drafting", "revising")
                 or active_plan_run is not None
             )
             plan_id = (
@@ -2645,6 +2509,7 @@ class MachinaTUI(App[None]):
     def action_set_tab(self, tab: str) -> None:
         if tab not in self._TAB_ORDER:
             return
+        was_new = self._new_run_page
         self._new_run_page = False
         self.active_tab = tab
         for name in self._TAB_ORDER:
@@ -2653,6 +2518,8 @@ class MachinaTUI(App[None]):
         self._sync_guided_bar()
         self._update_sidebar()
         self._render_live_board()
+        if was_new and self._active_run() is not None:
+            self.run_worker(self._refresh_state(force=True), exclusive=False)
 
     def action_cycle_tab(self, step: int = 1) -> None:
         if self._new_run_page:
@@ -2717,6 +2584,7 @@ class MachinaTUI(App[None]):
 
         dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
         dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
+        metrics = active.baseline_metrics or {}
         total = len(self.active_tasks)
         merged = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
         all_merged = total > 0 and merged == total
@@ -2724,7 +2592,8 @@ class MachinaTUI(App[None]):
             1 for t in self.active_tasks if t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED)
         )
         in_flight = any(
-            t.status in (TaskStatus.READY, TaskStatus.IN_PROGRESS) for t in self.active_tasks
+            t.status in (TaskStatus.IN_PROGRESS, TaskStatus.VERIFIED, TaskStatus.MERGED)
+            for t in self.active_tasks
         )
         any_failed = any(
             t.status in (TaskStatus.ESCALATED, TaskStatus.FAILED) for t in self.active_tasks
@@ -2732,31 +2601,34 @@ class MachinaTUI(App[None]):
         is_verifying = self._is_verifying_now()
         is_merging = self._is_merging_now(active) and not all_merged
 
-        plan_st = "done" if total > 0 else "active"
-
-        if any(g.passed for g in dor_gates):
-            dor_st = "done"
-        elif dor_gates and not dor_gates[0].passed:
-            dor_st = "fail"
-        elif active.status == RunStatus.DOR_PENDING:
-            dor_st = "active"
-        else:
-            dor_st = "pending"
-
+        # PLAN only flips to done once the user clicks Confirm (run leaves planning/approval)
         if active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED):
-            approve_st = "done"
-        elif active.status == RunStatus.AWAITING_APPROVAL:
-            approve_st = "active"
-        elif active.status == RunStatus.ABORTED:
-            approve_st = "fail"
+            plan_st = "done"
+        elif active.status in (RunStatus.DOR_FAILED, RunStatus.ABORTED, RunStatus.FAILED) or (
+            dor_gates and not dor_gates[0].passed
+        ):
+            plan_st = "fail"
         else:
-            approve_st = "pending"
+            plan_st = "active"
+
+        # EXEC dispatches the Executor Agent on the Exec thread right after Confirm
+        exec_dispatched = bool(metrics.get("exec_thread_id")) or in_flight
+        if plan_st != "done":
+            exec_st = "pending"
+        elif active.status in (RunStatus.INTEGRATING, RunStatus.COMPLETED) or exec_dispatched:
+            exec_st = "done"
+        elif str(metrics.get("exec_status") or "").startswith("✗"):
+            exec_st = "fail"
+        else:
+            exec_st = "active"
 
         if total > 0 and verified_or_merged == total:
             sprint_st = "done"
         elif any_failed:
             sprint_st = "fail"
-        elif in_flight or approve_st == "done":
+        elif active.status == RunStatus.COMPLETED:
+            sprint_st = "done"
+        elif exec_st == "done":
             sprint_st = "active"
         else:
             sprint_st = "pending"
@@ -2765,19 +2637,24 @@ class MachinaTUI(App[None]):
             dod_st = "done"
         elif dod_gates and not dod_gates[0].passed:
             dod_st = "fail"
+        elif active.status == RunStatus.COMPLETED:
+            dod_st = "done"
         elif dod_gates:
             dod_st = "active"
         else:
             dod_st = "pending"
 
-        if all_merged:
+        if all_merged or active.status == RunStatus.COMPLETED:
             merge_st = "done"
         elif merged > 0 or active.status == RunStatus.INTEGRATING:
             merge_st = "active"
         else:
             merge_st = "pending"
 
-        if is_verifying:
+        if active.status == RunStatus.COMPLETED:
+            plan_st = "done"
+            exec_st = "done"
+        elif is_verifying:
             sprint_st = "done"
             dod_st = "active"
             merge_st = "pending"
@@ -2790,8 +2667,7 @@ class MachinaTUI(App[None]):
 
         stages = [
             ("PLAN", plan_st),
-            ("DoR", dor_st),
-            ("APPROVE", approve_st),
+            ("EXEC", exec_st),
             ("SPRINT", sprint_st),
             ("DoD", dod_st),
             ("MERGE", merge_st),
@@ -2803,232 +2679,23 @@ class MachinaTUI(App[None]):
             pct = 100
         else:
             score = 0.0
+            if active.status == RunStatus.AWAITING_APPROVAL:
+                score += 20.0
+            elif active.status == RunStatus.DOR_PENDING:
+                score += 10.0
             if plan_st == "done":
-                score += 12.0
-            if dor_st == "done":
-                score += 15.0
-            if approve_st == "done":
-                score += 13.0
+                score += 30.0
+            if exec_st == "done":
+                score += 10.0
             if total > 0:
-                score += 30.0 * (verified_or_merged / total)
-                score += 25.0 * (merged / total)
+                score += 35.0 * (verified_or_merged / total)
+                score += 20.0 * (merged / total)
             pct = min(99, int(score))
         return pct, stages
-
-    def _build_planning_review_view(self) -> RenderableType:
-        is_dor = self._review_stage == "dor"
-        doc = self._review_dor if is_dor else self._review_dod
-        step_label = "Step 1 of 2" if is_dor else "Step 2 of 2"
-        title = "Definition of Ready" if is_dor else "Definition of Done"
-        version = doc.version if doc is not None else 1
-
-        blocks: list[RenderableType] = []
-
-        step_hdr = Text()
-        is_updating = self._review_run_id is not None
-        step_hdr.append(
-            "Updating Run · " if is_updating else "Planning Review · ",
-            style="bold #a78bfa",
-        )
-        step_hdr.append(step_label, style="#c4b5fd")
-        blocks.append(step_hdr)
-
-        title_line = Text()
-        title_line.append(
-            f"Updated {title}" if is_updating else title,
-            style="bold #f4f4f5",
-        )
-        title_line.append("  ", style="#52525b")
-        title_line.append(f"v{version}", style=f"bold {_BRAND_PURPLE}")
-        blocks.append(title_line)
-
-        if self._review_intent:
-            req_line = Text()
-            req_line.append("Follow-up: " if is_updating else "Request: ", style="#71717a")
-            req_line.append(self._review_intent, style="#e4e4e7")
-            blocks.append(req_line)
-
-        blocks.append(Rule(style="#8b5cf6"))
-
-        if self._review_status == "drafting":
-            drafting_line = Text()
-            drafting_line.append("✦ ", style=f"bold {_BRAND_PURPLE}")
-            drafting_line.append_text(
-                self._shimmer_text(
-                    "Updating DoR & DoD via T3 Code"
-                    if is_updating
-                    else "Drafting tailored DoR & DoD via T3 Code",
-                    self._shimmer_frame,
-                )
-            )
-            blocks.append(drafting_line)
-            if self._review_draft_id:
-                id_line = Text()
-                id_line.append("Draft ID: ", style="#71717a")
-                id_line.append(self._review_draft_id, style="#c4b5fd")
-                blocks.append(Padding(id_line, (0, 0, 0, 2)))
-            return Group(*blocks)
-
-        if self._review_status == "revising":
-            revising_line = Text()
-            revising_line.append("✦ ", style=f"bold {_BRAND_PURPLE}")
-            revising_line.append_text(
-                self._shimmer_text(f"Revising {title} via T3 Code", self._shimmer_frame)
-            )
-            blocks.append(revising_line)
-            blocks.append(Text(""))
-
-        has_rich_sections = False
-        if doc is not None:
-            if doc.user_stories:
-                has_rich_sections = True
-                blocks.append(Text("User Stories", style="bold #c4b5fd"))
-                st_tbl = Table(
-                    show_header=False,
-                    box=None,
-                    padding=(0, 1),
-                    pad_edge=False,
-                    expand=True,
-                )
-                st_tbl.add_column("#", style=f"bold {_BRAND_PURPLE}", no_wrap=True, width=4)
-                st_tbl.add_column("Story", style="#e4e4e7", ratio=1)
-                for idx, story in enumerate(doc.user_stories, start=1):
-                    st_tbl.add_row(f"S{idx}", story)
-                blocks.append(st_tbl)
-                blocks.append(Text(""))
-
-            if doc.acceptance_criteria:
-                has_rich_sections = True
-                blocks.append(Text("Acceptance Criteria", style="bold #a78bfa"))
-                ac_tbl = Table(
-                    show_header=False,
-                    box=None,
-                    padding=(0, 1),
-                    pad_edge=False,
-                    expand=True,
-                )
-                ac_tbl.add_column("AC", style=f"bold {_BRAND_PURPLE}", no_wrap=True, width=6)
-                ac_tbl.add_column("Criterion", style="#e4e4e7", ratio=1)
-                for idx, ac in enumerate(doc.acceptance_criteria, start=1):
-                    match = re.match(r"^(AC-\d+)\s*[:\-–—]?\s*(.*)$", ac.strip(), re.IGNORECASE)
-                    if match:
-                        ac_id = match.group(1).upper()
-                        ac_body = match.group(2).strip() or ac.strip()
-                    else:
-                        ac_id = f"AC-{idx}"
-                        ac_body = ac
-                    ac_tbl.add_row(ac_id, ac_body)
-                blocks.append(ac_tbl)
-                blocks.append(Text(""))
-
-            if doc.scope:
-                has_rich_sections = True
-                blocks.append(Text("Scope", style="bold #c4b5fd"))
-                scope_tbl = Table(
-                    show_header=False,
-                    box=None,
-                    padding=(0, 1),
-                    pad_edge=False,
-                    expand=True,
-                )
-                scope_tbl.add_column("Area", style=_BRAND_PURPLE, no_wrap=True, width=3)
-                scope_tbl.add_column("Detail", style="#d4d4d8", ratio=1)
-                for scope_item in doc.scope:
-                    scope_tbl.add_row("▸", scope_item)
-                blocks.append(scope_tbl)
-                blocks.append(Text(""))
-
-            if doc.risks_and_dependencies:
-                has_rich_sections = True
-                blocks.append(Text("Risks & Dependencies", style="bold #fbbf24"))
-                risk_tbl = Table(
-                    show_header=False,
-                    box=None,
-                    padding=(0, 1),
-                    pad_edge=False,
-                    expand=True,
-                )
-                risk_tbl.add_column("!", style="#fbbf24", no_wrap=True, width=3)
-                risk_tbl.add_column("Detail", style="#a1a1aa", ratio=1)
-                for risk in doc.risks_and_dependencies:
-                    risk_tbl.add_row("!", risk)
-                blocks.append(risk_tbl)
-                blocks.append(Text(""))
-
-        items = doc.items if doc is not None else []
-        if has_rich_sections and items:
-            checklist_title = "Readiness Checklist" if is_dor else "Done Checklist"
-            blocks.append(Text(checklist_title, style="bold #c4b5fd"))
-        if items:
-            chk_tbl = Table(
-                show_header=False,
-                box=None,
-                padding=(0, 1),
-                pad_edge=False,
-                expand=True,
-            )
-            chk_tbl.add_column("#", style=f"bold {_BRAND_PURPLE}", no_wrap=True, width=4)
-            chk_tbl.add_column("Item", style="#e4e4e7", ratio=1)
-            for idx, item in enumerate(items, start=1):
-                chk_tbl.add_row(f"{idx}.", item)
-            blocks.append(chk_tbl)
-
-        change_notes = doc.change_notes if doc is not None else []
-        if change_notes:
-            blocks.append(Text(""))
-            blocks.append(Text("Revision history", style="bold #c4b5fd"))
-            last_idx = len(change_notes) - 1
-            for idx, note in enumerate(change_notes):
-                style = "#e4e4e7" if idx == last_idx else "#71717a"
-                prefix = "● " if idx == last_idx else "· "
-                line = Text()
-                line.append(prefix, style=_BRAND_PURPLE if idx == last_idx else "#52525b")
-                line.append(note, style=style)
-                blocks.append(Padding(line, (0, 0, 0, 2)))
-
-        if self._review_proposing_change:
-            blocks.append(Text(""))
-            blocks.append(
-                Text(
-                    "Type your requested change below and press Enter to generate the next version.",
-                    style="bold #c4b5fd",
-                )
-            )
-
-        return Group(*blocks)
-
-    @staticmethod
-    def _review_doc_key(doc: ReviewDocument | None) -> tuple[Any, ...] | None:
-        if doc is None:
-            return None
-        return (
-            doc.kind,
-            doc.version,
-            doc.confirmed,
-            doc.source,
-            tuple(doc.user_stories),
-            tuple(doc.acceptance_criteria),
-            tuple(doc.scope),
-            tuple(doc.risks_and_dependencies),
-            tuple(doc.items),
-            tuple(doc.change_notes),
-        )
 
     def _board_render_key(self) -> tuple[Any, ...]:
         if self._pending_handoff is not None and self._pending_handoff_run_id is None:
             return ("handoff_new_run", self._pending_handoff[0].value, self._pending_handoff[1])
-        if self._review_active:
-            return (
-                "review",
-                self._review_stage,
-                self._review_status,
-                self._review_intent,
-                self._review_draft_id,
-                self._review_proposing_change,
-                self._review_doc_key(self._review_dor),
-                self._review_doc_key(self._review_dod),
-                self._shimmer_frame if self._review_status in ("drafting", "revising") else None,
-            )
         if self._new_run_page:
             return ("new_run_page",)
         active = self._active_run()
@@ -3045,6 +2712,10 @@ class MachinaTUI(App[None]):
             active.baseline_metrics.get("t3_thread_id"),
             active.baseline_metrics.get("model"),
             active.baseline_metrics.get("status_message"),
+            active.baseline_metrics.get("plan_status"),
+            active.baseline_metrics.get("plan_thread_id"),
+            active.baseline_metrics.get("exec_status"),
+            active.baseline_metrics.get("exec_thread_id"),
             active.baseline_metrics.get("summary"),
             tuple(active.baseline_metrics.get("files_changed") or ()),
             len(active.baseline_metrics.get("turns") or ()),
@@ -3127,11 +2798,6 @@ class MachinaTUI(App[None]):
 
         board = self.query_one("#live-board", Static)
         tab_bar = self.query_one("#tab-bar")
-        if self._review_active:
-            tab_bar.display = False
-            board.update(self._build_planning_review_view())
-            self._update_action_bar(self._active_run())
-            return
         if self._new_run_page:
             tab_bar.display = False
             self._action_context = ("", None)
@@ -3374,7 +3040,6 @@ class MachinaTUI(App[None]):
         is_stop_active = bool(
             active is not None
             and not self._new_run_page
-            and not self._review_active
             and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
             and not self._is_completed_run(active)
         )
@@ -3395,9 +3060,6 @@ class MachinaTUI(App[None]):
         btn_abort = self.query_one("#act-abort", Static)
         btn_mark_done = self.query_one("#act-mark-done", Static)
         btn_merge_pr = self.query_one("#act-merge-pr", Static)
-        btn_propose = self.query_one("#act-propose-change", Static)
-        btn_confirm = self.query_one("#act-confirm-review", Static)
-        btn_cancel = self.query_one("#act-cancel-review", Static)
 
         def _hide_all() -> None:
             for b in (
@@ -3408,9 +3070,6 @@ class MachinaTUI(App[None]):
                 btn_manual,
                 btn_abort,
                 btn_mark_done,
-                btn_propose,
-                btn_confirm,
-                btn_cancel,
             ):
                 b.display = False
 
@@ -3419,30 +3078,20 @@ class MachinaTUI(App[None]):
         btn_merge_pr.display = bool(
             active is not None
             and not self._new_run_page
-            and not self._review_active
             and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
             and active.status == RunStatus.COMPLETED
             and active.pr_url
             and not pr_merged
         )
 
-        if self._review_active:
-            if self._review_status != "ready_for_review":
-                self._action_context = ("review_loading", self._review_stage)
-                _hide_all()
-                bar.display = False
-                return
-            new_ctx: tuple[str, str | None] = ("review", self._review_stage)
-            self._action_context = new_ctx
-            label.update("DoR review:" if self._review_stage == "dor" else "DoD review:")
-            _hide_all()
-            btn_propose.display = True
-            btn_confirm.display = True
-            btn_cancel.display = True
-            bar.display = True
-            return
-
-        if active is None or self.active_tab != "overview":
+        is_plan_review_tab = self.active_tab in ("overview", "stories", "gates")
+        is_plan_state = (
+            active is not None
+            and not self._is_fast_run(active)
+            and active.status
+            in (RunStatus.PLANNING, RunStatus.DOR_PENDING, RunStatus.AWAITING_APPROVAL)
+        )
+        if active is None or (self.active_tab != "overview" and not (is_plan_review_tab and is_plan_state)):
             self._action_context = ("", None)
             _hide_all()
             bar.display = False
@@ -3458,6 +3107,8 @@ class MachinaTUI(App[None]):
             new_ctx = ("fast_ongoing", active.id)
         elif active.status == RunStatus.AWAITING_APPROVAL:
             new_ctx = ("approval", active.id)
+        elif active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING):
+            new_ctx = ("planning_wait", f"{active.id}:{active.status.value}")
         elif escalated is not None:
             new_ctx = ("escalated", escalated.id)
         elif active.status == RunStatus.RUNNING and ready_tasks:
@@ -3472,15 +3123,24 @@ class MachinaTUI(App[None]):
         self._action_context = new_ctx
         kind, ref_id = new_ctx
         _hide_all()
+        btn_approve.set_class(False, "-disabled")
 
         if kind == "fast_ongoing":
             label.update("⚡ Fast burst:")
             btn_mark_done.display = True
             bar.display = True
         elif kind == "approval":
-            label.update("Action:")
+            label.update("Plan ready:")
             btn_approve.display = True
             btn_reject.display = True
+            bar.display = True
+        elif kind == "planning_wait":
+            wait_lbl = (
+                "Planning…" if active.status == RunStatus.PLANNING else "Checking DoR…"
+            )
+            label.update(wait_lbl)
+            btn_approve.set_class(True, "-disabled")
+            btn_approve.display = True
             bar.display = True
         elif kind == "ready" and ref_id is not None:
             label.update(f"{ref_id} ready:")
@@ -3565,14 +3225,16 @@ class MachinaTUI(App[None]):
 
         def _first_ts(types: tuple[str, ...]) -> datetime | None:
             for ev in events_asc:
-                if ev.event_type in types and ev.created_at is not None:
-                    return ev.created_at
+                ts = getattr(ev, "created_at", None)
+                if getattr(ev, "event_type", None) in types and ts is not None:
+                    return ts
             return None
 
         def _last_ts(types: tuple[str, ...]) -> datetime | None:
             for ev in self.active_events:
-                if ev.event_type in types and ev.created_at is not None:
-                    return ev.created_at
+                ts = getattr(ev, "created_at", None)
+                if getattr(ev, "event_type", None) in types and ts is not None:
+                    return ts
             return None
 
         def _diff_secs(start: datetime | None, end: datetime | None) -> int | None:
@@ -3582,13 +3244,11 @@ class MachinaTUI(App[None]):
                 end = datetime.now(UTC) if start.tzinfo is not None else datetime.now()
             return max(0, int((end - start).total_seconds()))
 
-        dor_ms = sum(g.duration_ms for g in self.active_gates if g.gate_type == GateType.DOR)
         dod_ms = sum(g.duration_ms for g in self.active_gates if g.gate_type == GateType.DOD)
         int_ms = sum(g.duration_ms for g in self.active_gates if g.gate_type == GateType.INTEGRATION)
 
-        t_plan = _first_ts(("plan_submitted",)) or active.created_at
-        t_dor = _first_ts(("dor_passed", "dor_failed", "dor_evaluated"))
         t_approve = _first_ts(("run_approved", "dor_approved"))
+        t_exec = _first_ts(("exec_dispatched",))
         t_claim = _first_ts(("task_claimed",))
         t_merge = _last_ts(("task_merged",))
         t_done = _last_ts(("run_completed",)) or (
@@ -3620,10 +3280,12 @@ class MachinaTUI(App[None]):
                 "DONE": 0 if active.status == RunStatus.COMPLETED else None,
             }
 
+        plan_end = t_approve or (
+            active.updated_at if active.status in (RunStatus.RUNNING, RunStatus.COMPLETED) else None
+        )
         return {
-            "PLAN": _diff_secs(active.created_at, t_plan) if t_plan else 0,
-            "DoR": max(1, round(dor_ms / 1000)) if dor_ms > 0 else _diff_secs(t_plan, t_dor),
-            "APPROVE": _diff_secs(t_dor or t_plan, t_approve),
+            "PLAN": _diff_secs(active.created_at, plan_end),
+            "EXEC": _diff_secs(t_approve, t_exec) if t_approve and t_exec else None,
             "SPRINT": sprint_secs,
             "DoD": max(1, round(dod_ms / 1000)) if dod_ms > 0 else None,
             "MERGE": max(1, round(int_ms / 1000)) if int_ms > 0 else _diff_secs(t_merge, t_done),
@@ -3784,13 +3446,24 @@ class MachinaTUI(App[None]):
         run_heading = active.title or active.id
         stage_secs = self._stage_seconds(active)
 
-        pr_merged = bool((active.baseline_metrics or {}).get("pr_merged"))
+        metrics = active.baseline_metrics or {}
+        pr_merged = bool(metrics.get("pr_merged"))
+        if active.status == RunStatus.AWAITING_APPROVAL:
+            plan_active_lbl = "Awaiting confirmation"
+        elif active.status == RunStatus.DOR_PENDING:
+            plan_active_lbl = "Checking DoR"
+        else:
+            plan_active_lbl = "Planning"
         stage_copy: dict[str, tuple[str, str, str, str]] = {
             "BURST": ("Fast burst", "Running fast burst", "Ran fast burst", "Fast burst failed"),
-            "PLAN": ("Plan", "Planning", "Planned", "Planning failed"),
-            "DoR": ("Check DoR", "Checking DoR", "Checked DoR", "DoR check failed"),
-            "APPROVE": ("Approve", "Awaiting approval", "Approved", "Approval aborted"),
-            "SPRINT": ("Run sprint", "Running sprint", "Built sprint", "Sprint failed"),
+            "PLAN": ("Plan", plan_active_lbl, "Planned", "Planning failed"),
+            "EXEC": (
+                "Dispatch executor",
+                "Dispatching executor",
+                "Executor dispatched",
+                "Executor dispatch failed",
+            ),
+            "SPRINT": ("Build sprint", "Building sprint", "Built sprint", "Sprint failed"),
             "DoD": ("Verify DoD", "Verifying DoD", "Verified DoD", "DoD verification failed"),
             "MERGE": (
                 ("Merge PR", "Merging PR", "Merged PR", "Merge failed")
@@ -3871,6 +3544,42 @@ class MachinaTUI(App[None]):
                 line.append("  · ", style="#3f3f46")
                 line.append(pending_lbl, style="#52525b")
             pipeline_lines.append(line)
+            if key == "PLAN" and st in ("active", "fail"):
+                live_plan_msg = str(
+                    metrics.get("status_message") or metrics.get("plan_status") or ""
+                ).strip()
+                plan_tid = str(metrics.get("plan_thread_id") or "").strip()
+                if live_plan_msg or plan_tid:
+                    sub = Text()
+                    sub.append("    ╰ ", style="#3f3f46")
+                    if live_plan_msg:
+                        sub.append(
+                            live_plan_msg,
+                            style="#f38ba8" if st == "fail" else "#a1a1aa",
+                        )
+                    if plan_tid:
+                        if live_plan_msg:
+                            sub.append(" · ", style="#52525b")
+                        short_tid = plan_tid if len(plan_tid) <= 18 else f"{plan_tid[:15]}…"
+                        sub.append(f"Plan thread {short_tid}", style="#71717a")
+                    pipeline_lines.append(sub)
+            elif key == "EXEC" and (st in ("active", "fail") or (st == "done" and active.status == RunStatus.RUNNING)):
+                live_exec_msg = str(metrics.get("exec_status") or "").strip()
+                exec_tid = str(metrics.get("exec_thread_id") or "").strip()
+                if live_exec_msg or exec_tid:
+                    sub = Text()
+                    sub.append("    ╰ ", style="#3f3f46")
+                    if live_exec_msg:
+                        sub.append(
+                            live_exec_msg,
+                            style="#f38ba8" if st == "fail" else "#a1a1aa",
+                        )
+                    if exec_tid and exec_tid[:12] not in live_exec_msg:
+                        if live_exec_msg:
+                            sub.append(" · ", style="#52525b")
+                        short_tid = exec_tid if len(exec_tid) <= 18 else f"{exec_tid[:15]}…"
+                        sub.append(f"Exec thread {short_tid}", style="#71717a")
+                    pipeline_lines.append(sub)
 
         rail_tbl = Group(*pipeline_lines)
 
@@ -5006,6 +4715,9 @@ class MachinaTUI(App[None]):
         return None
 
     async def _refresh_state(self, force: bool = False) -> None:
+        self._refresh_gen += 1
+        my_gen = self._refresh_gen
+
         def _probe_docker() -> str | None:
             try:
                 runner = DockerRunner(DockerConfig())
@@ -5030,15 +4742,28 @@ class MachinaTUI(App[None]):
                 raise OSError("PostgreSQL is not reachable")
 
             async def _load(s: MachinaStore) -> None:
-                self.runs = await s.list_runs(limit=20)
+                loaded_runs = await s.list_runs(limit=20)
+                if my_gen != self._refresh_gen:
+                    return
+                self.runs = loaded_runs
+                if self._new_run_page:
+                    return
                 active = self._active_run()
                 if active is not None:
                     detail_key = await self._compute_detail_key(s, active)
+                    if my_gen != self._refresh_gen:
+                        return
                     if force or detail_key is None or detail_key != self._last_detail_key:
-                        self.active_stories = await s.list_stories(active.id)
-                        self.active_tasks = await s.list_tasks(active.id)
-                        self.active_gates = await s.list_gate_runs(active.id)
-                        self.active_events = await s.list_events(active.id, limit=25)
+                        stories = await s.list_stories(active.id)
+                        tasks = await s.list_tasks(active.id)
+                        gates = await s.list_gate_runs(active.id)
+                        events_list = await s.list_events(active.id, limit=25)
+                        if my_gen != self._refresh_gen:
+                            return
+                        self.active_stories = stories
+                        self.active_tasks = tasks
+                        self.active_gates = gates
+                        self.active_events = events_list
                         self._last_detail_key = detail_key
                 else:
                     self.active_stories = []
@@ -5048,6 +4773,8 @@ class MachinaTUI(App[None]):
                     self._last_detail_key = None
 
             await self._with_store(_load)
+            if my_gen != self._refresh_gen:
+                return
             self.pg_online = True
         except (psycopg.Error, OSError, RuntimeError):
             invalidate_db_probe_cache(db_url)
@@ -5060,29 +4787,7 @@ class MachinaTUI(App[None]):
             self._last_detail_key = None
 
         self._update_sidebar(force=force)
-        self._sync_planning_session()
         self._render_live_board(force=force)
-
-    def _sync_planning_session(self) -> None:
-        """Reload persisted planning session drafted/revised by T3 Code via MCP."""
-        if not self._review_active or not self._review_draft_id:
-            return
-        session = load_planning_session(self.repo_path, self._review_draft_id)
-        if session is None:
-            return
-        changed = (
-            session.dor != self._review_dor
-            or session.dod != self._review_dod
-            or session.status != self._review_status
-        )
-        if changed:
-            self._review_dor = session.dor
-            self._review_dod = session.dod
-            self._review_status = session.status
-            if session.t3_thread_id:
-                self._review_t3_thread_id = session.t3_thread_id
-            if self.is_mounted:
-                self._render_live_board()
 
     def _show(self, content: Text | str, *, ttl: float | None = None) -> None:
         self._show_gen += 1
@@ -5233,7 +4938,6 @@ class MachinaTUI(App[None]):
         self._pending_handoff = (profile, intent, prompt_text)
         self._pending_handoff_fast = False
         self._pending_handoff_run_id = continue_run_id
-        self._review_status = "ready_for_review"
         self._planning_in_progress = False
         self._plan_started_at = None
         self._attached_images.clear()
@@ -5533,84 +5237,6 @@ class MachinaTUI(App[None]):
                 )
                 self._show(err)
 
-    async def _launch_planning_agent(
-        self,
-        session: PlanningSession,
-        *,
-        feedback: str | None = None,
-    ) -> None:
-        prompt_text = build_planning_agent_prompt(session, feedback=feedback)
-        title = (
-            f"[plan:{session.stage}] {session.intent[:42]}"
-            if feedback
-            else f"[plan] {session.intent[:48]}"
-        )
-        repo = session.repo_path
-        session_repo = Path(repo) if repo else self.repo_path
-        persisted = load_planning_session(session_repo, session.draft_id)
-        existing_thread_id = (
-            session.t3_thread_id
-            or (persisted.t3_thread_id if persisted is not None else None)
-            or (
-                self._review_t3_thread_id
-                if self._review_draft_id in (None, session.draft_id)
-                else None
-            )
-            or (self._t3_plan_thread_id or None)
-        )
-        try:
-            if self._injected_t3_launcher is not None:
-                thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
-            else:
-                try:
-                    prov = self.query_one("#ho-provider", Input).value.strip()
-                    model = self.query_one("#ho-model", Input).value.strip()
-                except Exception:  # noqa: BLE001  # noqa: BLE001
-                    prov = self._t3_provider.strip()
-                    model = self._t3_model.strip()
-                thought_level = self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL
-                result = await asyncio.to_thread(
-                    dispatch_t3_prompt,
-                    repo_path=repo,
-                    title=title,
-                    prompt_text=prompt_text,
-                    existing_thread_id=existing_thread_id,
-                    provider=prov,
-                    model=model,
-                    thought_level=thought_level,
-                    timeout=30,
-                    which_fn=shutil.which,
-                    run_fn=subprocess.run,
-                )
-                thread_id = result.thread_id
-
-            if thread_id:
-                resolved_id = str(thread_id)
-                self._review_t3_thread_id = resolved_id
-                session.t3_thread_id = resolved_id
-                self._persist_t3_thread("plan", resolved_id)
-                latest = load_planning_session(session_repo, session.draft_id) or session
-                latest.t3_thread_id = resolved_id
-                save_planning_session(session_repo, latest)
-            self._sync_planning_session()
-        except Exception as exc:  # noqa: BLE001
-            if self.is_mounted:
-                self._show(
-                    Text(
-                        f"✗ Could not launch T3 Code planning agent: {exc}",
-                        style="#f38ba8",
-                    )
-                )
-            if self._review_profile is not None:
-                if self._review_dor is None:
-                    self._review_dor = default_dor_document(self._review_profile)
-                if self._review_dod is None:
-                    self._review_dod = default_dod_document(self._review_profile)
-            self._review_via_agent = False
-            self._review_status = "ready_for_review"
-            if self.is_mounted:
-                self._render_live_board()
-
     def _build_fast_prompt(self, profile: RunProfile, intent: str) -> str:
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
         demo_step = (
@@ -5668,8 +5294,239 @@ class MachinaTUI(App[None]):
             ttl=4.5,
         )
 
+    async def _dispatch_plan_for_run(
+        self,
+        run: RunRecord,
+        intent: str,
+        *,
+        is_revision: bool = False,
+    ) -> None:
+        """Dispatch the Planning Agent on the Plan thread to populate/revise a real run."""
+        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
+
+        repo = run.repo_path or str(self.repo_path)
+        title = (
+            f"[revise] {(run.title or run.id)[:44]}"
+            if is_revision
+            else f"[plan:{run.profile.value}] {(run.title or run.id)[:40]}"
+        )
+        if is_revision:
+            prompt_text = (
+                f"Revise the plan for Machina run `{run.id}` (`{run.profile.value}`) in `{repo}`.\n\n"
+                f"User revision request: {formatted_intent}\n\n"
+                "Stream brief live status updates while working via "
+                f'`machina_fast_status(run_id="{run.id}", message="...")`.\n'
+                "Update the user stories, Given/When/Then Acceptance Criteria, contract, "
+                "task DAG, DoR/DoD, and hidden holdout tests based on this feedback, then call "
+                f'`machina_submit_plan(run_id="{run.id}", ...)` via the `machina` MCP server.\n'
+                "Stop after submitting the updated plan — do NOT implement code yet; "
+                "Machina will prompt the user to review and click Confirm."
+            )
+        else:
+            prompt_text = (
+                f"Plan Machina run `{run.id}` (`{run.profile.value}`) in `{repo}`.\n\n"
+                f"Request: {formatted_intent}\n\n"
+                "Stream brief live status updates while working via "
+                f'`machina_fast_status(run_id="{run.id}", message="...")`.\n'
+                "Produce the user stories, Given/When/Then Acceptance Criteria, contract, "
+                "task DAG, and hidden holdout tests, then call "
+                f'`machina_submit_plan(run_id="{run.id}", ...)` via the `machina` MCP server.\n'
+                "Stop after submitting the plan and running automated DoR — do NOT start "
+                "implementing code yet; Machina will ask the user to review and click Confirm."
+            )
+
+        existing_plan_tid = self._t3_plan_thread_id or None
+        try:
+            prov = self.query_one("#ho-provider", Input).value.strip() or self._t3_provider.strip()
+            model = self.query_one("#ho-model", Input).value.strip() or self._t3_model.strip()
+        except Exception:  # noqa: BLE001
+            prov = self._t3_provider.strip()
+            model = self._t3_model.strip()
+
+        self._planning_in_progress = True
+        self._plan_started_at = time.monotonic()
+        self._update_agent_thread_status()
+        status_lbl = (
+            "Dispatching planning agent (revising)…"
+            if is_revision
+            else "Dispatching planning agent…"
+        )
+        self._show(Text(f"✦ {status_lbl}", style="bold #c4b5fd"), ttl=4.5)
+
+        async def _set_plan_meta(plan_status: str, plan_tid: str | None = None, log_ev: bool = False) -> None:
+            async def _upd(s: MachinaStore) -> None:
+                cur = await s.get_run(run.id)
+                if cur is None:
+                    return
+                m = dict(cur.baseline_metrics or {})
+                m["plan_status"] = plan_status
+                if plan_tid:
+                    m["plan_thread_id"] = plan_tid
+                await s.update_run_metrics(run.id, m)
+                if log_ev:
+                    await s.append_event(
+                        run.id,
+                        "plan_dispatched",
+                        {"thread_id": plan_tid or "", "is_revision": is_revision},
+                    )
+
+            with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
+                await self._with_store(_upd)
+                await self._refresh_state(force=True)
+
+        await _set_plan_meta(status_lbl)
+
+        try:
+            if self._injected_t3_launcher is not None:
+                thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
+            else:
+                result = await asyncio.to_thread(
+                    dispatch_t3_prompt,
+                    repo_path=repo,
+                    title=title,
+                    prompt_text=prompt_text,
+                    existing_thread_id=existing_plan_tid,
+                    provider=prov,
+                    model=model,
+                    thought_level=self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL,
+                    timeout=30,
+                    which_fn=shutil.which,
+                    run_fn=subprocess.run,
+                )
+                thread_id = result.thread_id
+            if thread_id:
+                self._persist_t3_thread("plan", str(thread_id))
+            dispatched_msg = (
+                "Planning agent dispatched — revising plan & DoR…"
+                if is_revision
+                else "Planning agent dispatched — drafting Stories, ACs & DoR…"
+            )
+            await _set_plan_meta(dispatched_msg, str(thread_id or ""), log_ev=True)
+        except Exception as exc:  # noqa: BLE001
+            await _set_plan_meta(f"✗ Planning dispatch failed: {exc}")
+            self._show(Text(f"✗ Could not launch planning agent: {exc}", style="#f38ba8"))
+        finally:
+            self._planning_in_progress = False
+            self._plan_started_at = None
+            self._update_agent_thread_status()
+
+    async def _confirm_plan_and_dispatch_exec(self, active: RunRecord) -> None:
+        """Approve the confirmed plan, unlock Wave 0, and hand off straight to the Exec thread."""
+        try:
+            async def _approve(s: MachinaStore) -> dict[str, Any]:
+                return await MachinaEngine(s).approve_run(active.id, approved=True)
+
+            res = await self._with_store(_approve)
+            await self._refresh_state(force=True)
+            ready_ids = [str(t) for t in (res.get("ready_tasks") or [])]
+            run_label = active.title or active.id
+            self._show(
+                Text(
+                    f"✓ Confirmed {run_label} — handing off to Executor thread…",
+                    style="#a6e3a1",
+                ),
+                ttl=4.5,
+            )
+            await self._dispatch_exec_for_run(active, ready_ids)
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Confirm failed: {exc}", style="#f38ba8"))
+
+    async def _dispatch_exec_for_run(
+        self,
+        active: RunRecord,
+        ready_ids: list[str],
+    ) -> None:
+        """Dispatch the Executor Agent on the Exec thread to execute the confirmed plan."""
+        repo = active.repo_path or str(self.repo_path)
+        run_label = active.title or active.id
+        task_list = ", ".join(ready_ids) if ready_ids else "check `machina_status`"
+        title = f"[exec] {run_label[:48]}"
+        demo_note = (
+            "If `.machina/demo.tape` exists, ensure the demo video is recorded and embedded."
+            if self._demo_video_enabled
+            else "Skip PR demo video recording."
+        )
+        prompt_text = (
+            f"Execute the confirmed Machina run `{active.id}` ({run_label}) in `{repo}` "
+            "using the registered `machina` MCP server.\n\n"
+            f"Ready task(s): {task_list}\n\n"
+            "The Planning Agent's Stories, ACs, Contract, Task DAG, and DoR have already been "
+            "reviewed and confirmed by the user. Review the committed plan via `machina_status` "
+            "and execute strictly:\n"
+            "1. For each ready task: call `machina_claim_task` "
+            '(pass `model_name` and `platform="t3-code"`).\n'
+            "2. Stream concise progress via `machina_report_status`.\n"
+            "3. Implement and commit inside the isolated git worktree.\n"
+            "4. Verify in Docker via `machina_verify_task` and integrate via `machina_merge_task`.\n"
+            f"5. {demo_note}\n"
+            "6. Post your final summary via `machina_log_output` in clean Markdown "
+            "(headings, bullet lists, inline code, verification results, PR link)."
+        )
+
+        existing_exec_tid = self._t3_exec_thread_id or None
+        try:
+            prov = self.query_one("#ho-provider", Input).value.strip() or self._t3_provider.strip()
+            model = self.query_one("#ho-model", Input).value.strip() or self._t3_model.strip()
+        except Exception:  # noqa: BLE001
+            prov = self._t3_provider.strip()
+            model = self._t3_model.strip()
+
+        async def _set_exec_meta(exec_status: str, exec_tid: str | None = None, log_ev: bool = False) -> None:
+            async def _upd(s: MachinaStore) -> None:
+                cur = await s.get_run(active.id)
+                if cur is None:
+                    return
+                m = dict(cur.baseline_metrics or {})
+                m["exec_status"] = exec_status
+                if exec_tid:
+                    m["exec_thread_id"] = exec_tid
+                await s.update_run_metrics(active.id, m)
+                if log_ev:
+                    await s.append_event(
+                        active.id,
+                        "exec_dispatched",
+                        {"thread_id": exec_tid or "", "ready_tasks": ready_ids},
+                    )
+
+            with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
+                await self._with_store(_upd)
+                await self._refresh_state(force=True)
+
+        await _set_exec_meta("Dispatching executor agent…")
+
+        try:
+            if self._injected_t3_launcher is not None:
+                thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
+            else:
+                result = await asyncio.to_thread(
+                    dispatch_t3_prompt,
+                    repo_path=repo,
+                    title=title,
+                    prompt_text=prompt_text,
+                    existing_thread_id=existing_exec_tid,
+                    provider=prov,
+                    model=model,
+                    thought_level=self._t3_thought_level or _DEFAULT_T3_THOUGHT_LEVEL,
+                    timeout=30,
+                    which_fn=shutil.which,
+                    run_fn=subprocess.run,
+                )
+                thread_id = result.thread_id
+            if thread_id:
+                self._persist_t3_thread("exec", str(thread_id))
+            await _set_exec_meta(
+                "Executor agent dispatched — reviewing plan & building sprint…",
+                str(thread_id or ""),
+                log_ev=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            await _set_exec_meta(f"✗ Executor dispatch failed: {exc}")
+            self._show(Text(f"✗ Could not launch Executor thread: {exc}", style="#f38ba8"))
+
     async def _continue_active_run(self, active: RunRecord, follow_up: str) -> None:
-        """Continue iterating inside the active run (fast burst or updated DoR/DoD cycle)."""
+        """Continue iterating inside the active run (fast burst or Plan-thread revision)."""
         if self._is_fast_run(active):
             saved_tid = str((active.baseline_metrics or {}).get("t3_thread_id") or "").strip()
             await self._start_fast_run(
@@ -5681,25 +5538,23 @@ class MachinaTUI(App[None]):
             )
             return
 
-        # Normal run: append user follow-up and enter the Updating DoR -> DoD review loop
+        # Normal run: append user feedback to Conversation and dispatch revision to Plan thread
         metrics = dict(active.baseline_metrics or {})
         turns = list(metrics.get("turns") or [])
         turns.append({"role": "user", "text": follow_up})
         metrics["turns"] = turns[-30:]
 
-        async def _save_turn(
+        async def _reopen_for_plan(
             s: MachinaStore, rid_val: str = active.id, m_val: dict[str, Any] = metrics
         ) -> None:
             await s.update_run_metrics(rid_val, m_val)
+            await s.update_run_status(rid_val, RunStatus.PLANNING)
 
         with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
-            await self._with_store(_save_turn)
+            await self._with_store(_reopen_for_plan)
+            await self._refresh_state(force=True)
 
-        await self._start_guided_run(
-            active.profile,
-            follow_up,
-            continue_run_id=active.id,
-        )
+        await self._dispatch_plan_for_run(active, follow_up, is_revision=True)
 
     async def _start_guided_run(
         self,
@@ -5711,37 +5566,74 @@ class MachinaTUI(App[None]):
         if self._fast_mode and continue_run_id is None:
             await self._start_fast_run(profile, intent)
             return
-        use_t3_agent = self._injected_t3_launcher is not None or (
-            shutil.which("t3") is not None and not self.is_headless
-        )
-        self._review_active = True
-        self._review_stage = "dor"
-        self._review_profile = profile
-        self._review_intent = intent
-        self._review_run_id = continue_run_id
-        self._review_proposing_change = False
-        self._new_run_page = False
+        if (
+            continue_run_id is None
+            and (self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"))
+        ):
+            await self._start_llm_run(profile, intent)
+            return
+
+        # Go straight into the Planning Phase on a real Machina run
         self._show("")
         self._set_guided_profile(None)
 
-        if use_t3_agent:
-            session = create_planning_session(self.repo_path, profile=profile, intent=intent)
-            self._review_draft_id = session.draft_id
-            self._review_via_agent = True
-            self._review_status = "drafting"
-            self._review_t3_thread_id = None
-            self._review_dor = None
-            self._review_dod = None
-            self._render_live_board()
-            await self._launch_planning_agent(session)
-        else:
-            self._review_draft_id = None
-            self._review_via_agent = False
-            self._review_status = "ready_for_review"
-            self._review_t3_thread_id = None
-            self._review_dor = default_dor_document(profile)
-            self._review_dod = default_dod_document(profile)
-            self._render_live_board()
+        rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
+        first_line = intent.splitlines()[0].strip() if intent else ""
+        run_title = first_line[:60] or rid
+
+        def _resolve_head() -> str:
+            try:
+                res = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=str(self.repo_path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return "pending"
+
+        base_commit = await asyncio.to_thread(_resolve_head)
+        run_rec = RunRecord(
+            id=rid,
+            title=run_title,
+            repo_path=str(self.repo_path),
+            profile=profile,
+            base_commit=base_commit,
+            integration_branch="pending",
+            status=RunStatus.PLANNING,
+            baseline_metrics={"turns": [{"role": "user", "text": intent}]} if intent else {},
+        )
+        try:
+            async def _create(s: MachinaStore) -> RunRecord:
+                return await s.create_run(run_rec)
+
+            created = await self._with_store(_create)
+            self._refresh_gen += 1
+            self.runs = [created, *(r for r in self.runs if r.id != rid)]
+            self.active_run_id = rid
+            self.active_stories = []
+            self.active_tasks = []
+            self.active_gates = []
+            self.active_events = []
+            self._last_detail_key = None
+            self.active_tab = "overview"
+            for name in self._TAB_ORDER:
+                self.query_one(f"#tab-{name}", Static).set_class(name == "overview", "-active")
+            self._new_run_page = False
+            self._sync_guided_bar()
+            self._update_sidebar(force=True)
+            self._render_live_board(force=True)
+            await self._refresh_state(force=True)
+        except (psycopg.Error, OSError, RuntimeError) as exc:
+            self._show(Text(f"✗ Could not create run: {exc}", style="#f38ba8"))
+            return
+
+        await self._dispatch_plan_for_run(created, intent, is_revision=bool(continue_run_id))
 
     async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
         if self._planning_in_progress:
@@ -5841,35 +5733,6 @@ class MachinaTUI(App[None]):
         )
         if is_slash_cmd:
             await self._handle_slash_command(raw)
-        elif self._review_active:
-            is_dor = self._review_stage == "dor"
-            label = "Definition of Ready" if is_dor else "Definition of Done"
-            if self._review_via_agent and self._review_draft_id:
-                session = submit_planning_feedback(self.repo_path, self._review_draft_id, raw)
-                self._review_status = "revising"
-                self._review_proposing_change = False
-                event.input.placeholder = (
-                    "Pick Feature / Bugfix / Optimize, or type / for commands"
-                )
-                self._render_live_board()
-                self._show(Text(f"✦ Revising {label} via T3 Code…", style="bold #c4b5fd"))
-                await self._launch_planning_agent(session, feedback=raw)
-            else:
-                current_doc = self._review_dor if is_dor else self._review_dod
-                if current_doc is not None:
-                    updated_doc = apply_document_feedback(current_doc, raw)
-                    if is_dor:
-                        self._review_dor = updated_doc
-                    else:
-                        self._review_dod = updated_doc
-                    self._review_proposing_change = False
-                    event.input.placeholder = (
-                        "Pick Feature / Bugfix / Optimize, or type / for commands"
-                    )
-                    self._render_live_board()
-                    self._show(
-                        Text(f"✓ Updated {label} to v{updated_doc.version}", style="#a6e3a1")
-                    )
         elif is_probably_image_path(raw) and (
             await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
             or _looks_like_explicit_image_path(raw)

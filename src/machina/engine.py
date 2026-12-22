@@ -124,7 +124,9 @@ class MachinaEngine:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
 
-        # Persist DB records
+        # Persist DB records (preserve existing baseline_metrics/turns if run was pre-created)
+        existing_run = await self.store.get_run(rid)
+        preserved_metrics = dict(existing_run.baseline_metrics or {}) if existing_run else {}
         run_rec = RunRecord(
             id=rid,
             title=derived_title,
@@ -133,6 +135,7 @@ class MachinaEngine:
             base_commit=base_commit,
             integration_branch=integration_branch,
             status=RunStatus.PLANNING,
+            baseline_metrics=preserved_metrics,
         )
         await self.store.create_run(run_rec)
         normalized_stories = [s.model_copy(update={"run_id": rid}) for s in stories]
@@ -157,6 +160,44 @@ class MachinaEngine:
                 approved_state = await self.approve_run(rid, approved=True)
                 result.update(approved_state)
                 result["awaiting_approval"] = False
+            elif dor_state.get("dor_passed"):
+                story_lbl = "story" if len(stories) == 1 else "stories"
+                task_lbl = "task" if len(tasks) == 1 else "tasks"
+                latest_run = await self.store.get_run(rid)
+                if latest_run is not None:
+                    upd_metrics = dict(latest_run.baseline_metrics or {})
+                    upd_metrics["plan_status"] = (
+                        "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
+                    )
+                    upd_metrics.pop("status_message", None)
+                    await self.store.update_run_metrics(rid, upd_metrics)
+                await self.record_run_output(
+                    rid,
+                    (
+                        f"Plan is ready (**{len(stories)} {story_lbl}**, **{len(tasks)} {task_lbl}**) "
+                        "and automated DoR checks passed.\n\n"
+                        "Please review the **Stories & ACs** and **DoR & DoD** tabs, then click "
+                        "**Confirm** to start execution — or type any changes you want below."
+                    ),
+                    role="assistant",
+                    model="planner",
+                )
+            else:
+                latest_run = await self.store.get_run(rid)
+                if latest_run is not None:
+                    upd_metrics = dict(latest_run.baseline_metrics or {})
+                    upd_metrics["plan_status"] = "DoR checks failed — review DoR & DoD or revise"
+                    upd_metrics.pop("status_message", None)
+                    await self.store.update_run_metrics(rid, upd_metrics)
+                await self.record_run_output(
+                    rid,
+                    (
+                        "Automated DoR checks did not pass yet — check the **DoR & DoD** tab "
+                        "for details or type revisions below."
+                    ),
+                    role="assistant",
+                    model="planner",
+                )
         return result
 
     async def run_dor(self, run_id: str) -> dict[str, Any]:

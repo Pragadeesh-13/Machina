@@ -257,10 +257,48 @@ class MachinaTUI(App[None]):
         background: #08070c;
     }
 
-    #tab-bar {
+    #tab-row {
         height: 1;
         margin: 0 0 1 0;
         background: #08070c;
+        align: left middle;
+    }
+
+    #tab-row.-narrow {
+        layout: vertical;
+        height: auto;
+    }
+
+    #tab-row.-narrow #tab-bar {
+        width: 1fr;
+        height: 1;
+    }
+
+    #tab-row.-narrow #top-actions {
+        width: 1fr;
+        height: 1;
+        align: right middle;
+    }
+
+    #tab-bar {
+        width: 1fr;
+        height: 1;
+        margin: 0;
+        background: #08070c;
+    }
+
+    .top-util-btn {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin: 0 0 0 1;
+        color: #a1a1aa;
+        background: #14111f;
+    }
+
+    .top-util-btn:hover {
+        color: #f4f4f5;
+        background: #221b38;
     }
 
     .tab-item {
@@ -408,15 +446,29 @@ class MachinaTUI(App[None]):
 
     #guided-bar {
         height: 1;
-        margin: 0 0 0 1;
+        margin: 0;
         background: #08070c;
         align: left middle;
+    }
+
+    .btn-group {
+        width: auto;
+        height: 1;
+        align: left middle;
+    }
+
+    .bar-sep {
+        width: auto;
+        height: 1;
+        padding: 0;
+        margin: 0 1 0 0;
+        color: #3f3f46;
     }
 
     .profile-chip {
         width: auto;
         height: 1;
-        padding: 0 1;
+        padding: 0;
         margin: 0 1 0 0;
         color: #a1a1aa;
         background: #14111f;
@@ -436,7 +488,7 @@ class MachinaTUI(App[None]):
     .model-chip {
         width: auto;
         height: 1;
-        padding: 0 1;
+        padding: 0;
         margin: 0 1 0 0;
         color: #c4b5fd;
         background: #1e1635;
@@ -449,7 +501,8 @@ class MachinaTUI(App[None]):
 
     #model-picker-box,
     #thought-picker-box,
-    #threads-picker-box {
+    #threads-picker-box,
+    #actions-menu-box {
         height: auto;
         max-height: 12;
         border: round #8b5cf6;
@@ -461,7 +514,8 @@ class MachinaTUI(App[None]):
 
     #model-picker-header,
     #thought-picker-header,
-    #threads-picker-header {
+    #threads-picker-header,
+    #actions-menu-header {
         height: 1;
         color: #c4b5fd;
         text-style: bold;
@@ -731,12 +785,17 @@ class MachinaTUI(App[None]):
         with Vertical(id="main"):
             with VerticalScroll(id="stream"):
                 yield Static(_render_logo(), id="logo")
-                with Horizontal(id="tab-bar"):
-                    yield Static("Overview", id="tab-overview", classes="tab-item -active")
-                    yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
-                    yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
-                    yield Static("Events", id="tab-events", classes="tab-item")
-                    yield Static("Report", id="tab-report", classes="tab-item")
+                with Horizontal(id="tab-row"):
+                    with Horizontal(id="tab-bar"):
+                        yield Static("Overview", id="tab-overview", classes="tab-item -active")
+                        yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
+                        yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
+                        yield Static("Events", id="tab-events", classes="tab-item")
+                        yield Static("Report", id="tab-report", classes="tab-item")
+                    with Horizontal(id="top-actions", classes="btn-group"):
+                        yield Static("↻ Refresh", id="top-refresh-btn", classes="top-util-btn")
+                        yield Static("◫ Sidebar", id="top-sidebar-btn", classes="top-util-btn")
+                        yield Static("Menu ▾", id="top-menu-btn", classes="top-util-btn")
                 yield Static("", id="live-board")
                 with Horizontal(id="action-bar"):
                     yield Static("", id="action-label")
@@ -843,13 +902,32 @@ class MachinaTUI(App[None]):
                 with Horizontal(classes="tp-actions"):
                     yield Static("Clear both", id="tp-clear-both", classes="action-btn -danger")
                     yield Static("Close", id="tp-close", classes="action-btn -neutral")
+            with Vertical(id="actions-menu-box"):
+                yield Static("Quick Actions & Commands", id="actions-menu-header")
+                yield Static("  Refresh state", id="menu-act-refresh", classes="model-opt")
+                yield Static("  Toggle sidebar", id="menu-act-sidebar", classes="model-opt")
+                yield Static("  Clear output log", id="menu-act-clear", classes="model-opt")
+                yield Static("  Run status (/status)", id="menu-act-status", classes="model-opt")
+                yield Static(
+                    "  Environment check (/doctor)",
+                    id="menu-act-doctor",
+                    classes="model-opt",
+                )
+                yield Static("  Manage threads…", id="menu-act-threads", classes="model-opt")
+                yield Static("  Show help (/help)", id="menu-act-help", classes="model-opt")
             with Horizontal(id="guided-bar"):
-                yield Static("Feature", id="prof-feature", classes="profile-chip")
-                yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
-                yield Static("Optimize", id="prof-optimize", classes="profile-chip")
-                yield Static("Model: pick…", id="model-picker-btn", classes="model-chip")
-                yield Static("Think: medium", id="thought-picker-btn", classes="model-chip")
-                yield Static("Threads: new", id="threads-picker-btn", classes="model-chip")
+                with Horizontal(id="profile-group", classes="btn-group"):
+                    yield Static("Feature", id="prof-feature", classes="profile-chip")
+                    yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
+                    yield Static("Optimize", id="prof-optimize", classes="profile-chip")
+                yield Static("│", classes="bar-sep")
+                with Horizontal(id="settings-group", classes="btn-group"):
+                    yield Static("Model: pick…", id="model-picker-btn", classes="model-chip")
+                    yield Static("Think: medium", id="thought-picker-btn", classes="model-chip")
+                    yield Static("Threads: new", id="threads-picker-btn", classes="model-chip")
+                yield Static("│", classes="bar-sep")
+                with Horizontal(id="actions-group", classes="btn-group"):
+                    yield Static("Menu ▾", id="actions-menu-btn", classes="model-chip")
                 yield Static("", id="guided-hint")
             with Horizontal(id="attachments-bar"):
                 pass
@@ -945,6 +1023,18 @@ class MachinaTUI(App[None]):
                 opt.update(f"{prefix}{level}")
                 opt.set_class(is_active, "-selected")
 
+    def _toggle_actions_menu(self) -> None:
+        box = self.query_one("#actions-menu-box", Vertical)
+        if not box.display:
+            if self._slash_matches:
+                self._hide_slash_menu()
+            self.query_one("#model-picker-box", Vertical).display = False
+            self.query_one("#thought-picker-box", Vertical).display = False
+            self.query_one("#threads-picker-box", Vertical).display = False
+            box.display = True
+        else:
+            box.display = False
+
     def _toggle_thought_picker(self) -> None:
         box = self.query_one("#thought-picker-box", Vertical)
         if not box.display:
@@ -952,6 +1042,7 @@ class MachinaTUI(App[None]):
                 self._hide_slash_menu()
             self.query_one("#model-picker-box", Vertical).display = False
             self.query_one("#threads-picker-box", Vertical).display = False
+            self.query_one("#actions-menu-box", Vertical).display = False
             self._sync_thought_widgets()
             box.display = True
         else:
@@ -992,6 +1083,7 @@ class MachinaTUI(App[None]):
                 self._hide_slash_menu()
             self.query_one("#model-picker-box", Vertical).display = False
             self.query_one("#thought-picker-box", Vertical).display = False
+            self.query_one("#actions-menu-box", Vertical).display = False
             self._sync_thread_widgets()
             box.display = True
         else:
@@ -1090,6 +1182,7 @@ class MachinaTUI(App[None]):
                 self._hide_slash_menu()
             self.query_one("#thought-picker-box", Vertical).display = False
             self.query_one("#threads-picker-box", Vertical).display = False
+            self.query_one("#actions-menu-box", Vertical).display = False
             self._sync_model_widgets()
             box.display = True
         else:
@@ -1147,6 +1240,8 @@ class MachinaTUI(App[None]):
         width = total_width if total_width is not None else self.size.width
         main_width = max(1, width - sidebar_width - 7)
         self.query_one("#logo", Static).update(_render_logo(main_width))
+        with contextlib.suppress(Exception):
+            self.query_one("#tab-row").set_class(main_width < 84, "-narrow")
 
     def on_resize(self, event: events.Resize) -> None:
         self._update_responsive_logo(total_width=event.size.width)
@@ -1254,6 +1349,7 @@ class MachinaTUI(App[None]):
         if self._slash_idx >= len(self._slash_matches):
             self._slash_idx = 0
         self._render_slash_menu()
+        self.query_one("#actions-menu-box", Vertical).display = False
         guided.display = False
         menu.display = True
 
@@ -1543,6 +1639,43 @@ class MachinaTUI(App[None]):
                     await self._handle_slash_command(cmd)
                     self._focus_prompt()
             return
+        if wid == "top-refresh-btn":
+            await self._refresh_state(force=True)
+            return
+        if wid == "top-sidebar-btn":
+            self.action_toggle_sidebar()
+            return
+        if wid in ("top-menu-btn", "actions-menu-btn"):
+            self._toggle_actions_menu()
+            return
+        if wid == "menu-act-refresh":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            await self._refresh_state(force=True)
+            return
+        if wid == "menu-act-sidebar":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            self.action_toggle_sidebar()
+            return
+        if wid == "menu-act-clear":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            self.action_clear_log()
+            return
+        if wid == "menu-act-status":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            await self._handle_slash_command("/status")
+            return
+        if wid == "menu-act-doctor":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            await self._handle_slash_command("/doctor")
+            return
+        if wid == "menu-act-threads":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            self._toggle_threads_picker()
+            return
+        if wid == "menu-act-help":
+            self.query_one("#actions-menu-box", Vertical).display = False
+            await self._handle_slash_command("/help")
+            return
         if wid == "model-picker-btn":
             self._toggle_model_picker()
             return
@@ -1643,6 +1776,11 @@ class MachinaTUI(App[None]):
                 return
             elif event.key == "escape" and self.query_one("#threads-picker-box", Vertical).display:
                 self.query_one("#threads-picker-box", Vertical).display = False
+                event.stop()
+                event.prevent_default()
+                return
+            elif event.key == "escape" and self.query_one("#actions-menu-box", Vertical).display:
+                self.query_one("#actions-menu-box", Vertical).display = False
                 event.stop()
                 event.prevent_default()
                 return

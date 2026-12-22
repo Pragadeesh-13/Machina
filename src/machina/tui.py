@@ -1041,8 +1041,8 @@ class MachinaTUI(App[None]):
                     yield Static("Abort", id="act-abort", classes="action-btn -danger")
                     yield Static("⏹ Stop Turn", id="act-stop-turn", classes="action-btn -neutral")
                     yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
-                    yield Static("↗ Create PR", id="act-create-pr", classes="action-btn -approve")
-                    yield Static("⇄ Merge PR", id="act-merge-pr", classes="action-btn -approve")
+                    yield Static("Create PR", id="act-create-pr", classes="action-btn -approve")
+                    yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
                     yield Static("Stop & Clear", id="act-stop-clear", classes="action-btn -danger")
                     yield Static(
                         "Propose Change", id="act-propose-change", classes="action-btn -neutral"
@@ -3294,7 +3294,7 @@ class MachinaTUI(App[None]):
             bar.display = True
             return
 
-        if active is None or self.active_tab not in ("overview", "diff", "report"):
+        if active is None or self.active_tab != "overview":
             self._action_context = ("", None)
             _hide_all()
             bar.display = False

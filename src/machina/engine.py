@@ -585,7 +585,8 @@ class MachinaEngine:
             raise ValueError(f"Run not found: {run_id}")
         clean = message.strip()[:240]
         metrics = dict(run.baseline_metrics or {})
-        metrics["mode"] = "fast"
+        if run.integration_branch == "fast":
+            metrics["mode"] = "fast"
         metrics["status_message"] = clean
         await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(run_id, "fast_status", {"message": clean})

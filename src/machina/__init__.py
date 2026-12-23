@@ -2,3 +2,9 @@
 
 # Hello world
 __version__ = "0.1.0"
+
+
+def hello_world() -> str:
+    """Return the canonical Machina greeting."""
+    return "Hello, Machina!"
+

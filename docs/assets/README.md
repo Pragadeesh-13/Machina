@@ -1,14 +1,16 @@
 # Demo GIFs
 
-These GIFs are real Machina TUI captures extracted from the raw screen
-recordings in `.machina/recordings/` (runtime artifacts are gitignored):
+Latest full-run captures are extracted from `run-b5173651` (`slugify_title` feature,
+recorded 2026-12-24). Raw recording is gitignored at
+`.machina/recordings/machina-full-run-demo-2026-12-24.mp4` (2560×1440, 30 fps,
+16m 43s; first 4s of pre-launch desktop trimmed).
 
-| GIF | Raw video source | Clip | Speed | Output |
-| :--- | :--- | :--- | :---: | :--- |
-| [`machina-planning-review.gif`](./machina-planning-review.gif) | `machina-normal-run-farewell-2026-12-23.mp4` (21m 04s) | 240s → 360s | 8× | 15s, 900px wide |
-| [`machina-zero-command-plan.gif`](./machina-zero-command-plan.gif) | `machina-zero-command-setup-run-2026-12-23.mp4` (46m 59s) | 600s → 780s | 10× | 18s, 800px wide |
-| [`machina-zero-command-complete.gif`](./machina-zero-command-complete.gif) | `machina-zero-command-setup-run-2026-12-23.mp4` (46m 59s) | 2600s → 2818s | 12× | 18.2s, 680px wide |
+| GIF | Clip in clean video | Speed | Output |
+| :--- | :---: | :---: | :--- |
+| [`machina-run-request-planning.gif`](./machina-run-request-planning.gif) | 0s → 56s | 4× | 14s, 900px wide |
+| [`machina-run-plan-review.gif`](./machina-run-plan-review.gif) | 340s → 535s | 10× | 19.5s, 820px wide |
+| [`machina-run-executor-verification.gif`](./machina-run-executor-verification.gif) | 560s → 720s | 10× | 16s, 820px wide |
+| [`machina-run-complete-summary.gif`](./machina-run-complete-summary.gif) | 850s → 1000s | 10× | 15s, 820px wide |
 
-No UI elements were staged or mocked. Each GIF was resized, palette-optimized,
-and sped up with FFmpeg (`setpts=PTS/<speed>`, `fps`, `palettegen/paletteuse`)
-from the raw recording.
+Real TUI footage, resized and palette-optimized with FFmpeg (`setpts=PTS/<speed>`,
+`fps=12`, `palettegen/paletteuse`); no mocked UI.

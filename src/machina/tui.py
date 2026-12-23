@@ -162,7 +162,6 @@ _KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset(
         "/stop",
         "/approve",
         "/resume",
-        "/attach",
         "/detach",
         "/doctor",
         "/init",
@@ -864,17 +863,6 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
-    #prompt-attach {
-        width: 2;
-        height: 1;
-        color: #a1a1aa;
-        content-align: left middle;
-    }
-
-    #prompt-attach:hover {
-        color: #c4b5fd;
-    }
-
     #prompt-box:focus-within {
         border: round #8b5cf6;
     }
@@ -954,7 +942,6 @@ class MachinaTUI(App[None]):
         ("/stop", "Stop and clear the active ongoing run", False),
         ("/use", "Switch active run (/use <run-id>)", True),
         ("/resume", "Resolve escalated task (/resume <task> <action>)", True),
-        ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/model", "Pick or set T3 Code model (/model [<provider> <model>|clear])", False),
         ("/threads", "Manage reusable plan & exec T3 threads (/threads [plan|exec <id|new|clear>|clear])", False),
@@ -1112,7 +1099,6 @@ class MachinaTUI(App[None]):
             with Horizontal(id="attachments-bar"):
                 pass
             with Horizontal(id="prompt-box"):
-                yield Static("+ ", id="prompt-attach")
                 yield Static("▶ ", id="prompt-send")
                 yield Input(
                     placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
@@ -1901,20 +1887,6 @@ class MachinaTUI(App[None]):
     async def on_click(self, event: events.Click) -> None:
         """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
         wid = event.widget.id if event.widget is not None else None
-        if wid == "prompt-attach":
-            prompt = self.query_one("#prompt-input", Input)
-            if not prompt.value.strip():
-                prompt.value = "/attach "
-                prompt.cursor_position = len(prompt.value)
-            else:
-                self._show(
-                    Text(
-                        "Draft preserved — run /attach <path> or clear the prompt to attach an image.",
-                        style="#a1a1aa",
-                    )
-                )
-            self._focus_prompt()
-            return
         if wid is not None and wid.startswith("att-chip-"):
             try:
                 idx = int(wid.removeprefix("att-chip-"))
@@ -4832,21 +4804,6 @@ class MachinaTUI(App[None]):
         await bar.mount(*chips)
         bar.display = True
 
-    async def _attach_image(self, raw_path: str) -> bool:
-        try:
-            validated = validate_image_path(raw_path, base_dir=self.repo_path)
-        except ValueError as exc:
-            self._show(Text(f"Attach failed: {exc}", style="#f38ba8"))
-            return False
-        before = len(self._attached_images)
-        self._attached_images = dedupe_attachments(self._attached_images, validated)
-        await self._refresh_attachments_bar()
-        if len(self._attached_images) == before:
-            self._show(Text(f"Already attached: {validated.name}", style="#a1a1aa"))
-        else:
-            self._show(Text(f"✓ Attached {validated.name} ({validated})", style="#a6e3a1"))
-        return True
-
     async def _try_auto_attach(self, raw_path: str, *, report_error: bool = False) -> bool:
         try:
             validated = validate_image_path(raw_path, base_dir=self.repo_path)
@@ -5729,7 +5686,7 @@ class MachinaTUI(App[None]):
         first_token = raw.split()[0].lower()
         is_slash_cmd = first_token.startswith("/") and (
             first_token in _KNOWN_SLASH_COMMANDS
-            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
+            or ("/" not in first_token[1:] and not is_probably_image_path(first_token))
         )
         if is_slash_cmd:
             await self._handle_slash_command(raw)
@@ -5960,11 +5917,6 @@ class MachinaTUI(App[None]):
                 self._show(Text(f"✓ Resumed {task_id} · {res['status']}", style="#a6e3a1"))
             except Exception as exc:  # noqa: BLE001
                 self._show(Text(f"Resume failed: {exc}", style="#f38ba8"))
-            return
-
-        if cmd == "/attach":
-            raw_path = raw[len(parts[0]) :].strip()
-            await self._attach_image(raw_path)
             return
 
         if cmd == "/detach":

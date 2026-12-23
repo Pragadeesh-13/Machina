@@ -16,8 +16,8 @@ Machina enforces deterministic software-engineering gates in code (LangGraph + P
    - **Task DAG** (minimal tasks with `depends_on` and `allowed_files`)
    - **Hidden Holdout Tests** (compiled 1-to-1 from ACs)
 3. Call `machina_submit_plan(repo_path, profile, intent, stories, contract, tasks, holdouts)`.
-4. Check `machina_get_dor_status(run_id)`.
-5. Ask the human to review and approve with `machina approve <run-id>`.
+4. Stop there — Machina shows the plan (Stories & ACs, DoR & DoD) for human review; no automated checks run at planning time.
+5. The human reviews the plan and clicks **Confirm** (or `machina approve <run-id>`) to unlock Wave 0.
 
 ## 2. Coder Session (Fresh Session / Subagent — Zero Holdout Visibility)
 1. **NEVER** read, list, or inspect `.machina/runs/<id>/holdouts/`.

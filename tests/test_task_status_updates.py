@@ -47,6 +47,12 @@ class _FakeStore:
         self.run = self.run.model_copy(update={"status": status})
         return self.run
 
+    async def update_run_metrics(
+        self, run_id: str, metrics: dict[str, object]
+    ) -> RunRecord:
+        self.run = self.run.model_copy(update={"baseline_metrics": dict(metrics)})
+        return self.run
+
     async def update_task(self, run_id: str, task_id: str, **kwargs: object) -> TaskRecord:
         if "status_message" in kwargs and kwargs["status_message"] is not None:
             self.status_history.append(str(kwargs["status_message"]))

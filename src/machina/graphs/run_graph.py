@@ -13,9 +13,8 @@ from machina.config import load_config
 from machina.db.store import MachinaStore
 from machina.demos import record_run_demos
 from machina.gates.dag import get_ready_tasks, is_dag_complete
-from machina.gates.dor import evaluate_dor
 from machina.graphs.state import RunGraphState
-from machina.models import RunProfile, RunStatus, TaskStatus
+from machina.models import RunStatus, TaskStatus
 from machina.reports import build_pr_title, open_github_pr, write_report
 from machina.sandbox.docker_runner import DockerRunner
 from machina.sandbox.worktree import MergeConflictError, WorktreeManager
@@ -33,77 +32,16 @@ def build_run_graph(
 ) -> Any:
     """Compile the parent `run_graph` backed by a LangGraph checkpointer."""
 
-    async def dor_gate_node(state: RunGraphState) -> RunGraphState:
-        run_id = state["run_id"]
-        repo_path = Path(state["repo_path"])
-        profile = RunProfile(state["profile"])
-        base_commit = state["base_commit"]
-
-        await store.update_run_status(run_id, RunStatus.DOR_PENDING)
-        cfg = load_config(repo_path)
-        tasks = await store.list_tasks(run_id)
-
-        gate, baseline_metrics = evaluate_dor(
-            run_id=run_id,
-            repo_path=repo_path,
-            profile=profile,
-            base_commit=base_commit,
-            tasks=tasks,
-            config=cfg,
-            docker_runner=docker_runner,
-        )
-        await store.record_gate_run(gate)
-        if baseline_metrics:
-            await store.update_run_metrics(run_id, baseline_metrics)
-
-        if gate.passed:
-            await store.update_run_status(run_id, RunStatus.AWAITING_APPROVAL)
-            await store.append_event(run_id, "dor_passed", {"gate_id": gate.id})
-        else:
-            await store.update_run_status(run_id, RunStatus.DOR_FAILED)
-            await store.append_event(
-                run_id,
-                "dor_failed",
-                {"gate_id": gate.id, "trace": gate.sanitized_trace},
-            )
-
-        return {
-            "dor_passed": gate.passed,
-            "dor_gate_id": gate.id,
-            "dor_trace": gate.sanitized_trace,
-            "status": RunStatus.AWAITING_APPROVAL.value if gate.passed else RunStatus.DOR_FAILED.value,
-        }
-
-    def route_after_dor(state: RunGraphState) -> str:
-        return "dor_human_approval" if state.get("dor_passed") else END
-
-    async def dor_human_approval_node(state: RunGraphState) -> RunGraphState:
-        run_id = state["run_id"]
-        decision = interrupt(
-            {
-                "type": "dor_approval",
-                "run_id": run_id,
-                "dor_gate_id": state.get("dor_gate_id"),
-                "message": f"DoR passed for run {run_id}. Approve with `machina approve {run_id}`.",
-            }
-        )
-        approved = bool(
-            decision.get("approved", True) if isinstance(decision, dict) else decision
-        )
-        if not approved:
-            await store.update_run_status(run_id, RunStatus.ABORTED)
-            await store.append_event(run_id, "dor_rejected", {})
-            return {"approved": False, "status": RunStatus.ABORTED.value}
-
-        await store.update_run_status(run_id, RunStatus.RUNNING)
-        await store.append_event(run_id, "dor_approved", {})
-        return {"approved": True, "status": RunStatus.RUNNING.value}
-
-    def route_after_approval(state: RunGraphState) -> str:
-        return "dispatch_ready_wave" if state.get("approved") else END
-
     async def dispatch_ready_wave_node(state: RunGraphState) -> RunGraphState:
         run_id = state["run_id"]
+        run_rec = await store.get_run(run_id)
+        if run_rec is not None and run_rec.status in (
+            RunStatus.PLANNING,
+            RunStatus.DOR_PENDING,
+            RunStatus.AWAITING_APPROVAL,
+        ):
+            await store.update_run_status(run_id, RunStatus.RUNNING)
+            await store.append_event(run_id, "plan_approved", {})
         tasks = await store.list_tasks(run_id)
 
         if is_dag_complete(tasks):
@@ -194,7 +132,7 @@ def build_run_graph(
 
         report_file = write_report(
             repo_path=repo_path,
-            run=run,
+            run=run.model_copy(update={"status": RunStatus.COMPLETED}),
             stories=stories,
             tasks=tasks,
             gate_runs=gate_runs,
@@ -222,22 +160,10 @@ def build_run_graph(
         }
 
     builder = StateGraph(RunGraphState)
-    builder.add_node("dor_gate", dor_gate_node)
-    builder.add_node("dor_human_approval", dor_human_approval_node)
     builder.add_node("dispatch_ready_wave", dispatch_ready_wave_node)
     builder.add_node("open_pr_and_report", open_pr_and_report_node)
 
-    builder.add_edge(START, "dor_gate")
-    builder.add_conditional_edges(
-        "dor_gate",
-        route_after_dor,
-        {"dor_human_approval": "dor_human_approval", END: END},
-    )
-    builder.add_conditional_edges(
-        "dor_human_approval",
-        route_after_approval,
-        {"dispatch_ready_wave": "dispatch_ready_wave", END: END},
-    )
+    builder.add_edge(START, "dispatch_ready_wave")
     builder.add_conditional_edges(
         "dispatch_ready_wave",
         route_after_wave,

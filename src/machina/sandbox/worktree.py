@@ -64,8 +64,11 @@ class WorktreeManager:
         proc = subprocess.run(
             ["git", *args],
             cwd=cwd or self.repo_path,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if check and proc.returncode != 0:

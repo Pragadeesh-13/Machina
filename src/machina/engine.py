@@ -12,7 +12,9 @@ from langgraph.types import Command
 
 from machina.config import holdouts_dir, load_config, run_dir
 from machina.db.store import MachinaStore
+from machina.gates.dag import DAGValidationError, validate_dag
 from machina.gates.dod import evaluate_dod
+from machina.gates.dor import evaluate_dor
 from machina.graphs.run_graph import build_run_graph, run_thread_id
 from machina.graphs.task_graph import ImplementerFn, build_task_graph, task_thread_id
 from machina.models import (
@@ -70,12 +72,25 @@ class MachinaEngine:
         holdouts: dict[str, str],
         run_id: str | None = None,
         title: str | None = None,
-        run_dor: bool = True,
-        pre_approved: bool = False,
+        definition_of_ready: list[str] | None = None,
+        definition_of_done: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Create a run, persist `.machina/runs/<id>/` artifacts + holdouts, and run DoR."""
+        """Create a run, persist `.machina/runs/<id>/` artifacts + holdouts, and present the plan for review.
+
+        Planning never runs automated checks or implementation work. The run lands in
+        `AWAITING_APPROVAL` with its plan docs ready for the user to inspect and Confirm;
+        `approve_run()` then unlocks Wave 0. The planner supplies request-specific
+        `definition_of_ready` and `definition_of_done` items which are stored with the plan.
+        """
         repo_path = repo_path.resolve()
         rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
+        dor_items = [str(item).strip() for item in (definition_of_ready or []) if str(item).strip()]
+        dod_items = [str(item).strip() for item in (definition_of_done or []) if str(item).strip()]
+
+        try:
+            validate_dag(tasks)
+        except DAGValidationError as exc:
+            raise ValueError(f"Invalid task DAG: {exc}") from exc
 
         # Derive a concise human-readable feature/task title for the run
         derived_title = (title or "").strip()
@@ -115,6 +130,14 @@ class MachinaEngine:
             yaml.safe_dump([t.model_dump(mode="json") for t in tasks], sort_keys=False),
             encoding="utf-8",
         )
+        (r_dir / "dor.yaml").write_text(
+            yaml.safe_dump({"definition_of_ready": dor_items}, sort_keys=False),
+            encoding="utf-8",
+        )
+        (r_dir / "dod.yaml").write_text(
+            yaml.safe_dump({"definition_of_done": dod_items}, sort_keys=False),
+            encoding="utf-8",
+        )
         for filename, content in holdouts.items():
             # Prevent path traversal outside holdouts/
             clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
@@ -147,91 +170,87 @@ class MachinaEngine:
             {"profile": profile.value, "task_count": len(tasks), "holdout_files": list(holdouts)},
         )
 
-        result: dict[str, Any] = {
+        story_lbl = "story" if len(stories) == 1 else "stories"
+        task_lbl = "task" if len(tasks) == 1 else "tasks"
+
+        await self.store.update_run_status(rid, RunStatus.AWAITING_APPROVAL)
+        await self.store.append_event(rid, "plan_ready_for_review", {})
+        latest_run = await self.store.get_run(rid)
+        if latest_run is not None:
+            upd_metrics = dict(latest_run.baseline_metrics or {})
+            upd_metrics["plan_status"] = (
+                "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
+            )
+            upd_metrics["definition_of_ready"] = dor_items
+            upd_metrics["definition_of_done"] = dod_items
+            upd_metrics.pop("status_message", None)
+            await self.store.update_run_metrics(rid, upd_metrics)
+        await self.record_run_output(
+            rid,
+            (
+                f"Plan is ready (**{len(stories)} {story_lbl}**, **{len(tasks)} {task_lbl}**).\n\n"
+                "Please review the **Stories & ACs** and **DoR & DoD** tabs, then click "
+                "**Confirm** to start execution — or type any changes you want below."
+            ),
+            role="assistant",
+            model="planner",
+            agent="planner",
+        )
+        return {
             "run_id": rid,
             "integration_branch": integration_branch,
             "base_commit": base_commit,
-            "status": RunStatus.PLANNING.value,
+            "status": RunStatus.AWAITING_APPROVAL.value,
+            "awaiting_approval": True,
         }
-        if run_dor:
-            dor_state = await self.run_dor(rid)
-            result.update(dor_state)
-            if pre_approved and dor_state.get("dor_passed"):
-                approved_state = await self.approve_run(rid, approved=True)
-                result.update(approved_state)
-                result["awaiting_approval"] = False
-            elif dor_state.get("dor_passed"):
-                story_lbl = "story" if len(stories) == 1 else "stories"
-                task_lbl = "task" if len(tasks) == 1 else "tasks"
-                latest_run = await self.store.get_run(rid)
-                if latest_run is not None:
-                    upd_metrics = dict(latest_run.baseline_metrics or {})
-                    upd_metrics["plan_status"] = (
-                        "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
-                    )
-                    upd_metrics.pop("status_message", None)
-                    await self.store.update_run_metrics(rid, upd_metrics)
-                await self.record_run_output(
-                    rid,
-                    (
-                        f"Plan is ready (**{len(stories)} {story_lbl}**, **{len(tasks)} {task_lbl}**) "
-                        "and automated DoR checks passed.\n\n"
-                        "Please review the **Stories & ACs** and **DoR & DoD** tabs, then click "
-                        "**Confirm** to start execution — or type any changes you want below."
-                    ),
-                    role="assistant",
-                    model="planner",
-                )
-            else:
-                latest_run = await self.store.get_run(rid)
-                if latest_run is not None:
-                    upd_metrics = dict(latest_run.baseline_metrics or {})
-                    upd_metrics["plan_status"] = "DoR checks failed — review DoR & DoD or revise"
-                    upd_metrics.pop("status_message", None)
-                    await self.store.update_run_metrics(rid, upd_metrics)
-                await self.record_run_output(
-                    rid,
-                    (
-                        "Automated DoR checks did not pass yet — check the **DoR & DoD** tab "
-                        "for details or type revisions below."
-                    ),
-                    role="assistant",
-                    model="planner",
-                )
-        return result
 
     async def run_dor(self, run_id: str) -> dict[str, Any]:
-        """Execute automated DoR checks via `run_graph` (pauses at `dor_human_approval` if green)."""
+        """Run Definition of Ready (DoR) checklist checks in Docker on demand."""
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-
-        graph = self._run_graph()
-        config = {"configurable": {"thread_id": run_thread_id(run_id)}}
-        state = await graph.ainvoke(
-            {
-                "run_id": run.id,
-                "repo_path": run.repo_path,
-                "profile": run.profile.value,
-                "base_commit": run.base_commit,
-                "integration_branch": run.integration_branch,
-            },
-            config=config,
+        repo_path = Path(run.repo_path).resolve()
+        cfg = load_config(repo_path)
+        tasks = await self.store.list_tasks(run_id)
+        gate, baseline_metrics = evaluate_dor(
+            run_id=run_id,
+            repo_path=repo_path,
+            profile=run.profile,
+            base_commit=run.base_commit,
+            tasks=tasks,
+            config=cfg,
+            docker_runner=self.docker_runner,
+        )
+        await self.store.record_gate_run(gate)
+        if baseline_metrics:
+            await self.store.update_run_metrics(run_id, baseline_metrics)
+        await self.store.append_event(
+            run_id,
+            "dor_passed" if gate.passed else "dor_failed",
+            {"gate_id": gate.id, "trace": gate.sanitized_trace},
         )
         return {
             "run_id": run_id,
-            "dor_passed": bool(state.get("dor_passed")),
-            "dor_gate_id": state.get("dor_gate_id"),
-            "dor_trace": state.get("dor_trace", ""),
-            "status": state.get("status"),
-            "awaiting_approval": bool(state.get("dor_passed")),
+            "dor_passed": gate.passed,
+            "dor_gate_id": gate.id,
+            "dor_trace": gate.sanitized_trace,
         }
 
     async def approve_run(self, run_id: str, *, approved: bool = True) -> dict[str, Any]:
-        """Resume `dor_human_approval` interrupt and unlock the initial DAG wave."""
-        graph = self._run_graph()
-        config = {"configurable": {"thread_id": run_thread_id(run_id)}}
-        await graph.ainvoke(Command(resume={"approved": approved}), config=config)
+        """Confirm the reviewed plan: unlock Wave 0, or reject/abort the run."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        if not approved:
+            await self.store.update_run_status(run_id, RunStatus.ABORTED)
+            await self.store.append_event(run_id, "plan_rejected", {})
+        else:
+            graph = self._run_graph()
+            config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+            await graph.ainvoke(
+                {"run_id": run.id, "repo_path": run.repo_path},
+                config=config,
+            )
         run = await self.store.get_run(run_id)
         tasks = await self.store.list_tasks(run_id)
         return {
@@ -332,9 +351,31 @@ class MachinaEngine:
         task_id: str,
         message: str,
     ) -> dict[str, Any]:
-        """Persist a live single-line status update from the working agent."""
-        clean = " ".join(message.strip().splitlines())[:160]
+        """Persist a live milestone update from the working agent (Activity + Conversation)."""
+        clean = " ".join(message.strip().splitlines())[:260]
         await self.store.update_task(run_id, task_id, status_message=clean)
+        run = await self.store.get_run(run_id)
+        if run is not None:
+            metrics = dict(run.baseline_metrics or {})
+            turns = list(metrics.get("turns") or [])
+            last = turns[-1] if turns and isinstance(turns[-1], dict) else None
+            if not (
+                last is not None
+                and last.get("role") == "status"
+                and last.get("agent") == "executor"
+                and last.get("task_id") == task_id
+                and last.get("text") == clean
+            ):
+                turns.append(
+                    {
+                        "role": "status",
+                        "agent": "executor",
+                        "task_id": task_id,
+                        "text": clean,
+                    }
+                )
+                metrics["turns"] = turns[-120:]
+                await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(
             run_id,
             "task_status",
@@ -579,11 +620,11 @@ class MachinaEngine:
         }
 
     async def update_fast_status(self, run_id: str, message: str) -> dict[str, Any]:
-        """Update the live single-line status message for a Fast Mode burst."""
+        """Update the live single-line status message for a planning run or Fast Mode burst."""
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-        clean = message.strip()[:240]
+        clean = " ".join(message.strip().splitlines())[:240]
         metrics = dict(run.baseline_metrics or {})
         if run.integration_branch == "fast":
             metrics["mode"] = "fast"
@@ -601,15 +642,22 @@ class MachinaEngine:
         task_id: str | None = None,
         files_changed: list[str] | None = None,
         model: str | None = None,
+        agent: str | None = None,
     ) -> dict[str, Any]:
         """Append a model/user output turn to a run's persistent conversation log."""
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-        clean_text = summary.strip()[:2000]
+        clean_text = summary.strip()[:4000]
         clean_files = [f.strip() for f in (files_changed or []) if f and f.strip()]
         metrics = dict(run.baseline_metrics or {})
         turns = list(metrics.get("turns") or [])
+        clean_agent = (agent or "").strip().lower()
+        if not clean_agent and role == "assistant":
+            if (model or "").strip().lower() == "planner":
+                clean_agent = "planner"
+            else:
+                clean_agent = "executor"
         turns.append(
             {
                 "role": role,
@@ -617,9 +665,10 @@ class MachinaEngine:
                 "task_id": task_id or "",
                 "files_changed": clean_files[:30],
                 "model": (model or str(metrics.get("model") or "")),
+                "agent": clean_agent,
             }
         )
-        metrics["turns"] = turns[-30:]
+        metrics["turns"] = turns[-120:]
         if role == "assistant" and clean_text:
             metrics["summary"] = clean_text
         await self.store.update_run_metrics(run_id, metrics)

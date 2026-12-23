@@ -67,9 +67,8 @@ def _init_python_fixture_repo(repo_path: Path) -> None:
 @pytest.mark.skipif(not _docker_is_up(), reason="Docker daemon is not running")
 async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: Path) -> None:
     """Proves all 5 Machina invariants end-to-end against real Postgres & Docker:
-    1. Submit plan with hidden holdout test outside worktrees.
-    2. DoR passes in Docker and pauses at `dor_human_approval` (LangGraph interrupt in Postgres).
-    3. `approve_run` resumes the checkpoint and unlocks Wave 0 (`T1`).
+    1. Submit plan with hidden holdout test outside worktrees (awaiting manual review).
+    2. `approve_run` confirms the plan and unlocks Wave 0 (`T1`).
     4. Claim `T1` -> isolated worktree created; first DoD attempt fails (bounded retry) and
        returns sanitized trace without leaking holdout source.
     5. Fix code in worktree + touch out-of-scope file -> DoD passes in Docker with `:ro`
@@ -95,7 +94,7 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
         await store.setup()
         engine = MachinaEngine(store)
 
-        # 1 & 2. Submit plan -> automated DoR in Docker -> pauses at dor_human_approval
+        # 1. Submit plan -> saved for manual review with nothing auto-running
         submitted = await engine.submit_plan(
             repo_path=tmp_path,
             profile=RunProfile.FEATURE,
@@ -137,12 +136,11 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
             ],
             holdouts={"test_ac_01.py": holdout_code},
             run_id=run_id,
-            run_dor=True,
         )
-        assert submitted["dor_passed"] is True
+        assert submitted["status"] == "awaiting_approval"
         assert submitted["awaiting_approval"] is True
 
-        # 3. Approve DoR -> unlocks T1 only (T2 depends on T1)
+        # 3. Confirm the reviewed plan -> unlocks T1 only (T2 depends on T1)
         approved = await engine.approve_run(run_id, approved=True)
         assert approved["status"] == "running"
         assert approved["ready_tasks"] == ["T1"]

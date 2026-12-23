@@ -158,10 +158,10 @@ async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
         gates_text = _board_text()
         assert "Definition of Ready" in gates_text
         assert "Definition of Done" in gates_text
-        assert "Before work starts, we confirm that:" in gates_text
-        assert "Before delivering, we confirm that:" in gates_text
-        assert "Every acceptance criterion is verified" in gates_text
-        assert "210ms" not in gates_text
+        assert "Request-specific readiness criteria defined by the Planning Agent:" in gates_text
+        assert "Request-specific completion criteria defined by the Planning Agent:" in gates_text
+        assert "Sign-off: Passed — plan confirmed by user" in gates_text
+        assert "Sign-off: Waiting for integration gate" in gates_text
 
         # Switch to Events tab via /events
         prompt.value = "/events"
@@ -436,7 +436,7 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Pat
         assert "machina_submit_plan" in launched[0][2]
         assert app._t3_plan_thread_id == "thread-plan-123"
 
-        # 5. Ready task on a running run shows one-click "Run in T3 Code" button
+        # 5. Ready task on a running run: executor auto-dispatches, no manual "Run in T3 Code" button
         store.runs["run-b"].status = RunStatus.RUNNING
         store.tasks["run-b"] = {
             "T1": TaskRecord(
@@ -451,13 +451,12 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Pat
         await app._refresh_state()
         app.action_set_tab("overview")
         await pilot.pause()
-        assert app.query_one("#action-bar").display is True
-        assert app.query_one("#act-run-t3").display is True
-        await pilot.click("#act-run-t3")
-        await pilot.pause()
+        assert len(app.query("#act-run-t3")) == 0
         assert len(launched) == 2
+        assert launched[1][1].startswith("[exec]")
         assert "machina_claim_task" in launched[1][2]
         assert "run-b" in launched[1][2]
+        assert app.query_one("#action-bar").display is False
 
         # 6. Stop & Clear button removed from UI; /stop still removes the active ongoing run
         assert not app.query("#act-stop-clear")
@@ -1088,7 +1087,7 @@ def test_check_statement_format_command_and_gates_proof() -> None:
     assert "holdouts_present" not in out
     assert "Acceptance criteria have verification checks ready" in out
     assert "Acceptance checks are ready" in out
-    assert "Sign-off: Approved & ready to start" in out
+    assert "Sign-off: Passed — plan confirmed by user" in out
     assert "Existing behavior is unbroken" in out
     assert "1 failed, 2 passed in 0.30s" in out
     assert "Sign-off: Not ready — resolve items above" in out
@@ -1114,66 +1113,47 @@ def test_gates_tab_checklist_documents_states() -> None:
         status=RunStatus.RUNNING,
     )
 
-    # Empty state: all three checklists render upfront with planned items
+    # Empty state: request-specific DoR/DoD definitions come from the Planning Agent
     empty_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
     empty_out = _render(empty_app, base_run)
     assert "Definition of Ready" in empty_out
-    assert "Before work starts, we confirm that:" in empty_out
-    assert "Work is broken into clear, ordered tasks with no conflicts" in empty_out
-    assert "Parallel tasks cover separate areas (no collisions)" in empty_out
-    assert "Acceptance criteria have verification checks ready" in empty_out
-    assert "The app is healthy before changes begin" in empty_out
-    assert "Waiting to run readiness checks…" not in empty_out
+    assert "Request-specific readiness criteria defined by the Planning Agent:" in empty_out
+    assert "The Planning Agent did not provide Definition of Ready items." in empty_out
     assert "Definition of Done" in empty_out
-    assert "Before delivering, we confirm that:" in empty_out
-    assert "Quality & style standards are met" in empty_out
-    assert "Existing behavior is unbroken" in empty_out
-    assert "Every acceptance criterion is verified" in empty_out
-    assert "Sign-off: Waiting for verification" in empty_out
-    assert "Waiting for task verification…" not in empty_out
+    assert "Request-specific completion criteria defined by the Planning Agent:" in empty_out
     assert "Integration" in empty_out
-    assert "Before opening the pull request, we confirm that:" in empty_out
-    assert "Changes merge cleanly into the integration branch" in empty_out
-    assert "Quality & style standards hold after integration" in empty_out
-    assert "Sign-off: Waiting for integration…" in empty_out
+    assert "Before work starts, we confirm that:" not in empty_out
 
-    # DoR passed + AWAITING_APPROVAL
-    approval_run = base_run.model_copy(update={"status": RunStatus.AWAITING_APPROVAL})
-    approval_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
-    approval_app.active_gates = [
-        GateRunRecord(
-            id="g-dor-1",
-            run_id="run-chk-1",
-            gate_type=GateType.DOR,
-            passed=True,
-            checks=[
-                CheckResult(name="dag_validation", command="validate_dag", exit_code=0, passed=True),
-                CheckResult(name="parallel_file_overlap", command="", exit_code=0, passed=True),
-                CheckResult(name="holdouts_present", command="", exit_code=0, passed=True),
-                CheckResult(name="baseline_test", command="pytest", exit_code=0, passed=True),
-                CheckResult(name="bugfix_red_first", command="", exit_code=0, passed=True),
-            ],
-        )
-    ]
-    approval_out = _render(approval_app, approval_run)
-    for forbidden in (
-        "dag_validation",
-        "holdouts_present",
-        "parallel_file_overlap",
-        "bugfix_red_first",
-        "baseline_test",
-        "Baseline",
-        "0ms",
-    ):
-        assert forbidden not in approval_out
-    assert "Work is broken into clear, ordered tasks with no conflicts" in approval_out
-    assert "Parallel tasks cover separate areas (no collisions)" in approval_out
-    assert "Acceptance criteria have verification checks ready" in approval_out
-    assert "The app is healthy before changes begin" in approval_out
-    assert "The issue is confirmed to reproduce before fixing" in approval_out
-    assert "Sign-off: Waiting for approval" in approval_out
+    # Dynamic planner-provided definitions; DoR passes once the user confirms the plan
+    planned_run = base_run.model_copy(
+        update={
+            "baseline_metrics": {
+                "definition_of_ready": [
+                    "Stories S1 AC-1 defines HTTP 429 response for the 11th request",
+                    "Task DAG T1->T2 matches the rate-limit module and tests",
+                ],
+                "definition_of_done": [
+                    "pytest tests/test_rate_limit.py passes inside Docker",
+                    "Holdout test_ac_1 verifies the 429 JSON body",
+                ],
+            }
+        }
+    )
+    planned_out = _render(empty_app, planned_run)
+    assert "Stories S1 AC-1 defines HTTP 429 response for the 11th request" in planned_out
+    assert "pytest tests/test_rate_limit.py passes inside Docker" in planned_out
+    assert "Sign-off: Passed — plan confirmed by user · stories are ready to be worked on" in planned_out
+    assert "Sign-off: Verification in progress — per-task results appear below" in planned_out
+    assert "Work is broken into clear, ordered tasks with no conflicts" not in planned_out
 
-    # DoR failed + DoD grouped by task with task title and passed sign-off
+    awaiting_run = planned_run.model_copy(update={"status": RunStatus.AWAITING_APPROVAL})
+    awaiting_out = _render(empty_app, awaiting_run)
+    assert "Sign-off: Ready for your review — click Confirm to mark stories ready" in awaiting_out
+    assert "Sign-off: Waiting for your confirmation" in awaiting_out
+    assert "Stories S1 AC-1 defines HTTP 429 response for the 11th request" in awaiting_out
+    assert "○ Pending" in awaiting_out
+
+    # DoD grouped by task with task title and passed sign-off (actual gate results)
     dod_app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
     dod_app.active_tasks = [
         TaskRecord(
@@ -1220,7 +1200,8 @@ def test_gates_tab_checklist_documents_states() -> None:
         ),
     ]
     dod_out = _render(dod_app, base_run)
-    assert "Sign-off: Blocked — resolve items above before starting" in dod_out
+    assert "Sign-off: Passed — plan confirmed by user" in dod_out
+    assert "The app is healthy before changes begin" in dod_out
     assert "T1 — Implement login flow" in dod_out
     assert "Quality & style standards are met" in dod_out
     assert "Existing behavior is unbroken" in dod_out
@@ -1536,9 +1517,8 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
     app._shimmer_frame = 24
     out_dor_idle = _render_gates(app, bugfix_run)
-    assert "The issue is confirmed to reproduce before fixing" in out_dor_idle
-    assert "○ Work is broken into clear, ordered tasks with no conflicts" in out_dor_idle
-    assert "○ Parallel tasks cover separate areas (no collisions)" in out_dor_idle
+    assert "The Planning Agent did not provide Definition of Ready items." in out_dor_idle
+    assert "Sign-off: Preparing plan for review…" in out_dor_idle
     assert "✦ " not in out_dor_idle
     assert "✓ " not in out_dor_idle
 
@@ -1576,10 +1556,9 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
         ),
     ]
     out_dor_live = _render_gates(app, bugfix_run)
-    assert "✓ Work is broken into clear, ordered tasks with no conflicts" in out_dor_live
-    assert "✗ The app is healthy before changes begin" in out_dor_live
-    assert "✦ The issue is confirmed to reproduce before fixing" in out_dor_live
-    assert "Checking now…" in out_dor_live
+    assert "The Planning Agent did not provide Definition of Ready items." in out_dor_live
+    assert "✦ " not in out_dor_live
+    assert "Checking now…" not in out_dor_live
 
     # Events can also arrive oldest-first (chronological)
     app.active_events = list(reversed(app.active_events))
@@ -1646,11 +1625,9 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     out_dod = _render_gates(app, running_run)
     assert "T1 — Done task" in out_dod
     assert "Sign-off: Complete & delivered" in out_dod
-    assert "T2 — Verifying task" in out_dod
     assert "✓ Quality & style standards are met" in out_dod
-    assert "✦ Existing behavior is unbroken" in out_dod
-    assert "Checking now…" in out_dod
-    assert "○ Every acceptance criterion is verified" in out_dod
+    assert "✓ Existing behavior is unbroken" in out_dod
+    assert "T2 — Verifying task" not in out_dod
 
     # Integration states: merging (no fake shimmer cycling), completed, passed gate, failed gate
     app.active_gates = []
@@ -1666,8 +1643,7 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     ]
     app._shimmer_frame = 6
     out_merge = _render_gates(app, running_run)
-    assert "○ Changes merge cleanly into the integration branch" in out_merge
-    assert "○ Quality & style standards hold after integration" in out_merge
+    assert "Changes merge cleanly into the integration branch" not in out_merge
     assert "✦ " not in out_merge
     assert "Sign-off: Merging & verifying…" in out_merge
 
@@ -1684,8 +1660,8 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
         ),
     ]
     out_merge_live = _render_gates(app, running_run)
-    assert "✓ Changes merge cleanly into the integration branch" in out_merge_live
-    assert "✦ Quality & style standards hold after integration" in out_merge_live
+    assert "Quality & style standards hold after integration" not in out_merge_live
+    assert "Sign-off: Merging & verifying…" in out_merge_live
     app.active_events = []
 
     completed_run = running_run.model_copy(update={"status": RunStatus.COMPLETED})
@@ -1698,8 +1674,7 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
         )
     ]
     out_done = _render_gates(app, completed_run)
-    assert "✓ Changes merge cleanly into the integration branch" in out_done
-    assert "✓ Quality & style standards hold after integration" in out_done
+    assert "Changes merge cleanly into the integration branch" not in out_done
     assert "Sign-off: Complete & integrated" in out_done
 
     app.active_gates = [
@@ -1770,7 +1745,7 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
         "AC-2": ("pending", "Waiting for verification"),
         "AC-3": ("pending", "Waiting for verification"),
     }
-    # When holdout check is actively running, all pending ACs show verifying (no cycling)
+    # When holdout check is actively running, ACs verify sequentially (first unresolved only)
     ac_app.active_events = [
         EventRecord(
             run_id="run-upfront-1",
@@ -1782,14 +1757,14 @@ def test_expected_checks_and_upfront_live_gates_and_acs() -> None:
     ac_app._shimmer_frame = 0
     assert ac_app._resolve_ac_proofs() == {
         "AC-1": ("verifying", "Checking acceptance criteria…"),
-        "AC-2": ("verifying", "Checking acceptance criteria…"),
-        "AC-3": ("verifying", "Checking acceptance criteria…"),
+        "AC-2": ("pending", "Waiting for verification"),
+        "AC-3": ("pending", "Waiting for verification"),
     }
     ac_app._shimmer_frame = 12
     assert ac_app._resolve_ac_proofs() == {
         "AC-1": ("verifying", "Checking acceptance criteria…"),
-        "AC-2": ("verifying", "Checking acceptance criteria…"),
-        "AC-3": ("verifying", "Checking acceptance criteria…"),
+        "AC-2": ("pending", "Waiting for verification"),
+        "AC-3": ("pending", "Waiting for verification"),
     }
     assert all(status != "passed" for status, _ in ac_app._resolve_ac_proofs().values())
 
@@ -2199,7 +2174,7 @@ def test_gates_tab_retry_history_labels_order_and_signoff() -> None:
     assert out.index("Attempt 2 — Latest") < out.index("Attempt 1 — Previous attempt")
 
     # Sign-off strictly reflects latest attempt (all passed)
-    assert "Sign-off: Approved & ready to start" in out
+    assert "Sign-off: Passed — plan confirmed by user" in out
     assert "Sign-off: Blocked" not in out
     assert "Sign-off: Complete & delivered" in out
     assert "Sign-off: Not ready" not in out
@@ -2434,7 +2409,7 @@ async def test_tui_plan_confirm_exec_activity_flow(tmp_path: Path) -> None:
         assert "Planning agent dispatched" in board_planning
         assert "✓ Planned" not in board_planning
 
-        # 2. Planning Agent finishes DoR -> AWAITING_APPROVAL still keeps PLAN active until Confirm
+        # 2. Planning Agent submits plan -> AWAITING_APPROVAL keeps PLAN active until Confirm
         await store.update_run_status(run.id, RunStatus.AWAITING_APPROVAL)
         await app._refresh_state(force=True)
         await pilot.pause()
@@ -2443,6 +2418,12 @@ async def test_tui_plan_confirm_exec_activity_flow(tmp_path: Path) -> None:
         assert "✓ Planned" not in board_wait
         assert app.query_one("#act-approve", Static).display is True
         assert not app.query_one("#act-approve", Static).has_class("-disabled")
+        # DoR & DoD tab presents the plan for review without any automated gate running
+        gates_console = Console(width=110, record=True)
+        gates_console.print(app._build_gates_tab(app._active_run()))  # type: ignore[arg-type]
+        gates_text = gates_console.export_text()
+        assert "Sign-off: Ready for your review — click Confirm to mark stories ready" in gates_text
+        assert "Waiting for your confirmation" not in gates_text
 
         # 3. Confirm -> PLAN ticks to Planned and EXEC dispatches Executor Agent
         await store.update_run_status(run.id, RunStatus.RUNNING)
@@ -2492,6 +2473,7 @@ async def test_tui_send_to_t3_immediately_creates_ongoing_planning_run(tmp_path:
 
         assert len(launched) == 1
         assert f'run_id="{created_id}"' in launched[0][2]
+        assert "do NOT run any automated checks" in launched[0][2]
 
         sidebar_text = str(app.query_one("#sidebar-content", Static).render())
         assert "ONGOING (1)" in sidebar_text
@@ -3060,27 +3042,59 @@ async def test_planning_agent_reuses_saved_plan_thread_across_new_sessions(
 
 
 @pytest.mark.asyncio
-async def test_thought_picker_defaults_medium_and_persists_choice(tmp_path: Path) -> None:
+async def test_thought_picker_uses_dynamic_t3_modes_and_persists_choice(tmp_path: Path) -> None:
     from textual.containers import Vertical
 
     from machina.config import detect_repo_config, load_config, save_config
+    from machina.t3_catalog import T3ModelOption, T3ProviderOption
 
-    save_config(tmp_path, detect_repo_config(tmp_path))
-    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_provider = "opencode"
+    cfg.defaults.t3_model = "opencode-go/deepseek-v4.1-flash"
+    cfg.defaults.t3_thought_level = "t3:default"
+    save_config(tmp_path, cfg)
+    catalog = [
+        T3ProviderOption(
+            instance_id="opencode",
+            driver="opencode",
+            display_name="OpenCode",
+            models=(
+                T3ModelOption(
+                    slug="opencode-go/deepseek-v4.1-flash",
+                    label="DeepSeek V4.1 Flash",
+                    thinking_option_id="variant",
+                    thinking_values=("t3:default", "low", "high", "max"),
+                    thinking_default="t3:default",
+                ),
+            ),
+        )
+    ]
+    app = MachinaTUI(
+        repo_path=tmp_path,  # type: ignore[arg-type]
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        t3_catalog=catalog,
+    )
 
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
-        assert app._t3_thought_level == "medium"
-        assert "Think: medium" in str(app.query_one("#thought-picker-btn", Static).render())
+        assert app._t3_thought_option_id == "variant"
+        assert app._t3_thought_level == "t3:default"
+        assert "Think: Default" in str(app.query_one("#thought-picker-btn", Static).render())
         assert "Think" not in str(app.query_one("#sidebar-content", Static).render())
+        assert "reasoning" in str(app.query_one("#thought-picker-header", Static).render())
+        assert app.query_one("#thought-opt-0", Static).display is True
+        assert "Default" in str(app.query_one("#thought-opt-0", Static).render())
+        assert "Max" in str(app.query_one("#thought-opt-3", Static).render())
+        assert app.query_one("#thought-opt-4", Static).display is False
 
         await pilot.click("#thought-picker-btn")
         assert app.query_one("#thought-picker-box", Vertical).display is True
 
-        await pilot.click("#thought-opt-high")
+        await pilot.click("#thought-opt-2")
+        await pilot.pause()
         assert app._t3_thought_level == "high"
         assert app.query_one("#thought-picker-box", Vertical).display is False
-        assert "Think: high" in str(app.query_one("#thought-picker-btn", Static).render())
+        assert "Think: High" in str(app.query_one("#thought-picker-btn", Static).render())
         assert load_config(tmp_path).defaults.t3_thought_level == "high"
 
 
@@ -3133,11 +3147,28 @@ async def test_thread_creation_passes_medium_thought_level_by_default(
     import subprocess
 
     from machina.config import detect_repo_config, save_config
+    from machina.t3_catalog import T3ModelOption, T3ProviderOption
 
     cfg = detect_repo_config(tmp_path)
     cfg.defaults.t3_provider = "antigravity"
     cfg.defaults.t3_model = "gemini-helium"
     save_config(tmp_path, cfg)
+    catalog = [
+        T3ProviderOption(
+            instance_id="antigravity",
+            driver="antigravity",
+            display_name="All models",
+            models=(
+                T3ModelOption(
+                    slug="gemini-helium",
+                    label="Gemini Helium",
+                    thinking_option_id="thought_level",
+                    thinking_values=("low", "medium", "high", "xhigh"),
+                    thinking_default="medium",
+                ),
+            ),
+        )
+    ]
 
     calls: list[list[str]] = []
 
@@ -3155,7 +3186,11 @@ async def test_thread_creation_passes_medium_thought_level_by_default(
     monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
 
     store = InMemoryStore()
-    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_catalog=catalog,
+    )
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
 
@@ -3184,6 +3219,71 @@ async def test_thread_creation_passes_medium_thought_level_by_default(
 
 
 @pytest.mark.asyncio
+async def test_tui_configures_existing_threads_with_dynamic_thinking_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from machina.config import detect_repo_config, save_config
+    from machina.t3_catalog import T3ModelOption, T3ProviderOption
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_provider = "opencode"
+    cfg.defaults.t3_model = "opencode-go/deepseek-v4.1-flash"
+    cfg.defaults.t3_thought_level = "t3:default"
+    cfg.defaults.t3_plan_thread_id = "plan-1"
+    cfg.defaults.t3_exec_thread_id = "exec-2"
+    save_config(tmp_path, cfg)
+    catalog = [
+        T3ProviderOption(
+            instance_id="opencode",
+            driver="opencode",
+            display_name="OpenCode",
+            models=(
+                T3ModelOption(
+                    slug="opencode-go/deepseek-v4.1-flash",
+                    label="DeepSeek V4.1 Flash",
+                    thinking_option_id="variant",
+                    thinking_values=("t3:default", "low", "high", "max"),
+                    thinking_default="t3:default",
+                ),
+            ),
+        )
+    ]
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/fake/bin/t3" if name == "t3" else None
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
+    monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        t3_catalog=catalog,
+    )
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        app._t3_thought_level = "high"
+        await app._configure_t3_threads_for_model(
+            "opencode", "opencode-go/deepseek-v4.1-flash"
+        )
+        assert len(calls) == 2
+        for tid in ("plan-1", "exec-2"):
+            cmd = next(c for c in calls if c[3] == tid)
+            assert cmd[1:3] == ["thread", "configure"]
+            assert cmd[4:6] == ["--provider", "opencode"]
+            assert cmd[cmd.index("--option") + 1] == "variant=high"
+
+
+@pytest.mark.asyncio
 async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path) -> None:
     """AC-1, AC-2, AC-3: button clusters, actions menu mutual exclusion, and actions."""
     from textual.containers import Vertical
@@ -3201,7 +3301,7 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
     store.tasks["run-grp-1"] = {}
 
     app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
-    async with app.run_test(size=(110, 36)) as pilot:
+    async with app.run_test(size=(110, 46)) as pilot:
         await pilot.pause()
 
         # AC-1: top bar has compact sidebar toggle; sidebar has New Run, Hide, clean SYSTEM, vertical AGENT, no ACTIONS
@@ -3216,6 +3316,7 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
             "tab-events",
             "tab-diff",
             "tab-report",
+            "tab-pr",
         ]
 
         sidebar = app.query_one("#sidebar")
@@ -3226,6 +3327,8 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
 
         settings_group = sidebar.query_one("#settings-group")
         assert [c.id for c in settings_group.children] == [
+            "provider-picker-btn",
+            "provider-picker-box",
             "model-picker-btn",
             "model-picker-box",
             "thought-picker-btn",
@@ -3338,13 +3441,19 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
         assert guided_bar.display is True
 
         # Vertical AGENT picker buttons remain mutually exclusive
+        provider_box = app.query_one("#provider-picker-box", Vertical)
         model_box = app.query_one("#model-picker-box", Vertical)
         thought_box = app.query_one("#thought-picker-box", Vertical)
         threads_box = app.query_one("#threads-picker-box", Vertical)
 
+        await pilot.click("#provider-picker-btn")
+        await pilot.pause()
+        assert provider_box.display is True
+
         await pilot.click("#model-picker-btn")
         await pilot.pause()
         assert model_box.display is True
+        assert provider_box.display is False
 
         await pilot.click("#thought-picker-btn")
         await pilot.pause()
@@ -3652,11 +3761,41 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> None:
-    """Diff tab renders inline git diff; Stop Turn preserves history; PR buttons toggle cleanly."""
+async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Diff tab renders readable inline git diff; Stop Turn preserves history; PR tab has controls."""
     import subprocess
 
     from rich.console import Console
+
+    monkeypatch.setattr(
+        "machina.tui._fetch_github_pr_details",
+        lambda pr_url: (
+            {
+                "number": 99,
+                "title": "Bump x and add y",
+                "state": "OPEN",
+                "isDraft": False,
+                "url": pr_url,
+                "body": "### Summary\n- bumps x to 2\n- adds y",
+                "author": {"login": "tester"},
+                "baseRefName": "main",
+                "headRefName": "feat/bump-x",
+                "additions": 2,
+                "deletions": 1,
+                "changedFiles": 1,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "mergedAt": None,
+                "reviewDecision": "",
+                "statusCheckRollup": [],
+                "reviews": [],
+                "labels": [],
+            },
+            "",
+        ),
+    )
 
     # Set up a minimal git repo with a working-tree diff
     def _setup_git() -> str:
@@ -3741,7 +3880,7 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> N
         assert app.runs[0].baseline_metrics.get("status_message") == "Turn stopped — ready to steer"
         assert len(app.runs[0].baseline_metrics.get("turns") or []) == 1
 
-        # Completed run without PR URL hides Merge PR; once pr_url is set, shows Merge PR in #tab-row
+        # Merge PR moved into the dedicated PR tab; hidden in overview/action bar
         assert not app.query("#act-create-pr")
         assert app.query_one("#act-merge-pr", Static).display is False
         assert app.query_one("#action-bar").display is False
@@ -3749,9 +3888,32 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(tmp_path: Path) -> N
         await store.set_run_pr_url(run.id, "https://github.com/org/repo/pull/99")
         await app._refresh_state(force=True)
         await pilot.pause()
-
-        assert app.query_one("#act-merge-pr", Static).display is True
         assert app.query_one("#action-bar").display is False
+
+        # PR tab shows live PR details + Open PR / Merge PR buttons
+        app.action_set_tab("pr")
+        await pilot.pause()
+        assert app.query_one("#action-bar").display is True
+        assert app.query_one("#act-open-pr", Static).display is True
+        assert app.query_one("#act-merge-pr", Static).display is True
+        pr_console = Console(record=True, width=120)
+        pr_console.print(app.query_one("#live-board", Static).content)
+        pr_txt = pr_console.export_text()
+        assert "#99" in pr_txt
+        assert "Bump x and add y" in pr_txt
+        assert "feat/bump-x → main" in pr_txt
+
+        # Clicking Open PR calls the browser opener with the PR URL
+        opened: list[str] = []
+
+        async def _fake_open_pr(active: object = None) -> None:
+            del active
+            opened.append("https://github.com/org/repo/pull/99")
+
+        monkeypatch.setattr(app, "_open_pr_in_browser", _fake_open_pr)
+        await pilot.click("#act-open-pr")
+        await pilot.pause()
+        assert opened == ["https://github.com/org/repo/pull/99"]
 
 
 @pytest.mark.asyncio
@@ -3782,6 +3944,234 @@ async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: P
         await pilot.pause()
         assert app._demo_video_enabled is True
         assert load_config(tmp_path).demo.enabled is True
+
+
+@pytest.mark.asyncio
+async def test_tui_dynamic_provider_and_model_picker_from_catalog(tmp_path: Path) -> None:
+    """Providers/models come dynamically from T3 catalogue; choosing provider filters models."""
+    from machina.config import load_config
+    from machina.t3_catalog import T3ModelOption, T3ProviderOption
+
+    catalog = [
+        T3ProviderOption(
+            instance_id="antigravity",
+            driver="antigravity",
+            display_name="All models",
+            models=(
+                T3ModelOption(slug="gemini-4-neon", label="Gemini Neon"),
+                T3ModelOption(slug="gemini-helium", label="Gemini Helium"),
+            ),
+        ),
+        T3ProviderOption(
+            instance_id="opencode",
+            driver="opencode",
+            display_name="OpenCode",
+            models=(
+                T3ModelOption(
+                    slug="opencode-go/deepseek",
+                    label="DeepSeek Flash",
+                    thinking_option_id="variant",
+                    thinking_values=("t3:default", "low", "high", "max"),
+                    thinking_default="t3:default",
+                ),
+                T3ModelOption(
+                    slug="opencode-go/other",
+                    label="Other Model",
+                    thinking_option_id="variant",
+                    thinking_values=("low", "high"),
+                    thinking_default="high",
+                ),
+            ),
+        ),
+    ]
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        t3_catalog=catalog,
+    )
+    async with app.run_test(size=(110, 46)) as pilot:
+        await pilot.pause()
+        assert [p.instance_id for p in app._t3_catalog] == ["antigravity", "opencode"]
+
+        await pilot.click("#provider-picker-btn")
+        await pilot.pause()
+        assert app.query_one("#provider-picker-box").display is True
+        assert app.query_one("#provider-opt-0", Static).display is True
+        assert "All models" in str(app.query_one("#provider-opt-0", Static).render())
+        assert "OpenCode" in str(app.query_one("#provider-opt-1", Static).render())
+        assert app.query_one("#provider-opt-2", Static).display is False
+
+        await pilot.click("#provider-opt-1")
+        await pilot.pause()
+        assert app._t3_provider == "opencode"
+        assert app._t3_model == "opencode-go/deepseek"
+        assert "OpenCode" in str(app.query_one("#provider-picker-btn", Static).render())
+        assert app._t3_thought_option_id == "variant"
+        assert app._t3_thought_values == ("t3:default", "low", "high", "max")
+        assert app._t3_thought_level == "t3:default"
+        assert "Think: Default" in str(app.query_one("#thought-picker-btn", Static).render())
+
+        await pilot.click("#model-picker-btn")
+        await pilot.pause()
+        assert "OpenCode" in str(app.query_one("#model-picker-header", Static).render())
+        assert "DeepSeek Flash" in str(app.query_one("#model-opt-0", Static).render())
+        assert "Other Model" in str(app.query_one("#model-opt-1", Static).render())
+        assert app.query_one("#model-opt-2", Static).display is False
+
+        await pilot.click("#model-opt-1")
+        await pilot.pause()
+        assert app._t3_model == "opencode-go/other"
+        cfg = load_config(tmp_path)
+        assert cfg.defaults.t3_provider == "opencode"
+        assert cfg.defaults.t3_model == "opencode-go/other"
+        # Thinking modes follow the newly selected model dynamically.
+        assert app._t3_thought_values == ("low", "high")
+        assert app._t3_thought_level == "high"
+        assert "Think: High" in str(app.query_one("#thought-picker-btn", Static).render())
+        assert app.query_one("#thought-opt-2", Static).display is False
+
+
+def test_tui_conversation_shows_planner_and_appended_executor_updates() -> None:
+    """Conversation separates Planner from Executor and appends every milestone line."""
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-convo-1",
+        title="Conversation stream",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-convo-1/integration",
+        status=RunStatus.RUNNING,
+        baseline_metrics={
+            "turns": [
+                {"role": "user", "text": "Fix the bug"},
+                {
+                    "role": "assistant",
+                    "agent": "planner",
+                    "model": "planner",
+                    "text": "Plan is ready (2 stories, 2 tasks). Please review and click Confirm.",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "T1",
+                    "text": "Claimed T1 — starting implementation in worktree",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "T1",
+                    "text": "AC-1 verified: regression test passes",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "T1",
+                    "text": "Docker DoD passed — merging T1",
+                },
+                {
+                    "role": "assistant",
+                    "agent": "executor",
+                    "model": "gemini-4-neon",
+                    "task_id": "T1",
+                    "text": "### Summary\nAll checks passed.",
+                },
+            ]
+        },
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app._shimmer_frame = 4
+    blocks = app._build_conversation_blocks(run)
+    console = Console(width=120, record=True)
+    for block in blocks:
+        console.print(block)
+    out = console.export_text()
+
+    assert out.count("✦ Planner") == 1
+    assert out.count("Executor") >= 1
+    assert out.index("Plan is ready") < out.index("Claimed T1") < out.index("AC-1 verified")
+    assert out.index("AC-1 verified") < out.index("Docker DoD passed") < out.index("All checks passed")
+
+
+def test_tui_live_ac_proofs_update_per_ac_and_live_dod_items() -> None:
+    """AC proofs tick as each AC is verified; DoD items become active/checked sequentially."""
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-live-ac",
+        title="Live ACs",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-live-ac/integration",
+        status=RunStatus.RUNNING,
+        baseline_metrics={
+            "definition_of_ready": ["RC-1 concrete readiness item"],
+            "definition_of_done": [
+                "T1 exports farewell() returning farewell machina (AC-1, AC-2).",
+                "Unit test gate `pytest tests/test_farewell.py` passes (AC-3).",
+            ],
+            "turns": [
+                {"role": "status", "agent": "executor", "task_id": "T1", "text": "AC-1 verified: farewell returns farewell machina"},
+            ],
+        },
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_stories = [
+        Story(
+            id="S1",
+            run_id=run.id,
+            title="Farewell helper",
+            story_text="Add farewell helper",
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-1", given="g", when="w", then="t1"),
+                AcceptanceCriterion(id="AC-2", given="g", when="w", then="t2"),
+            ],
+        )
+    ]
+    app.active_tasks = [
+        TaskRecord(
+            run_id=run.id,
+            id="T1",
+            title="Implement",
+            status=TaskStatus.IN_PROGRESS,
+            status_message="AC-1 verified; moving on to AC-2",
+        )
+    ]
+
+    proofs = app._resolve_ac_proofs(run)
+    assert proofs["AC-1"][0] == "passed"
+    assert "AC-1 verified" in proofs["AC-1"][1]
+    assert proofs["AC-2"][0] in ("verifying", "pending")
+
+    stories_console = Console(width=120, record=True)
+    app._shimmer_frame = 4
+    stories_console.print(app._build_stories_tab(run))
+    stories_txt = stories_console.export_text()
+    assert "✓ AC-1" in stories_txt
+    assert "Verified" in stories_txt
+
+    gates_console = Console(width=120, record=True)
+    gates_console.print(app._build_gates_tab(run))
+    gates_txt = gates_console.export_text()
+    assert "RC-1 concrete readiness item" in gates_txt
+    assert "✓ Passed" in gates_txt
+    assert "T1 exports farewell() returning farewell machina (AC-1, AC-2)." in gates_txt
+    assert "✦ Verifying" in gates_txt
+    assert "Unit test gate `pytest tests/test_farewell.py` passes (AC-3)." in gates_txt
+    assert "○ Pending" in gates_txt
+
+
+def test_shimmer_fixed_text_preserves_exact_text_and_animates() -> None:
+    a = MachinaTUI._shimmer_text("Verifying AC-1 in Docker", 0, dots=False)
+    b = MachinaTUI._shimmer_text("Verifying AC-1 in Docker", 11, dots=False)
+    assert a.plain == "Verifying AC-1 in Docker"
+    assert b.plain == "Verifying AC-1 in Docker"
+    assert [s.style for s in a.spans] != [s.style for s in b.spans]
+    cyan = MachinaTUI._shimmer_text("Verifying AC-1 in Docker", 0, dots=False, palette="cyan")
+    assert cyan.plain == "Verifying AC-1 in Docker"
+    assert [s.style for s in cyan.spans] != [s.style for s in a.spans]
 
 
 @pytest.mark.asyncio
@@ -3848,25 +4238,23 @@ async def test_tui_new_run_from_completed_run_focuses_new_run_immediately(tmp_pa
         assert active.status == RunStatus.PLANNING
         assert len(dispatched) == 1
 
-        # Confirm button appears dimmed while PLANNING across Overview, Stories & ACs, and DoR & DoD
+        # Action bar stays hidden while planning (no ghost Confirm button)
         bar = app.query_one("#action-bar")
         btn_confirm = app.query_one("#act-approve", Static)
-        assert bar.display is True
-        assert btn_confirm.display is True
-        assert btn_confirm.has_class("-disabled")
+        assert bar.display is False
+        assert btn_confirm.display is False
 
         for tab in ("stories", "gates"):
             app.action_set_tab(tab)
             await pilot.pause()
-            assert bar.display is True
-            assert btn_confirm.display is True
-            assert btn_confirm.has_class("-disabled")
+            assert bar.display is False
+            assert btn_confirm.display is False
 
         app.action_set_tab("diff")
         await pilot.pause()
         assert bar.display is False
 
-        # Once DoR passes (AWAITING_APPROVAL), Confirm unlocks across Overview / Stories / DoR & DoD
+        # Once the plan is ready (AWAITING_APPROVAL), Plan ready bar appears on Overview / Stories / DoR & DoD
         await store.update_run_status(active.id, RunStatus.AWAITING_APPROVAL)
         app.action_set_tab("stories")
         await app._refresh_state(force=True)

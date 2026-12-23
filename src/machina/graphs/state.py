@@ -8,13 +8,6 @@ from typing import Any, TypedDict
 class RunGraphState(TypedDict, total=False):
     run_id: str
     repo_path: str
-    profile: str
-    base_commit: str
-    integration_branch: str
-    dor_passed: bool
-    dor_gate_id: str
-    dor_trace: str
-    approved: bool
     ready_task_ids: list[str]
     all_merged: bool
     report_path: str

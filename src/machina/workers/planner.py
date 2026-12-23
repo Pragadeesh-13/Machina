@@ -63,6 +63,11 @@ def parse_t3_thread_id(raw_stdout: str) -> str:
     return raw_out
 
 
+def _t3_rejected_option(proc: subprocess.CompletedProcess[str]) -> bool:
+    text = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+    return "unknown option" in text or "rejected options" in text
+
+
 def dispatch_t3_prompt(
     *,
     repo_path: str | Path,
@@ -72,6 +77,7 @@ def dispatch_t3_prompt(
     provider: str = "",
     model: str = "",
     thought_level: str | None = None,
+    thought_option_id: str = "thought_level",
     timeout: int = 30,
     which_fn: Callable[[str], str | None] | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -85,34 +91,77 @@ def dispatch_t3_prompt(
         raise FileNotFoundError("`t3` CLI not found on PATH.")
 
     existing = (existing_thread_id or "").strip()
-    fell_back = False
-
-    if existing:
-        send_cmd = [t3_bin, "thread", "send", "--json", existing, "-"]
-        send_proc = runner(
-            send_cmd,
-            input=prompt_text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-            timeout=timeout,
-        )
-        if send_proc.returncode == 0:
-            return T3DispatchResult(thread_id=existing, reused=True, fell_back=False)
-        fell_back = True
-
-    start_cmd = [t3_bin, "thread", "start", "--title", title]
     clean_prov = provider.strip()
     clean_model = model.strip()
-    if clean_prov and clean_model:
-        start_cmd.extend(["--provider", clean_prov, "--model", clean_model])
-        if thought_level:
-            start_cmd.extend(["--option", f"thought_level={thought_level}"])
-    start_cmd.extend(["--json", str(repo_path), "-"])
+    option_id = (thought_option_id or "thought_level").strip() or "thought_level"
+    fell_back = False
 
-    start_proc = runner(
-        start_cmd,
+    def _run_with_optional_thought_level(
+        base_cmd: list[str], *, tail: list[str] | None = None, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        def _build(with_option: bool) -> list[str]:
+            cmd = list(base_cmd)
+            if with_option and thought_level:
+                cmd.extend(["--option", f"{option_id}={thought_level}"])
+            cmd.append("--json")
+            if tail:
+                cmd.extend(tail)
+            return cmd
+
+        proc = runner(_build(True), **kwargs)
+        if proc.returncode != 0 and thought_level and _t3_rejected_option(proc):
+            # Model catalogs vary: fall back without the thinking option if T3 rejects it.
+            proc = runner(_build(False), **kwargs)
+        return proc
+
+    if existing:
+        # Reused threads keep their original provider/model unless reconfigured first,
+        # so explicitly apply the currently selected provider/model before sending.
+        if clean_prov and clean_model:
+            configure_base = [
+                t3_bin,
+                "thread",
+                "configure",
+                existing,
+                "--provider",
+                clean_prov,
+                "--model",
+                clean_model,
+            ]
+            cfg_proc = _run_with_optional_thought_level(
+                configure_base,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+                timeout=timeout,
+            )
+            if cfg_proc.returncode != 0:
+                fell_back = True
+                existing = ""
+        if existing:
+            send_cmd = [t3_bin, "thread", "send", "--json", existing, "-"]
+            send_proc = runner(
+                send_cmd,
+                input=prompt_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+                timeout=timeout,
+            )
+            if send_proc.returncode == 0:
+                return T3DispatchResult(thread_id=existing, reused=True, fell_back=False)
+            fell_back = True
+
+    start_base = [t3_bin, "thread", "start", "--title", title]
+    if clean_prov and clean_model:
+        start_base.extend(["--provider", clean_prov, "--model", clean_model])
+
+    start_proc = _run_with_optional_thought_level(
+        start_base,
+        tail=[str(repo_path), "-"],
         input=prompt_text,
         capture_output=True,
         text=True,

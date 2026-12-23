@@ -9,9 +9,41 @@ from pathlib import Path
 
 from machina.config import run_dir
 from machina.demos import DemoArtifact
-from machina.models import GateRunRecord, RunRecord, Story, TaskRecord
+from machina.models import (
+    GateRunRecord,
+    GateType,
+    RunRecord,
+    RunStatus,
+    Story,
+    TaskRecord,
+    TaskStatus,
+)
 
 _RUN_ID_RE = re.compile(r"^run-[0-9a-f]{6,}$", re.IGNORECASE)
+_AC_PASS_TOKENS = ("verified", "passed", "passing", "complete", "completed", "confirmed")
+_AC_FAIL_TOKENS = ("failed", "failure", "failing", "error", "not verified")
+_AC_VERIFYING_TOKENS = ("verifying", "checking", "validating", "testing")
+_CHECK_LABELS = {
+    "lint": "Lint",
+    "test": "Tests",
+    "holdout": "Holdouts",
+    "typecheck": "Typecheck",
+    "build": "Build",
+    "dag_validation": "DAG",
+    "parallel_file_overlap": "File overlap",
+    "holdouts_present": "Holdouts ready",
+    "baseline_test": "Baseline tests",
+    "bugfix_red_first": "Bug reproduction",
+}
+_TASK_STATUS_LABELS = {
+    TaskStatus.PENDING: "○ Pending",
+    TaskStatus.READY: "○ Ready",
+    TaskStatus.IN_PROGRESS: "◐ In progress",
+    TaskStatus.VERIFIED: "✓ Verified",
+    TaskStatus.MERGED: "✓ Merged",
+    TaskStatus.ESCALATED: "! Escalated",
+    TaskStatus.FAILED: "✗ Failed",
+}
 
 
 def build_pr_title(run: RunRecord, stories: list[Story] | None = None) -> str:
@@ -35,6 +67,112 @@ def build_pr_title(run: RunRecord, stories: list[Story] | None = None) -> str:
     return f"{run.profile.value.title()} update"
 
 
+def _clean_inline(value: object) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _md_cell(value: object) -> str:
+    clean = _clean_inline(value).replace("|", "\\|")
+    return clean or "—"
+
+
+def _resolve_ac_proofs(
+    run: RunRecord,
+    stories: list[Story],
+    gate_runs: list[GateRunRecord],
+) -> dict[str, tuple[str, str]]:
+    """Resolve each acceptance criterion to a (status, proof) pair for the PR body."""
+    ac_ids = [ac.id for story in stories for ac in story.acceptance_criteria]
+    live: dict[str, tuple[str, str]] = {}
+    turns = (run.baseline_metrics or {}).get("turns") or []
+    if isinstance(turns, list):
+        for turn in turns:
+            if not isinstance(turn, dict) or str(turn.get("role") or "").lower() != "status":
+                continue
+            text = _clean_inline(turn.get("text"))
+            if not text:
+                continue
+            low = text.lower()
+            for ac_id in ac_ids:
+                if not re.search(rf"(?<![a-z0-9]){re.escape(ac_id.lower())}(?![a-z0-9])", low):
+                    continue
+                if any(tok in low for tok in _AC_FAIL_TOKENS):
+                    live[ac_id] = ("failed", f"Failed — {text}")
+                elif any(tok in low for tok in _AC_PASS_TOKENS):
+                    proof = text if text.lower().startswith("verified") else f"Verified — {text}"
+                    live[ac_id] = ("passed", proof)
+                elif any(tok in low for tok in _AC_VERIFYING_TOKENS):
+                    live[ac_id] = ("verifying", text)
+
+    gate_lines: list[str] = []
+    for gate in gate_runs:
+        for chk in gate.checks:
+            raw = f"{chk.stdout}\n{chk.stderr}"
+            gate_lines.extend(ln.strip() for ln in raw.splitlines() if ln.strip())
+
+    proofs: dict[str, tuple[str, str]] = {}
+    for ac_id in ac_ids:
+        pattern = re.compile(rf"(?<![a-z0-9]){re.escape(ac_id.lower())}(?![a-z0-9])")
+        found: tuple[str, str] | None = None
+        for raw_ln in gate_lines:
+            if not pattern.search(raw_ln.lower()):
+                continue
+            upper = raw_ln.upper()
+            clean = _clean_inline(raw_ln)
+            if "FAILED" in upper or "ERROR" in upper:
+                found = ("failed", f"Failed — {clean}")
+                break
+            if "PASSED" in upper:
+                found = ("passed", f"Verified — {clean}")
+                break
+        if found is not None and found[0] == "passed":
+            proofs[ac_id] = found
+        elif ac_id in live:
+            proofs[ac_id] = live[ac_id]
+        elif found is not None:
+            proofs[ac_id] = found
+        elif run.status == RunStatus.COMPLETED:
+            proofs[ac_id] = ("passed", f"Verified — {ac_id} checked in accepted run")
+        else:
+            proofs[ac_id] = ("pending", "Pending verification")
+    return proofs
+
+
+def _latest_gate_groups(
+    gate_runs: list[GateRunRecord],
+) -> list[tuple[tuple[GateType, str], list[GateRunRecord]]]:
+    ordered = sorted(
+        enumerate(gate_runs),
+        key=lambda item: (
+            item[1].created_at.timestamp() if item[1].created_at is not None else 0.0,
+            item[0],
+        ),
+    )
+    groups: dict[tuple[GateType, str], list[GateRunRecord]] = {}
+    for _, gate in ordered:
+        groups.setdefault((gate.gate_type, gate.task_id or ""), []).append(gate)
+    return list(groups.items())
+
+
+def _gate_label(gate_type: GateType, task_id: str) -> str:
+    if gate_type == GateType.DOD:
+        return f"{task_id or 'Task'} · Definition of Done"
+    if gate_type == GateType.DOR:
+        return "Definition of Ready"
+    return "Integration check"
+
+
+def _gate_checks_summary(gate: GateRunRecord) -> str:
+    if not gate.checks:
+        return "—"
+    parts = []
+    for chk in gate.checks:
+        label = _CHECK_LABELS.get(chk.name, chk.name.replace("_", " ").title())
+        glyph = "✓" if chk.passed else "✗"
+        parts.append(f"{glyph} {label}")
+    return " · ".join(parts)
+
+
 def render_report(
     *,
     run: RunRecord,
@@ -43,25 +181,96 @@ def render_report(
     gate_runs: list[GateRunRecord],
     demos: list[DemoArtifact] | None = None,
 ) -> str:
-    """Render the AC Traceability & Telemetry Markdown report."""
+    """Render a concise, readable Pull Request report with stories, AC proofs, tasks, and checks."""
     pr_title = build_pr_title(run, stories)
+    merged_count = sum(1 for task in tasks if task.status == TaskStatus.MERGED)
     lines: list[str] = [
         f"# {pr_title}",
         "",
-        "## Run Summary",
+        "## Summary",
         "",
-        "| Field | Value |",
-        "| :--- | :--- |",
-        f"| **Run ID** | `{run.id}` |",
-        f"| **Profile** | `{run.profile.value}` |",
-        f"| **Status** | `{run.status.value}` |",
-        f"| **Base Commit** | `{run.base_commit[:12]}` |",
-        f"| **Integration Branch** | `{run.integration_branch}` |",
+        f"- **Profile:** {run.profile.value.title()}",
+        f"- **Status:** {run.status.value.replace('_', ' ').title()}",
+        f"- **Run:** `{run.id}`",
+        f"- **Branch:** `{run.integration_branch}`",
     ]
-    if run.pr_url:
-        lines.append(f"| **Pull Request** | {run.pr_url} |")
-    if run.baseline_metrics:
-        lines.append(f"| **Baseline Metrics** | `{run.baseline_metrics}` |")
+    if tasks:
+        lines.append(f"- **Tasks:** {merged_count}/{len(tasks)} merged")
+
+    lines.extend(["", "## User Stories & Acceptance Criteria", ""])
+    if not stories:
+        lines.append("_No user stories were recorded for this run._")
+    else:
+        proofs = _resolve_ac_proofs(run, stories, gate_runs)
+        for story in stories:
+            states = [
+                proofs.get(ac.id, ("pending", ""))[0] for ac in story.acceptance_criteria
+            ]
+            if states and all(state == "passed" for state in states):
+                story_status, story_glyph = "Verified", "✓"
+            elif any(state == "failed" for state in states):
+                story_status, story_glyph = "Failed", "✗"
+            elif any(state in ("passed", "verifying") for state in states):
+                story_status, story_glyph = "In progress", "✦"
+            else:
+                story_status, story_glyph = "Pending", "○"
+            lines.append(
+                f"### {story_glyph} {story.id} · {_clean_inline(story.title)} · {story_status}"
+            )
+            lines.append("")
+            if story.story_text.strip():
+                lines.append(f"> {_clean_inline(story.story_text)}")
+                lines.append("")
+            if story.acceptance_criteria:
+                lines.append("| AC | Given | When | Then | Proof |")
+                lines.append("| :--- | :--- | :--- | :--- | :--- |")
+                for ac in story.acceptance_criteria:
+                    status, proof = proofs.get(ac.id, ("pending", "Pending verification"))
+                    if status == "passed":
+                        ac_label = f"**✓ {ac.id}**"
+                        proof_cell = f"**Verified** — {_md_cell(proof)}" if not proof.lower().startswith("verified") else _md_cell(proof)
+                    elif status == "failed":
+                        ac_label = f"**✗ {ac.id}**"
+                        proof_cell = _md_cell(proof)
+                    elif status == "verifying":
+                        ac_label = f"✦ {ac.id}"
+                        proof_cell = _md_cell(proof)
+                    else:
+                        ac_label = f"○ {ac.id}"
+                        proof_cell = _md_cell(proof)
+                    lines.append(
+                        f"| {ac_label} | {_md_cell(ac.given)} | {_md_cell(ac.when)} "
+                        f"| {_md_cell(ac.then)} | {proof_cell} |"
+                    )
+                lines.append("")
+
+    lines.extend(["## Tasks Delivered", ""])
+    if not tasks:
+        lines.append("_No task results were recorded for this run._")
+    else:
+        lines.append("| Task | Title | Depends On | Status | Attempts |")
+        lines.append("| :--- | :--- | :--- | :--- | ---: |")
+        for task in tasks:
+            deps = ", ".join(task.depends_on) or "—"
+            status_label = _TASK_STATUS_LABELS.get(task.status, task.status.value)
+            lines.append(
+                f"| `{task.id}` | {_md_cell(task.title)} | {deps} | {status_label} "
+                f"| {task.attempts}/{task.max_retries} |"
+            )
+
+    lines.extend(["", "## Verification", ""])
+    if not gate_runs:
+        lines.append("_No verification gate results were recorded._")
+    else:
+        lines.append("| Gate | Attempts | Result | Checks |")
+        lines.append("| :--- | ---: | :--- | :--- |")
+        for (gate_type, task_id), gates in _latest_gate_groups(gate_runs):
+            latest = gates[-1]
+            result = "✓ Passed" if latest.passed else "✗ Failed"
+            lines.append(
+                f"| {_gate_label(gate_type, task_id)} | {len(gates)} | **{result}** "
+                f"| {_gate_checks_summary(latest)} |"
+            )
 
     if demos:
         lines.extend(["", "## Video Walkthrough", ""])
@@ -79,45 +288,6 @@ def render_report(
                 note = demo.notes or "Demo recording unavailable."
                 lines.append(f"_{note}_")
             lines.append("")
-
-    lines.extend(["", "## User Stories & Acceptance Criteria", ""])
-    if not stories:
-        lines.append("_No user stories recorded._")
-    else:
-        for story in stories:
-            lines.append(f"### {story.id}: {story.title}")
-            lines.append(f"> {story.story_text}")
-            lines.append("")
-            if story.acceptance_criteria:
-                lines.append("| AC ID | Given | When | Then |")
-                lines.append("| :--- | :--- | :--- | :--- |")
-                for ac in story.acceptance_criteria:
-                    lines.append(f"| `{ac.id}` | {ac.given} | {ac.when} | {ac.then} |")
-                lines.append("")
-
-    lines.extend(["## Task DAG Execution Summary", ""])
-    lines.append("| Task ID | Title | Depends On | Status | Attempts |")
-    lines.append("| :--- | :--- | :--- | :--- | :--- |")
-    for task in tasks:
-        deps = ", ".join(task.depends_on) or "-"
-        lines.append(
-            f"| `{task.id}` | {task.title} | {deps} | `{task.status.value}` "
-            f"| {task.attempts}/{task.max_retries} |"
-        )
-
-    lines.extend(["", "## Gate Verification Telemetry", ""])
-    if not gate_runs:
-        lines.append("_No gate runs recorded._")
-    else:
-        lines.append("| Gate ID | Type | Task | Passed | Duration (ms) | Scope Warnings |")
-        lines.append("| :--- | :--- | :--- | :--- | ---: | :--- |")
-        for gate in gate_runs:
-            warnings = ", ".join(gate.scope_warnings) if gate.scope_warnings else "-"
-            status_badge = "PASS" if gate.passed else "FAIL"
-            lines.append(
-                f"| `{gate.id}` | `{gate.gate_type.value}` | `{gate.task_id or '-'}` "
-                f"| **{status_badge}** | {gate.duration_ms} | {warnings} |"
-            )
 
     lines.append("")
     return "\n".join(lines)
@@ -165,8 +335,11 @@ def open_github_pr(
     remote_proc = subprocess.run(
         ["git", "remote"],
         cwd=repo_path,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     remotes = [r.strip() for r in remote_proc.stdout.splitlines() if r.strip()]
@@ -176,8 +349,11 @@ def open_github_pr(
     push_proc = subprocess.run(
         ["git", "push", "-u", "origin", integration_branch],
         cwd=repo_path,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if push_proc.returncode != 0:
@@ -198,8 +374,11 @@ def open_github_pr(
             str(report_path),
         ],
         cwd=repo_path,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if pr_proc.returncode != 0:

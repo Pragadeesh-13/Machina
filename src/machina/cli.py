@@ -267,7 +267,6 @@ def plan(
                 contract=bundle.contract,
                 tasks=bundle.tasks,
                 holdouts=bundle.holdouts,
-                run_dor=True,
             )
 
     res = asyncio.run(_run())
@@ -278,7 +277,7 @@ def plan(
 def dor(
     run_id: Annotated[str, typer.Argument(help="Run ID to evaluate Definition of Ready for.")],
 ) -> None:
-    """Run automated Definition of Ready (DoR) checks in Docker."""
+    """Run Definition of Ready (DoR) checks in Docker on demand."""
 
     async def _run() -> dict[str, object]:
         async with MachinaStore() as store:
@@ -303,7 +302,7 @@ def approve(
         typer.Option("--reject", help="Reject the plan instead of approving."),
     ] = False,
 ) -> None:
-    """Resume the `dor_human_approval` LangGraph interrupt and unlock root tasks."""
+    """Confirm the reviewed plan and unlock root READY tasks."""
 
     async def _run() -> dict[str, object]:
         async with MachinaStore() as store:

@@ -1,0 +1,102 @@
+{
+  "date": "2026-12-23",
+  "benchmarks": {
+    "model_tier_reliability": {
+      "task": "Implement select_runnable_tasks(tasks, *, max_parallel=4, allow_file_overlap=False) in src/machina/gates/dag.py",
+      "base_commit": "5d2c2c9",
+      "holdout_cases": 12,
+      "tiers": [
+        {
+          "tier": "Flash-Lite",
+          "without_machina_passed": 3,
+          "without_machina_pct": 25.0,
+          "without_machina_self_graded_pass": true,
+          "with_machina_passed": 12,
+          "with_machina_pct": 100.0,
+          "gain_pts": 75.0
+        },
+        {
+          "tier": "Flash",
+          "without_machina_passed": 3,
+          "without_machina_pct": 25.0,
+          "without_machina_self_graded_pass": true,
+          "with_machina_passed": 12,
+          "with_machina_pct": 100.0,
+          "gain_pts": 75.0
+        },
+        {
+          "tier": "Neon (Frontier)",
+          "without_machina_passed": 9,
+          "without_machina_pct": 75.0,
+          "without_machina_self_graded_pass": true,
+          "with_machina_passed": 12,
+          "with_machina_pct": 100.0,
+          "gain_pts": 25.0
+        }
+      ],
+      "key_finding": "Every baseline tier self-graded as passing while shipping 3-9 broken edge cases. With Machina's interface contract + hidden holdout gate, Flash-Lite (100%) beat unguided Frontier Neon (75%) by +25 pts."
+    },
+    "full_feature_code_quality": {
+      "feature": "Zero-command TUI setup",
+      "base_commit": "d3895c3",
+      "machina_run_id": "run-06c3f9fb",
+      "machina_commit": "d6fcb29",
+      "arms": {
+        "without_machina": {
+          "blackbox_behavioral_passed": 9,
+          "blackbox_behavioral_total": 10,
+          "blackbox_behavioral_pct": 90.0,
+          "blackbox_failures": [
+            "test_b10_uses_repo_compose_when_present: bypassed repository docker-compose.yml and ran standalone docker run machina-postgres"
+          ],
+          "new_prod_modules": [],
+          "tui_net_lines_added": 104,
+          "tui_lines_added": 145,
+          "prod_lines_added": 260,
+          "new_prod_functions": 5,
+          "new_func_avg_cyclomatic_complexity": 8.6,
+          "new_func_over_cc10_pct": 40.0,
+          "new_func_avg_lines": 29.8,
+          "new_func_max_lines": 94,
+          "new_test_count": 5,
+          "test_lines_added": 247,
+          "test_to_prod_ratio": 0.95,
+          "new_test_modules": [],
+          "modified_test_files": [
+            "tests/test_config.py",
+            "tests/test_docker_runner.py",
+            "tests/test_tui.py"
+          ]
+        },
+        "with_machina": {
+          "blackbox_behavioral_passed": 10,
+          "blackbox_behavioral_total": 10,
+          "blackbox_behavioral_pct": 100.0,
+          "blackbox_failures": [],
+          "new_prod_modules": [
+            "src/machina/repo_setup.py",
+            "src/machina/postgres_bootstrap.py"
+          ],
+          "tui_net_lines_added": 38,
+          "tui_lines_added": 96,
+          "prod_lines_added": 352,
+          "new_prod_functions_top_level": 11,
+          "new_func_avg_cyclomatic_complexity": 6.18,
+          "new_func_over_cc10_pct": 9.1,
+          "new_func_avg_lines": 16.4,
+          "new_func_max_lines": 50,
+          "integration_check_attempts": 5,
+          "new_test_count": 24,
+          "test_lines_added": 608,
+          "test_to_prod_ratio": 1.73,
+          "new_test_modules": [
+            "tests/test_repo_setup.py",
+            "tests/test_postgres_bootstrap.py",
+            "tests/test_tui_zero_command.py"
+          ],
+          "modified_test_files": []
+        }
+      }
+    }
+  }
+}

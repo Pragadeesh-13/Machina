@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "machina"
 version = "0.1.0"
 description = "Local-first, deterministic Software Factory Control Plane for LLM coding agents"
-readme = "system_artifacts/01-vision-and-lifecycle.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12.0",

@@ -20,7 +20,7 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
-from machina.tui import MachinaTUI
+from machina.tui import _KNOWN_SLASH_COMMANDS, MachinaTUI
 from tests.test_mcp_and_workers import InMemoryStore
 
 
@@ -496,16 +496,37 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         await pilot.pause()
         prompt = app.query_one("#prompt-input", Input)
         bar = app.query_one("#attachments-bar")
+        cmd_log = app.query_one("#command-log", Static)
         assert bar.display is False
 
-        # Clicking '+' prefills '/attach ' and focuses prompt
-        await pilot.click("#prompt-attach")
-        await pilot.pause()
-        assert prompt.value == "/attach "
-        assert prompt.has_focus is True
+        # '+' attach widget is removed from #prompt-box
+        assert len(app.query("#prompt-attach")) == 0
+        prompt_box = app.query_one("#prompt-box")
+        assert [child.id for child in prompt_box.children] == ["prompt-send", "prompt-input"]
 
-        # Attach via /attach command (relative path)
-        prompt.value = "/attach mockup.png"
+        # /attach is removed from slash command registries, autocomplete, and /help
+        assert "/attach" not in _KNOWN_SLASH_COMMANDS
+        assert all(cmd != "/attach" for cmd, _, _ in MachinaTUI._SLASH_COMMANDS)
+        prompt.value = "/attach"
+        await pilot.pause()
+        assert app.query_one("#slash-menu").display is False
+
+        prompt.value = "/help"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "/attach" not in str(cmd_log.render())
+
+        # Submitting /attach or /attach <path> reports unknown command without attaching
+        for bad_cmd in ("/attach", "/attach mockup.png"):
+            prompt.value = bad_cmd
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "Unknown command: /attach. Type /help." in str(cmd_log.render())
+            assert app._attached_images == []
+            assert bar.display is False
+
+        # Attach via standalone relative image path
+        prompt.value = "mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert bar.display is True
@@ -513,11 +534,11 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         chip0 = app.query_one("#att-chip-0", Static)
         assert "mockup.png" in str(chip0.render())
 
-        # Invalid /attach shows error without modifying attachments
-        prompt.value = "/attach missing.png"
+        # Invalid explicit image path shows error without modifying attachments
+        prompt.value = "./missing.png"
         await pilot.press("enter")
         await pilot.pause()
-        assert "Attach failed" in str(app.query_one("#command-log", Static).render())
+        assert "Attach failed" in str(cmd_log.render())
         assert app._attached_images == [img1.resolve()]
 
         # Submitting standalone valid image path auto-attaches instead of starting a run
@@ -549,7 +570,7 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         assert bar.display is False
 
         # Re-attach and verify planning prompt includes Attached images and clears bar
-        prompt.value = "/attach mockup.png"
+        prompt.value = "mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [img1.resolve()]
@@ -612,7 +633,7 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
                 )
 
         app._injected_planner = _FakePlanner()  # type: ignore[assignment]
-        prompt.value = "/attach mockup.png"
+        prompt.value = "mockup.png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [img1.resolve()]
@@ -634,6 +655,7 @@ async def test_tui_photo_attachments_hardening(
     bracket_img = tmp_path / "screen [1].png"
     bracket_img.write_bytes(b"png")
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     store = InMemoryStore()
     app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
@@ -642,14 +664,6 @@ async def test_tui_photo_attachments_hardening(
         prompt = app.query_one("#prompt-input", Input)
         bar = app.query_one("#attachments-bar")
         cmd_log = app.query_one("#command-log", Static)
-
-        # Clicking '+' with existing draft text preserves the draft and hints /attach <path>
-        prompt.value = "Fix button spacing in header"
-        await pilot.click("#prompt-attach")
-        await pilot.pause()
-        assert prompt.value == "Fix button spacing in header"
-        assert prompt.has_focus is True
-        assert "/attach <path>" in str(cmd_log.render())
 
         # Filenames with Rich markup brackets render literally in chips and handoff prompt
         prompt.value = str(bracket_img)
@@ -667,7 +681,7 @@ async def test_tui_photo_attachments_hardening(
         assert app._attached_images == []
         assert bar.display is False
 
-        prompt.value = '/attach "screen [1].png"'
+        prompt.value = '"screen [1].png"'
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [bracket_img.resolve()]
@@ -677,7 +691,7 @@ async def test_tui_photo_attachments_hardening(
         await pilot.pause()
         assert app._attached_images == []
 
-        prompt.value = "/attach screen [1].png"
+        prompt.value = "screen [1].png"
         await pilot.press("enter")
         await pilot.pause()
         assert app._attached_images == [bracket_img.resolve()]

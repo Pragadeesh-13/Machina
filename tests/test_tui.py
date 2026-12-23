@@ -634,6 +634,7 @@ async def test_tui_photo_attachments_hardening(
     bracket_img = tmp_path / "screen [1].png"
     bracket_img.write_bytes(b"png")
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     store = InMemoryStore()
     app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
@@ -682,22 +683,26 @@ async def test_tui_photo_attachments_hardening(
         await pilot.pause()
         assert app._attached_images == [bracket_img.resolve()]
 
+        launched_prompts: list[str] = []
+
+        async def _fake_plan_launcher(repo: str, title: str, msg: str) -> str:
+            del repo, title
+            launched_prompts.append(msg)
+            return f"thread-hardening-{len(launched_prompts)}"
+
+        app._injected_t3_launcher = _fake_plan_launcher
         await pilot.click("#prof-feature")
         await pilot.pause()
         prompt.value = "Match screenshot"
         await pilot.press("enter")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        handoff_text = str(app.query_one("#handoff-prompt", Static).render())
-        assert f"Attached images:\n- {bracket_img.resolve()}" in handoff_text
+        await pilot.pause(0.2)
+        assert len(launched_prompts) == 1
+        assert f"Attached images:\n- {bracket_img.resolve()}" in launched_prompts[0]
         assert app._attached_images == []
         assert bar.display is False
 
-        # Dismiss handoff and verify missing image-like paths never start a run
-        await pilot.click("#ho-cancel")
+        # Return to New Run and verify missing image-like paths never start a run
+        await pilot.click("#sb-new-run-btn")
         await pilot.pause()
         await pilot.click("#prof-bugfix")
         await pilot.pause()
@@ -714,34 +719,25 @@ async def test_tui_photo_attachments_hardening(
             await pilot.press("enter")
             await pilot.pause()
             assert "Attach failed:" in str(cmd_log.render()), raw
-            assert app._pending_handoff is None, raw
-            assert app.query_one("#handoff-box").display is False, raw
+            assert len(launched_prompts) == 1, raw
             assert app._attached_images == [], raw
 
         # Prose mentioning an image filename without explicit standalone path still starts run
         prompt.value = "Fix layout for banner.png"
         await pilot.press("enter")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._pending_handoff is not None
-        assert "Fix layout for banner.png" in app._pending_handoff[2]
+        await pilot.pause(0.2)
+        assert len(launched_prompts) == 2
+        assert "Fix layout for banner.png" in launched_prompts[-1]
 
-        await pilot.click("#ho-cancel")
+        await pilot.click("#sb-new-run-btn")
         await pilot.pause()
         await pilot.click("#prof-bugfix")
         await pilot.pause()
         prompt.value = "Fix bug in src/logo.png"
         await pilot.press("enter")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        await pilot.click("#act-confirm-review")
-        await pilot.pause()
-        assert app._pending_handoff is not None
-        assert "Fix bug in src/logo.png" in app._pending_handoff[2]
+        await pilot.pause(0.2)
+        assert len(launched_prompts) == 3
+        assert "Fix bug in src/logo.png" in launched_prompts[-1]
 
 
 def test_summarize_event_payload_branch_and_duration() -> None:

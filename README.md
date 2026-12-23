@@ -9,10 +9,7 @@ Machina turns a feature request, bug report, or optimization goal into a reviewe
   <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL">
   <img src="https://img.shields.io/badge/LangGraph-1C3C3C?logo=langchain&logoColor=white" alt="LangGraph">
   <img src="https://img.shields.io/badge/FastMCP-8B5CF6" alt="FastMCP">
-  <img src="https://img.shields.io/badge/Textual_TUI-8B5CF6" alt="Textual TUI">
   <img src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/badge/Git-F05032?logo=git&logoColor=white" alt="Git">
-  <img src="https://img.shields.io/badge/GitHub_CLI-181717?logo=github&logoColor=white" alt="GitHub CLI">
 </p>
 
 ## What Machina Does
@@ -56,6 +53,19 @@ Real Machina TUI footage from `run-b5173651` (`slugify_title` feature, 2026-12-2
 
 ## Benchmarks: Without Machina vs With Machina
 
+<details open>
+<summary><strong>Benchmark charts</strong></summary>
+
+![Edge-case reliability (budget/mid models)](docs/evidence/graph-edge-budget.svg)
+![Edge-case reliability (frontier model)](docs/evidence/graph-edge-frontier.svg)
+![Full-feature correctness](docs/evidence/graph-correctness.svg)
+![Code modularity](docs/evidence/graph-modularity.svg)
+![Simple/clean functions (low complexity)](docs/evidence/graph-simplicity.svg)
+![Test coverage depth](docs/evidence/graph-test-depth.svg)
+![Per-request token and cost savings](docs/evidence/graph-token-savings.svg)
+
+</details>
+
 ### 1. Edge-Case Reliability (Model Tiers)
 
 Hidden 12-case DAG scheduler holdout suite, 3 model tiers, 6 isolated worktrees (2026-12-23):
@@ -96,19 +106,6 @@ Exact usage on `gemini-4-helium` (`t3 usage tokens` + `transcript.jsonl`, 2026-1
 | API-equivalent cost / request | $0.0391 | **$0.0165** | **−57.8%** |
 | Cache hit rate | 91.6% | **96.9%** | **+5.3 pts** |
 | First-call context load (cold → warm) | 16,831 uncached | **2,819 uncached** | **−83.3%** |
-
-<details>
-<summary><strong>View benchmark charts</strong></summary>
-
-![Edge-case reliability (budget/mid models)](docs/evidence/graph-edge-budget.svg)
-![Edge-case reliability (frontier model)](docs/evidence/graph-edge-frontier.svg)
-![Full-feature correctness](docs/evidence/graph-correctness.svg)
-![Code modularity](docs/evidence/graph-modularity.svg)
-![Simple/clean functions (low complexity)](docs/evidence/graph-simplicity.svg)
-![Test coverage depth](docs/evidence/graph-test-depth.svg)
-![Per-request token and cost savings](docs/evidence/graph-token-savings.svg)
-
-</details>
 
 ## Quick Start
 

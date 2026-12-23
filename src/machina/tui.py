@@ -57,6 +57,8 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
+from machina.postgres_bootstrap import find_compose_dir, start_postgres_service
+from machina.repo_setup import ensure_repo_config, ensure_t3_selection
 from machina.sandbox.docker_runner import (
     DockerRunner,
     DockerUnavailableError,
@@ -1097,6 +1099,7 @@ class MachinaTUI(App[None]):
         self._ongoing_expanded: bool = True
         self._completed_expanded: bool = False
         self._starting_postgres: bool = False
+        self._t3_selection_auto: bool = False
         self._slash_matches: list[tuple[str, str, bool]] = []
         self._slash_idx: int = 0
         self._action_context: tuple[str, str | None] = ("", None)
@@ -1294,6 +1297,8 @@ class MachinaTUI(App[None]):
     async def on_mount(self) -> None:
         self.query_one("#stream").can_focus = False
         self.query_one("#sidebar").can_focus = False
+        with contextlib.suppress(Exception):
+            ensure_repo_config(self.repo_path)
         if self._injected_t3_catalog is not None:
             self._t3_catalog = list(self._injected_t3_catalog)
         else:
@@ -1317,6 +1322,8 @@ class MachinaTUI(App[None]):
         self._focus_prompt()
         await self._refresh_state()
         if self._injected_store is None:
+            if not self.pg_online:
+                await self._start_postgres(auto=True)
             self.set_interval(1.0, self._poll_live)
             self.set_interval(0.12, self._tick_shimmer)
             self.set_interval(0.55, self._advance_turn_reveal)
@@ -1334,15 +1341,28 @@ class MachinaTUI(App[None]):
     def _resolve_initial_t3_model(self) -> tuple[str, str]:
         env_prov = os.environ.get("MACHINA_T3_PROVIDER", "").strip()
         env_model = os.environ.get("MACHINA_T3_MODEL", "").strip()
+        prior_prov = ""
+        prior_model = ""
+        with contextlib.suppress(Exception):
+            prior_cfg = load_config(self.repo_path)
+            prior_prov = (prior_cfg.defaults.t3_provider or "").strip()
+            prior_model = (prior_cfg.defaults.t3_model or "").strip()
+        with contextlib.suppress(Exception):
+            resolved = ensure_t3_selection(self.repo_path, self._t3_catalog)
+            self._t3_selection_auto = not (
+                env_prov or env_model or prior_prov or prior_model
+            )
+            return resolved
         cfg_prov = ""
         cfg_model = ""
         try:
             cfg = load_config(self.repo_path)
             cfg_prov = (cfg.defaults.t3_provider or "").strip()
             cfg_model = (cfg.defaults.t3_model or "").strip()
-        except Exception:  # noqa: BLE001  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             cfg_prov = ""
             cfg_model = ""
+        self._t3_selection_auto = False
         return (env_prov or cfg_prov, env_model or cfg_model)
 
     def _resolve_initial_demo_video(self) -> bool:
@@ -2733,69 +2753,66 @@ class MachinaTUI(App[None]):
         return line_idx == self._sidebar_start_pg_line
 
     def _find_compose_dir(self) -> Path | None:
-        candidates = [
-            self.repo_path,
-            Path(__file__).resolve().parents[2],
-        ]
-        for cand in candidates:
-            if (cand / "docker-compose.yml").is_file() or (cand / "compose.yaml").is_file():
-                return cand
-        return None
+        return find_compose_dir(self.repo_path)
 
-    async def _start_postgres(self) -> None:
+    async def _start_postgres(self, *, auto: bool = False) -> None:
         if self._starting_postgres:
             return
         if self.pg_online:
-            self._show(Text("Postgres is already online.", style="#a6e3a1"))
-            return
-        if not self.docker_version:
-            self._show(
-                Text("Docker is offline. Start Docker Desktop first, then click Start Postgres.", style="#f38ba8")
-            )
-            return
-        compose_dir = self._find_compose_dir()
-        if compose_dir is None:
-            self._show(
-                Text("Could not find docker-compose.yml for Machina Postgres.", style="#f38ba8")
-            )
+            if not auto:
+                self._show(Text("Postgres is already online.", style="#a6e3a1"))
             return
 
+        db_url = get_database_url()
         self._starting_postgres = True
         self._update_sidebar()
-        self._show(Text(f"Starting Postgres via docker compose in {compose_dir}…", style="#a1a1aa"))
         try:
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                ["docker", "compose", "up", "-d"],
-                cwd=str(compose_dir),
-                capture_output=True,
-                text=True,
-                timeout=120,
+            reachable = await asyncio.to_thread(
+                probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
             )
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-                self._show(Text(f"docker compose up -d failed: {err}", style="#f38ba8"))
-                return
+            if not reachable:
+                if not self.docker_version:
+                    if not auto:
+                        self._show(
+                            Text(
+                                "Docker is offline. Start Docker Desktop first, then click Start Postgres.",
+                                style="#f38ba8",
+                            )
+                        )
+                    return
+                self._show(Text("Starting Postgres via Docker…", style="#a1a1aa"))
+                try:
+                    await asyncio.to_thread(
+                        start_postgres_service, self.repo_path, database_url=db_url
+                    )
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    self._show(Text(f"Failed to start Postgres: {exc}", style="#f38ba8"))
+                    return
 
-            db_url = get_database_url()
-            ready = False
-            for _ in range(30):
-                if await asyncio.to_thread(
-                    probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
-                ):
-                    ready = True
-                    break
-                await asyncio.sleep(0.5)
-            if not ready:
-                self._show(
-                    Text("Postgres container started, but port is not accepting connections yet.", style="#f9e2af")
-                )
-                return
+                ready = False
+                for _ in range(30):
+                    if await asyncio.to_thread(
+                        probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
+                    ):
+                        ready = True
+                        break
+                    await asyncio.sleep(0.5)
+                if not ready:
+                    self._show(
+                        Text(
+                            "Postgres container started, but port is not accepting connections yet.",
+                            style="#f9e2af",
+                        )
+                    )
+                    return
 
             async with MachinaStore() as store:
                 await store.setup()
             self._show(
-                Text("Postgres is online and schema/checkpointer initialized.", style="#a6e3a1")
+                Text(
+                    "Postgres is online and schema/checkpointer initialized.",
+                    style="#a6e3a1",
+                )
             )
         except (psycopg.Error, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             self._show(Text(f"Failed to start Postgres: {exc}", style="#f38ba8"))
@@ -6168,6 +6185,11 @@ class MachinaTUI(App[None]):
             existing_thread_id: str | None = (
                 None if thread_raw.lower() in ("", "new", "fresh") else thread_raw
             )
+            dispatch_prov = prov
+            dispatch_model = model
+            if existing_thread_id and self._t3_selection_auto:
+                dispatch_prov = ""
+                dispatch_model = ""
             repo = repo_override or str(self.repo_path)
             is_fast = self._pending_handoff_fast
             title = title_override or (
@@ -6340,15 +6362,17 @@ class MachinaTUI(App[None]):
                 if self._injected_t3_launcher is not None:
                     thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
                 else:
-                    think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+                    think_option_id, think_value = self._thinking_dispatch_option(
+                        dispatch_prov, dispatch_model
+                    )
                     result = await asyncio.to_thread(
                         dispatch_t3_prompt,
                         repo_path=repo,
                         title=title,
                         prompt_text=prompt_text,
                         existing_thread_id=existing_thread_id,
-                        provider=prov,
-                        model=model,
+                        provider=dispatch_prov,
+                        model=dispatch_model,
                         thought_option_id=think_option_id,
                         thought_level=think_value,
                         timeout=30,
@@ -6535,6 +6559,11 @@ class MachinaTUI(App[None]):
         except Exception:  # noqa: BLE001
             prov = self._t3_provider.strip()
             model = self._t3_model.strip()
+        dispatch_prov = prov
+        dispatch_model = model
+        if existing_plan_tid and self._t3_selection_auto:
+            dispatch_prov = ""
+            dispatch_model = ""
 
         self._planning_in_progress = True
         self._plan_started_at = time.monotonic()
@@ -6573,15 +6602,17 @@ class MachinaTUI(App[None]):
             if self._injected_t3_launcher is not None:
                 thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
             else:
-                think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+                think_option_id, think_value = self._thinking_dispatch_option(
+                    dispatch_prov, dispatch_model
+                )
                 result = await asyncio.to_thread(
                     dispatch_t3_prompt,
                     repo_path=repo,
                     title=title,
                     prompt_text=prompt_text,
                     existing_thread_id=existing_plan_tid,
-                    provider=prov,
-                    model=model,
+                    provider=dispatch_prov,
+                    model=dispatch_model,
                     thought_option_id=think_option_id,
                     thought_level=think_value,
                     timeout=30,
@@ -6682,6 +6713,11 @@ class MachinaTUI(App[None]):
         except Exception:  # noqa: BLE001
             prov = self._t3_provider.strip()
             model = self._t3_model.strip()
+        dispatch_prov = prov
+        dispatch_model = model
+        if existing_exec_tid and self._t3_selection_auto:
+            dispatch_prov = ""
+            dispatch_model = ""
 
         async def _set_exec_meta(exec_status: str, exec_tid: str | None = None, log_ev: bool = False) -> None:
             async def _upd(s: MachinaStore) -> None:
@@ -6710,15 +6746,17 @@ class MachinaTUI(App[None]):
             if self._injected_t3_launcher is not None:
                 thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
             else:
-                think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+                think_option_id, think_value = self._thinking_dispatch_option(
+                    dispatch_prov, dispatch_model
+                )
                 result = await asyncio.to_thread(
                     dispatch_t3_prompt,
                     repo_path=repo,
                     title=title,
                     prompt_text=prompt_text,
                     existing_thread_id=existing_exec_tid,
-                    provider=prov,
-                    model=model,
+                    provider=dispatch_prov,
+                    model=dispatch_model,
                     thought_option_id=think_option_id,
                     thought_level=think_value,
                     timeout=30,

@@ -522,10 +522,10 @@ def complete_fast(
 
 @app.command("fast-status")
 def fast_status(
-    run_id: Annotated[str, typer.Argument(help="Fast Mode run ID to update.")],
+    run_id: Annotated[str, typer.Argument(help="Run ID to update.")],
     message: Annotated[str, typer.Argument(help="Concise live status message.")],
 ) -> None:
-    """Update the live status line for an ongoing Fast Mode burst in Machina TUI."""
+    """Update the live status line for an active planning run or Fast Mode burst."""
 
     async def _run() -> dict[str, object]:
         async with MachinaStore() as store:

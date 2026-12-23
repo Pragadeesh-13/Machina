@@ -62,7 +62,6 @@ class AutonomousWorker:
             else ""
         )
 
-        # Read existing allowed files for context
         file_snippets: list[str] = []
         for rel in task.allowed_files:
             candidate = (wt_path / rel).resolve()

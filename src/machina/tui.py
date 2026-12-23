@@ -68,7 +68,6 @@ from machina.sandbox.docker_runner import (
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 
-# Wide (60 cols): 6-row block-letter MACHINA
 LOGO_FULL = [
     "███╗   ███╗ █████╗  ██████╗██╗  ██╗██╗███╗   ██╗ █████╗ ",
     "████╗ ████║██╔══██╗██╔════╝██║  ██║██║████╗  ██║██╔══██╗",
@@ -78,14 +77,12 @@ LOGO_FULL = [
     "╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝",
 ]
 
-# Medium (29 cols): 3-row compact half-block MACHINA
 LOGO_MEDIUM = [
     "█▄ ▄█ ▄▀▄ ▄▀▀ █ █ █ █▄ █ ▄▀▄",
     "█ ▀ █ █▀█ █   █▀█ █ █ ▀█ █▀█",
     "▀   ▀ ▀ ▀  ▀▀ ▀ ▀ ▀ ▀  ▀ ▀ ▀",
 ]
 
-# Uniform rich violet (`#8b5cf6`) with deep `#2e1065` shadow on obsidian black
 _BRAND_PURPLE = "#8b5cf6"
 _BRAND_SHADOW = "#2e1065"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
@@ -122,24 +119,6 @@ def _render_logo(available_width: int = 80) -> Text:
         if i == last_idx:
             txt.append(f"  {ver}", style="#52525b")
         txt.append("\n")
-    return txt
-
-
-def _render_tips() -> Text:
-    txt = Text()
-    txt.append("/runs", style=_BRAND_PURPLE)
-    txt.append(" · ", style="#52525b")
-    txt.append("/approve", style=_BRAND_PURPLE)
-    txt.append(" · ", style="#52525b")
-    txt.append("/stories", style=_BRAND_PURPLE)
-    txt.append(" · ", style="#52525b")
-    txt.append("/gates", style=_BRAND_PURPLE)
-    txt.append(" · ", style="#52525b")
-    txt.append("/events", style=_BRAND_PURPLE)
-    txt.append(" · ", style="#52525b")
-    txt.append("/report", style=_BRAND_PURPLE)
-    txt.append(" · ", style="#52525b")
-    txt.append("/help", style=_BRAND_PURPLE)
     return txt
 
 
@@ -238,6 +217,7 @@ def _model_brand_icon(model: str, provider: str = "") -> tuple[str, str]:
     if "gpt" in m or "o1" in m or "o3" in m or "o4" in m or "codex" in p or "openai" in p:
         return ("⬡", "#34d399")
     return ("◆", "#c4b5fd")
+
 
 def _fetch_github_pr_details(pr_url: str) -> tuple[dict[str, Any] | None, str]:
     """Fetch live Pull Request metadata from GitHub via `gh pr view --json`."""
@@ -447,11 +427,6 @@ class MachinaTUI(App[None]):
         align: right top;
     }
 
-    #tips {
-        margin: 0 0 1 0;
-        background: #08070c;
-    }
-
     #tab-row {
         height: 1;
         margin: 0 0 1 0;
@@ -471,12 +446,6 @@ class MachinaTUI(App[None]):
 
     #tab-row.-narrow #top-actions {
         width: 1fr;
-        height: 1;
-        align: right middle;
-    }
-
-    #tab-row-actions {
-        width: auto;
         height: 1;
         align: right middle;
     }
@@ -731,20 +700,6 @@ class MachinaTUI(App[None]):
         color: #f4f4f5;
         background: #4c1d95;
         text-style: bold;
-    }
-
-    .model-chip {
-        width: auto;
-        height: 1;
-        padding: 0;
-        margin: 0 1 0 0;
-        color: #c4b5fd;
-        background: #1e1635;
-    }
-
-    .model-chip:hover {
-        color: #f4f4f5;
-        background: #4c1d95;
     }
 
     #provider-picker-box,
@@ -1419,7 +1374,7 @@ class MachinaTUI(App[None]):
             cfg = load_config(self.repo_path)
             cfg_plan = (cfg.defaults.t3_plan_thread_id or "").strip()
             cfg_exec = (cfg.defaults.t3_exec_thread_id or "").strip()
-        except Exception:  # noqa: BLE001  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             cfg_plan = ""
             cfg_exec = ""
         return (env_plan or cfg_plan, env_exec or cfg_exec)
@@ -1687,7 +1642,7 @@ class MachinaTUI(App[None]):
                 cfg.defaults.t3_exec_thread_id = clean
             save_config(self.repo_path, cfg)
             return True
-        except Exception:  # noqa: BLE001  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return False
 
     def _apply_t3_thread(self, role: str, thread_id: str | None) -> None:
@@ -1768,7 +1723,6 @@ class MachinaTUI(App[None]):
             self.query_one("#provider-picker-btn", Static).update(self._provider_picker_label())
             self.query_one("#model-picker-btn", Static).update(self._model_picker_label())
 
-            # Provider options (dynamically discovered from T3 Code).
             for idx in range(_T3_PROVIDER_SLOTS):
                 opt = self.query_one(f"#provider-opt-{idx}", Static)
                 if idx < len(self._t3_catalog):
@@ -3259,7 +3213,6 @@ class MachinaTUI(App[None]):
             ("DONE", report_st),
         ]
 
-        # Smooth overall pipeline percentage
         if active.status == RunStatus.COMPLETED:
             pct = 100
         else:
@@ -3315,6 +3268,17 @@ class MachinaTUI(App[None]):
             )[-12:],
             tuple(active.baseline_metrics.get("definition_of_ready") or ()),
             tuple(active.baseline_metrics.get("definition_of_done") or ()),
+            tuple(
+                (
+                    str(d.get("id") or ""),
+                    str(d.get("title") or ""),
+                    str(d.get("description") or ""),
+                    tuple(str(x) for x in (d.get("depends_on") or [])),
+                    tuple(str(x) for x in (d.get("allowed_files") or [])),
+                )
+                for d in (active.baseline_metrics.get("planned_tasks") or [])
+                if isinstance(d, dict)
+            ),
             bool(active.baseline_metrics.get("pr_merged")),
         )
         stories_key = tuple(
@@ -3680,7 +3644,6 @@ class MachinaTUI(App[None]):
             ):
                 b.display = False
 
-        # Open PR / Merge PR live inside the dedicated PR tab's action bar
         pr_merged = bool((active.baseline_metrics or {}).get("pr_merged")) if active else False
         has_pr = bool(
             active is not None
@@ -3861,7 +3824,6 @@ class MachinaTUI(App[None]):
             active.updated_at if self._is_completed_run(active) else None
         )
 
-        # Sprint duration: sum of task durations or claim→merge span
         task_secs = 0
         for t in self.active_tasks:
             if t.started_at is not None:
@@ -3940,6 +3902,7 @@ class MachinaTUI(App[None]):
         task_titles = {
             t.id: (t.title or "").strip() for t in self.active_tasks if t.id
         }
+        task_status_by_id = {t.id: t.status for t in self.active_tasks if t.id}
 
         section: str | None = None
         current_task_id: str | None = None
@@ -3983,6 +3946,10 @@ class MachinaTUI(App[None]):
                     section = status_agent
                     current_task_id = None
                 if status_agent == "executor" and task_id and task_id != current_task_id:
+                    if current_task_id is not None:
+                        blocks.append(Text(""))
+                        blocks.append(Rule(style="#27272a"))
+                        blocks.append(Text(""))
                     task_line = Text()
                     task_line.append("  ▸ ", style="#52525b")
                     task_line.append(task_id, style="bold #c4b5fd")
@@ -4003,11 +3970,34 @@ class MachinaTUI(App[None]):
                         )
                         or shown_text
                     )
+                low = shown_text.lower()
+                task_state = task_status_by_id.get(task_id) if task_id else None
+                failure_tokens = ("failed", "failure", "failing", "error", "escalat")
+                success_tokens = (
+                    "verified",
+                    "passed",
+                    "passing",
+                    "merged",
+                    "complete",
+                    "completed",
+                )
+                if any(tok in low for tok in failure_tokens):
+                    bullet_style = "#f38ba8"
+                elif task_state in (TaskStatus.VERIFIED, TaskStatus.MERGED) or any(
+                    tok in low for tok in success_tokens
+                ):
+                    bullet_style = "#a6e3a1"
+                elif task_state in (TaskStatus.ESCALATED, TaskStatus.FAILED):
+                    bullet_style = "#f38ba8"
+                elif run_live and idx == last_status_idx:
+                    bullet_style = "#22d3ee" if status_agent == "executor" else "#c4b5fd"
+                else:
+                    bullet_style = "#c4b5fd"
                 line = Text(no_wrap=False)
                 if status_agent == "executor" and task_id:
-                    line.append("      · ", style="#52525b")
+                    line.append("      ● ", style=bullet_style)
                 else:
-                    line.append("  · ", style="#52525b")
+                    line.append("  ● ", style=bullet_style)
                 if run_live and idx == last_status_idx:
                     line.append_text(
                         self._shimmer_text(
@@ -4117,7 +4107,6 @@ class MachinaTUI(App[None]):
             blocks.append(Text("  No diff changes detected for this run.", style="#71717a"))
             return Group(*blocks)
 
-        # Parse the unified diff into files/hunks for a cleaner, line-numbered layout.
         files: list[dict[str, Any]] = []
         current_file: dict[str, Any] | None = None
         current_hunk: dict[str, Any] | None = None
@@ -4255,7 +4244,6 @@ class MachinaTUI(App[None]):
             "DONE": ("Complete", "Completing", "Completed", "Run failed"),
         }
 
-        # Determine current activity stage label for the title row
         current_stage_lbl = "Completed" if active.status == RunStatus.COMPLETED else "Pending"
         current_stage_style = "#a6e3a1" if active.status == RunStatus.COMPLETED else "#71717a"
         for key, st in stages:
@@ -4270,7 +4258,6 @@ class MachinaTUI(App[None]):
                 current_stage_style = "#c4b5fd"
                 break
 
-        # 1. Clean typographic title row: title + percentage + current activity stage
         is_fast = self._is_fast_run(active)
         header_txt = Text()
         if is_fast:
@@ -4284,7 +4271,6 @@ class MachinaTUI(App[None]):
         header_txt.append("  ·  ", style="#52525b")
         header_txt.append(current_stage_lbl, style=current_stage_style)
 
-        # 2. Vertical Activity list (shimmer present-continuous → ✓ past tense + seconds)
         run_elapsed = self._format_elapsed(
             active.created_at,
             active.updated_at if self._is_completed_run(active) else None,
@@ -4421,14 +4407,58 @@ class MachinaTUI(App[None]):
                 *fast_blocks,
             )
 
-        # 3. Clean borderless TASKS list — task heading + indented agent/model/platform/status sub-line
         gate_ms_by_task: dict[str, int] = {}
         for g in self.active_gates:
             if g.task_id:
                 gate_ms_by_task[g.task_id] = gate_ms_by_task.get(g.task_id, 0) + g.duration_ms
 
         task_blocks: list[RenderableType] = [Text("Tasks", style="bold #71717a")]
-        for idx_t, task in enumerate(self.active_tasks):
+        planned_drafts = [
+            draft
+            for draft in ((active.baseline_metrics or {}).get("planned_tasks") or [])
+            if isinstance(draft, dict) and str(draft.get("id") or "").strip()
+        ]
+        show_planned_drafts = (
+            active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)
+            and (bool(planned_drafts) or not self.active_tasks)
+        )
+        if show_planned_drafts:
+            if not planned_drafts:
+                placeholder = Text()
+                placeholder.append("  ✦ ", style="#c4b5fd")
+                placeholder.append_text(
+                    self._shimmer_text(
+                        "Planner is drafting tasks…",
+                        self._shimmer_frame,
+                        dots=True,
+                        palette="purple",
+                    )
+                )
+                task_blocks.append(placeholder)
+            for idx_d, draft in enumerate(planned_drafts):
+                draft_id = str(draft.get("id") or "").strip()
+                draft_title = str(draft.get("title") or "").strip()
+                draft_row = Table.grid(expand=True)
+                draft_row.add_column(ratio=1, justify="left", no_wrap=True)
+                draft_row.add_column(justify="right", no_wrap=True)
+                d_left = Text()
+                d_left.append("◐ ", style="#c4b5fd")
+                d_left.append(f"{draft_id} ", style="bold #e4e4e7")
+                d_left.append(draft_title, style="#f4f4f5")
+                d_right = Text()
+                d_right.append("      drafted", style="#c4b5fd")
+                draft_row.add_row(d_left, d_right)
+                task_blocks.append(draft_row)
+                d_sub = Text(no_wrap=True, overflow="ellipsis")
+                d_sub.append("  ╰ ", style="#3f3f46")
+                d_sub.append("✦ planner", style="#c4b5fd")
+                d_sub.append(" · ", style="#52525b")
+                d_sub.append("added to task DAG — awaiting plan review", style="#a1a1aa")
+                task_blocks.append(d_sub)
+                if idx_d < len(planned_drafts) - 1:
+                    task_blocks.append(Text(""))
+        display_tasks = [] if show_planned_drafts else self.active_tasks
+        for idx_t, task in enumerate(display_tasks):
             if task.status == TaskStatus.MERGED:
                 glyph, color, state_label = (
                     ("✓", "#a6e3a1", "merged")
@@ -4446,7 +4476,6 @@ class MachinaTUI(App[None]):
             else:
                 glyph, color, state_label = "○", "#52525b", task.status.value
 
-            # Elapsed duration (live while working, final when completed, gate fallback for older runs)
             if task.started_at is not None:
                 end_ts = None if task.status == TaskStatus.IN_PROGRESS else task.updated_at
                 elapsed_str = self._format_elapsed(task.started_at, end_ts)
@@ -4455,7 +4484,6 @@ class MachinaTUI(App[None]):
             else:
                 elapsed_str = "—"
 
-            # Row 1: Full-width task heading + right-aligned elapsed & state
             row_tbl = Table.grid(expand=True)
             row_tbl.add_column(ratio=1, justify="left", no_wrap=True)
             row_tbl.add_column(justify="right", no_wrap=True)
@@ -4477,7 +4505,6 @@ class MachinaTUI(App[None]):
             row_tbl.add_row(t_left, t_right)
             task_blocks.append(row_tbl)
 
-            # Row 2: Indented agent/model + platform + live single-line status update
             agent_name = task.claimed_by
             model_name = task.model_name
             platform = task.platform
@@ -4523,7 +4550,7 @@ class MachinaTUI(App[None]):
                     sub.append(status_msg, style="#a1a1aa")
 
             task_blocks.append(sub)
-            if idx_t < len(self.active_tasks) - 1:
+            if idx_t < len(display_tasks) - 1:
                 task_blocks.append(Text(""))
 
         convo_blocks = self._build_conversation_blocks(active)
@@ -4664,7 +4691,6 @@ class MachinaTUI(App[None]):
         self, active: RunRecord | None = None
     ) -> dict[str, tuple[str, str]]:
         """Map each AC id to `(status, proof_text)` from live agent updates + DoD/holdout checks."""
-        # Live per-AC states parsed from sequential planner/executor status turns.
         live_ac: dict[str, tuple[str, str]] = {}
         if active is not None:
             turns = [
@@ -4675,25 +4701,37 @@ class MachinaTUI(App[None]):
             ac_ids = [
                 ac.id for story in self.active_stories for ac in story.acceptance_criteria
             ]
+            failed_ac_by_task: dict[str, set[str]] = {}
+
+            def _verified_proof(clean_text: str) -> str:
+                if clean_text.lower().startswith("verified"):
+                    return clean_text
+                return f"Verified — {clean_text}" if clean_text else "Verified"
+
             for turn in turns:
                 if str(turn.get("role") or "").lower() != "status":
                     continue
                 turn_text = str(turn.get("text") or "").strip()
                 if not turn_text:
                     continue
+                turn_task = str(turn.get("task_id") or "").strip()
                 low = turn_text.lower()
                 clean = self._humanize_text(turn_text)
+                matched_any = False
                 for ac_id in ac_ids:
                     pat = re.compile(
                         rf"(?<![a-z0-9]){re.escape(ac_id.lower())}(?![a-z0-9])"
                     )
                     if not pat.search(low):
                         continue
+                    matched_any = True
                     if any(
                         tok in low
                         for tok in ("failed", "failure", "failing", "error", "not verified")
                     ):
                         live_ac[ac_id] = ("failed", f"Failed — {clean}")
+                        if turn_task:
+                            failed_ac_by_task.setdefault(turn_task, set()).add(ac_id)
                     elif any(
                         tok in low
                         for tok in (
@@ -4705,11 +4743,42 @@ class MachinaTUI(App[None]):
                             "confirmed",
                         )
                     ):
-                        live_ac[ac_id] = ("passed", f"Verified — {clean}")
+                        live_ac[ac_id] = ("passed", _verified_proof(clean))
+                        failed_ac_by_task.get(turn_task, set()).discard(ac_id)
                     elif any(
                         tok in low for tok in ("verifying", "checking", "validating", "testing")
                     ):
                         live_ac[ac_id] = ("verifying", clean)
+                turn_has_failure = any(
+                    tok in low for tok in ("failed", "failure", "failing", "error")
+                )
+                retrying_turn = any(
+                    tok in low
+                    for tok in (
+                        "retrying",
+                        "fixing",
+                        "reviewing feedback",
+                        "checking quality",
+                        "re-verify",
+                        "attempt",
+                    )
+                )
+                if not turn_has_failure and retrying_turn and failed_ac_by_task:
+                    task_keys = [turn_task] if turn_task else list(failed_ac_by_task)
+                    for task_key in task_keys:
+                        for failed_id in list(failed_ac_by_task.get(task_key, set())):
+                            live_ac[failed_id] = ("verifying", f"Retrying — {clean}")
+                if (
+                    turn_task
+                    and not matched_any
+                    and not turn_has_failure
+                    and any(
+                        tok in low
+                        for tok in ("verified", "passed", "ready to merge", "complete", "completed")
+                    )
+                ):
+                    for failed_id in list(failed_ac_by_task.pop(turn_task, set())):
+                        live_ac[failed_id] = ("passed", _verified_proof(clean))
 
         dod_by_task: dict[str, list[GateRunRecord]] = {}
         int_gates: list[GateRunRecord] = []
@@ -4937,7 +5006,6 @@ class MachinaTUI(App[None]):
     @staticmethod
     def _extract_failure_lines(trace: str) -> list[str]:
         clean_trace = _strip_ansi(trace)
-        summary_lines: list[str] = []
         useful = [
             ln.strip()
             for ln in clean_trace.splitlines()
@@ -4946,9 +5014,9 @@ class MachinaTUI(App[None]):
             and not ln.strip().startswith("===")
             and not ln.strip().startswith("Traceback (most recent call last)")
         ]
-        for ln in useful:
-            if ln.startswith(("FAIL:", "ERROR:", "FAILED ")):
-                summary_lines.append(ln)
+        summary_lines = [
+            ln for ln in useful if ln.startswith(("FAIL:", "ERROR:", "FAILED "))
+        ]
         for ln in useful:
             if (
                 "Error:" in ln
@@ -5161,8 +5229,6 @@ class MachinaTUI(App[None]):
             )
         )
 
-        # 1. Definition of Ready — request-specific criteria generated by the Planning Agent.
-        #    DoR is considered passed once the user confirms the plan.
         blocks.append(Text("Definition of Ready", style="bold #f4f4f5"))
         blocks.append(
             Text("Request-specific readiness criteria defined by the Planning Agent:", style="#71717a")
@@ -5216,8 +5282,6 @@ class MachinaTUI(App[None]):
             dor_signoff = Text("Sign-off: Waiting for plan review", style="#71717a")
         blocks.append(Padding(dor_signoff, (1, 0, 1, 2)))
 
-        # 2. Definition of Done — request-specific completion criteria from the Planning Agent,
-        #    followed by the actual per-task Docker verification results.
         blocks.append(Text("Definition of Done", style="bold #f4f4f5"))
         blocks.append(
             Text("Request-specific completion criteria defined by the Planning Agent:", style="#71717a")
@@ -5234,6 +5298,17 @@ class MachinaTUI(App[None]):
                         check_passed[chk.name] = chk.passed
             verifying_now = self._is_verifying_now() or any(
                 t.status == TaskStatus.IN_PROGRESS for t in self.active_tasks
+            )
+            retrying_now = any(
+                t.status == TaskStatus.IN_PROGRESS
+                and (
+                    t.attempts > 0
+                    or any(
+                        tok in (t.status_message or "").lower()
+                        for tok in ("retrying", "fixing", "reviewing feedback")
+                    )
+                )
+                for t in self.active_tasks
             )
 
             def _dod_item_live_state(item: str) -> str:
@@ -5264,7 +5339,11 @@ class MachinaTUI(App[None]):
                     ("build", "build"),
                 ):
                     if keyword in low and check_name in check_passed:
-                        return "passed" if check_passed[check_name] else "failed"
+                        if check_passed[check_name]:
+                            return "passed"
+                        return "retrying" if retrying_now else "failed"
+                if retrying_now:
+                    return "retrying"
                 if verifying_now:
                     return "verifying"
                 return "pending"
@@ -5299,6 +5378,16 @@ class MachinaTUI(App[None]):
                     status_cell = self._shimmer_text(
                         "✦ Verifying", self._shimmer_frame, dots=False, palette="cyan"
                     )
+                elif st == "retrying":
+                    item_cell = Text()
+                    item_cell.append_text(
+                        self._shimmer_text(
+                            item, self._shimmer_frame, dots=False, palette="cyan"
+                        )
+                    )
+                    status_cell = self._shimmer_text(
+                        "↻ Retrying", self._shimmer_frame, dots=False, palette="cyan"
+                    )
                 else:
                     item_cell = Text(item, style="#a1a1aa")
                     status_cell = Text("○ Pending", style="#71717a")
@@ -5320,7 +5409,11 @@ class MachinaTUI(App[None]):
                 blocks.append(
                     Padding(
                         Text(
-                            "Sign-off: Verification in progress — per-task results appear below",
+                            (
+                                "Sign-off: Retrying after verification failure — fixes in progress"
+                                if retrying_now
+                                else "Sign-off: Verification in progress — per-task results appear below"
+                            ),
                             style="#c4b5fd",
                         ),
                         (1, 0, 0, 2),
@@ -5351,7 +5444,6 @@ class MachinaTUI(App[None]):
                 task_signoff = Text("Sign-off: Not ready — resolve items above", style="#f38ba8")
             blocks.append(Padding(task_signoff, (1, 0, 0, 2)))
 
-        # 3. Integration verification (actual gate results when available)
         blocks.append(Text(""))
         blocks.append(Text("Integration", style="bold #f4f4f5"))
         if int_gates:
@@ -5516,7 +5608,6 @@ class MachinaTUI(App[None]):
         blocks.append(hdr)
         blocks.append(Rule(style="#8b5cf6"))
 
-        # Summary KPI row
         proofs = self._resolve_ac_proofs(active)
         total_acs = len(proofs)
         passed_acs = sum(1 for st, _ in proofs.values() if st == "passed")
@@ -5547,7 +5638,6 @@ class MachinaTUI(App[None]):
         blocks.append(Text("Delivery Summary", style="bold #c4b5fd"))
         blocks.append(summary_tbl)
 
-        # User stories section
         if self.active_stories:
             blocks.append(Text(""))
             blocks.append(Text("User Stories", style="bold #c4b5fd"))
@@ -5582,7 +5672,6 @@ class MachinaTUI(App[None]):
                 )
             blocks.append(st_tbl)
 
-        # Tasks section
         if self.active_tasks:
             blocks.append(Text(""))
             blocks.append(Text("Tasks Delivered", style="bold #c4b5fd"))
@@ -5618,7 +5707,6 @@ class MachinaTUI(App[None]):
                 )
             blocks.append(t_tbl)
 
-        # Verification checks section
         if self.active_gates:
             blocks.append(Text(""))
             blocks.append(Text("Quality Checks", style="bold #c4b5fd"))
@@ -5763,7 +5851,6 @@ class MachinaTUI(App[None]):
             status_bits.append(merged_at[:10], style="#a6e3a1")
         blocks.append(status_bits)
 
-        # CI checks
         rollup = data.get("statusCheckRollup")
         if isinstance(rollup, list) and rollup:
             passed = failed = pending = 0
@@ -6518,6 +6605,13 @@ class MachinaTUI(App[None]):
                 '  3. "Drafting Definition of Ready & Definition of Done…"\n'
                 '  4. "Building task DAG…"\n'
                 '  5. "Writing hidden holdout tests…"\n'
+                "Send a concise `machina_fast_status` update before every major step — never sit "
+                "silent for long stretches; these updates appear live in the Planner Conversation.\n"
+                "As soon as each task is drafted, call "
+                f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
+                'description="...", depends_on=[...], allowed_files=[...], '
+                'message="Planning T1: ...")` via the `machina` MCP server, one task at a time '
+                "before drafting the next, so Machina shows every task progressively.\n"
                 "Update the user stories, Given/When/Then Acceptance Criteria, contract, "
                 "request-specific Definition of Ready and Definition of Done items, task DAG, "
                 "and hidden holdout tests based on this feedback, then call "
@@ -6538,6 +6632,13 @@ class MachinaTUI(App[None]):
                 '  4. "Building task DAG…"\n'
                 '  5. "Writing hidden holdout tests…"\n'
                 '  6. "Submitting plan for review…"\n'
+                "Send a concise `machina_fast_status` update before every major step — never sit "
+                "silent for long stretches; these updates appear live in the Planner Conversation.\n"
+                "As soon as each task is drafted, call "
+                f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
+                'description="...", depends_on=[...], allowed_files=[...], '
+                'message="Planning T1: ...")` via the `machina` MCP server, one task at a time '
+                "before drafting the next, so Machina shows every task progressively.\n"
                 "Produce:\n"
                 "- User stories with Given/When/Then Acceptance Criteria.\n"
                 "- Interface contract and task DAG. Split the work into as many tasks as needed "
@@ -6697,9 +6798,12 @@ class MachinaTUI(App[None]):
             "`AC-1 verified: ...`) so Stories & ACs ticks immediately, each Story complete, "
             "Docker DoD + holdout verification starting/passing/failing, and merging each task.\n"
             "3. Implement and commit inside the isolated git worktree.\n"
-            "4. Verify in Docker via `machina_verify_task` — if it fails, report the failing "
-            "check/AC, fix it, and call `machina_verify_task` again; then integrate via "
-            "`machina_merge_task` and report the merge milestone.\n"
+            "4. Verify in Docker via `machina_verify_task` — if it fails, IMMEDIATELY report "
+            "the failing check/AC and failure, then report a fixing/retrying update such as "
+            '"AC-9 failed — fixing issues & retrying attempt 2…"; after fixing, report '
+            '"Retrying verification (attempt 2)…" before calling verify again. Only report '
+            "verified/passed after it passes — never jump from a failure directly to green. "
+            "Then integrate via `machina_merge_task` and report the merge milestone.\n"
             f"5. {demo_note}\n"
             "6. Post your final Markdown summary via `machina_log_output` "
             "(agent=\"executor\") with headings, bullet lists, inline code, verification "
@@ -6790,7 +6894,6 @@ class MachinaTUI(App[None]):
             )
             return
 
-        # Normal run: append user feedback to Conversation and dispatch revision to Plan thread
         metrics = dict(active.baseline_metrics or {})
         turns = list(metrics.get("turns") or [])
         turns.append({"role": "user", "text": follow_up})
@@ -6825,7 +6928,6 @@ class MachinaTUI(App[None]):
             await self._start_llm_run(profile, intent)
             return
 
-        # Go straight into the Planning Phase on a real Machina run
         self._show("")
         self._set_guided_profile(None)
 
@@ -6995,7 +7097,6 @@ class MachinaTUI(App[None]):
         elif self._selected_profile is not None:
             await self._start_guided_run(self._selected_profile, raw)
         else:
-            # Default gently: highlight Feature and prompt user to pick type or re-submit
             self._set_guided_profile(RunProfile.FEATURE)
             event.input.value = raw
             event.input.cursor_position = len(raw)
@@ -7107,7 +7208,6 @@ class MachinaTUI(App[None]):
             for name, desc, _ in self._SLASH_COMMANDS:
                 txt.append(f"{name:<14}", style=_BRAND_PURPLE)
                 txt.append(f"{desc}\n", style="#bac2de")
-            # (slash help includes /pull, /open-pr, /provider automatically)
             self._show(txt)
             return
 

@@ -1,4 +1,4 @@
-"""FastMCP server exposing Machina's 8 control-plane tools for T3 Code."""
+"""FastMCP server exposing Machina's control-plane tools for T3 Code."""
 
 from __future__ import annotations
 
@@ -183,10 +183,40 @@ async def machina_complete_fast_run(
 
 @mcp.tool()
 async def machina_fast_status(run_id: str, message: str) -> dict[str, Any]:
-    """Stream a concise live status message for an ongoing Fast Mode burst to Machina TUI."""
+    """Stream a concise live status update for an active planning run or Fast Mode burst to the Machina TUI (appended to Conversation during planning)."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         return await engine.update_fast_status(run_id, message)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_plan_task(
+    run_id: str,
+    task_id: str,
+    title: str,
+    description: str = "",
+    depends_on: list[str] | None = None,
+    allowed_files: list[str] | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    """Report each task to the TUI AS SOON AS it is drafted during planning, before submit_plan.
+
+    This lets the Tasks section show T1, T2, ... progressively instead of all at once.
+    Optionally pass a concise live `message` (e.g. "Planning T1: ...") for the Planner Conversation.
+    """
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.report_plan_task(
+            run_id,
+            task_id,
+            title,
+            description=description,
+            depends_on=depends_on,
+            allowed_files=allowed_files,
+            message=message,
+        )
 
     return await _with_engine(_run)
 

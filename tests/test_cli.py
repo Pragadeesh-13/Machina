@@ -21,10 +21,8 @@ def test_cli_init(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert (tmp_path / ".machina" / "config.yaml").exists()
 
-    # Running again without --force should fail cleanly
     again = runner.invoke(app, ["init", str(tmp_path)])
     assert again.exit_code == 1
 
-    # Running with --force succeeds
     forced = runner.invoke(app, ["init", str(tmp_path), "--force"])
     assert forced.exit_code == 0

@@ -127,7 +127,6 @@ def test_dor_and_dod_optimize_profile_delta(tmp_path: Path) -> None:
     assert dor_gate.passed is True
     assert metrics["baseline_metric"] == 100.0
 
-    # DoD passes when benchmark improves (< 100.0)
     dod_runner_fast = FakeDockerRunner(
         {
             "benchmark": CheckResult(
@@ -154,7 +153,6 @@ def test_dor_and_dod_optimize_profile_delta(tmp_path: Path) -> None:
     )
     assert dod_fast.passed is True
 
-    # DoD fails when benchmark regresses (>= 100.0)
     dod_runner_slow = FakeDockerRunner(
         {
             "benchmark": CheckResult(

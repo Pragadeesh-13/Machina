@@ -64,7 +64,6 @@ def build_run_graph(
                 "ready_task_ids": ready_ids,
             }
         )
-        # Re-evaluate completion on resume
         refreshed = await store.list_tasks(run_id)
         return {
             "all_merged": is_dag_complete(refreshed),
@@ -86,7 +85,6 @@ def build_run_graph(
         tasks = await store.list_tasks(run_id)
         gate_runs = await store.list_gate_runs(run_id)
 
-        # Pre-PR sync with latest base branch to prevent conflicting PRs
         wm = WorktreeManager(repo_path)
         try:
             synced, synced_sha = wm.sync_integration_branch(

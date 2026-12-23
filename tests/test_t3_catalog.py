@@ -84,20 +84,16 @@ def test_catalog_discovers_enabled_instances_and_chosen_models(tmp_path: Path) -
     )
     by_id = {prov.instance_id: prov for prov in catalog}
 
-    # Disabled providers are excluded; enabled instance order is preserved.
     assert list(by_id) == ["antigravity", "codex", "antigravity_2", "opencode"]
     assert "claudeAgent" not in by_id
 
-    # antigravity: modelOrder first, manifest current models appended, hidden filtered.
     assert by_id["antigravity"].display_name == "All models"
     assert [m.slug for m in by_id["antigravity"].models] == ["a-new", "a-old", "a-current"]
     assert by_id["antigravity"].models[0].label == "Antigravity New"
 
-    # codex: manifest current models when no preferences exist.
     assert by_id["codex"].display_name == "Goat"
     assert [m.slug for m in by_id["codex"].models] == ["c-one", "c-two"]
 
-    # opencode: dynamically fetched via CLI, favorite first, hidden models removed.
     assert [m.slug for m in by_id["opencode"].models] == ["m-fav", "m-other"]
 
 

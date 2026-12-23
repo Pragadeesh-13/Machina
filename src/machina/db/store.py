@@ -87,7 +87,6 @@ class MachinaStore:
             await conn.execute(schema_sql)
         await self.checkpointer().setup()
 
-    # ── Runs ────────────────────────────────────────────────────────────────
 
     async def create_run(self, run: RunRecord) -> RunRecord:
         sql = """
@@ -202,7 +201,6 @@ class MachinaStore:
             int(row["max_event_id"] or 0),
         )
 
-    # ── Stories ─────────────────────────────────────────────────────────────
 
     async def upsert_stories(self, run_id: str, stories: list[Story]) -> None:
         sql = """
@@ -242,7 +240,6 @@ class MachinaStore:
             for r in rows
         ]
 
-    # ── Tasks ───────────────────────────────────────────────────────────────
 
     async def create_tasks(self, run_id: str, tasks: list[TaskSpec]) -> list[TaskRecord]:
         sql = """
@@ -352,7 +349,6 @@ class MachinaStore:
             row = await cur.fetchone()
         return self._row_to_task(row) if row else None
 
-    # ── Gate Runs ───────────────────────────────────────────────────────────
 
     async def record_gate_run(self, gate: GateRunRecord) -> GateRunRecord:
         sql = """
@@ -405,7 +401,6 @@ class MachinaStore:
         runs = await self.list_gate_runs(run_id, task_id=task_id)
         return runs[0] if runs else None
 
-    # ── Events ──────────────────────────────────────────────────────────────
 
     async def append_event(
         self,
@@ -453,7 +448,6 @@ class MachinaStore:
             for r in rows
         ]
 
-    # ── Row mappers ─────────────────────────────────────────────────────────
 
     @staticmethod
     def _row_to_run(row: dict[str, Any]) -> RunRecord:

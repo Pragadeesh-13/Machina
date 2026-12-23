@@ -92,7 +92,6 @@ class MachinaEngine:
         except DAGValidationError as exc:
             raise ValueError(f"Invalid task DAG: {exc}") from exc
 
-        # Derive a concise human-readable feature/task title for the run
         derived_title = (title or "").strip()
         if not derived_title:
             first_line = next(
@@ -114,7 +113,6 @@ class MachinaEngine:
             profile=profile.value,
         )
 
-        # Persist on-disk artifacts outside worktrees
         r_dir = run_dir(repo_path, rid)
         h_dir = holdouts_dir(repo_path, rid)
         r_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +181,7 @@ class MachinaEngine:
             )
             upd_metrics["definition_of_ready"] = dor_items
             upd_metrics["definition_of_done"] = dod_items
+            upd_metrics.pop("planned_tasks", None)
             upd_metrics.pop("status_message", None)
             await self.store.update_run_metrics(rid, upd_metrics)
         await self.record_run_output(
@@ -345,6 +344,35 @@ class MachinaEngine:
             "max_retries": updated.max_retries,
         }
 
+    @staticmethod
+    def _append_status_turn(
+        metrics: dict[str, Any],
+        *,
+        agent: str,
+        task_id: str | None,
+        text: str,
+    ) -> None:
+        """Append a deduplicated live status turn to baseline metrics."""
+        turns = list(metrics.get("turns") or [])
+        last = turns[-1] if turns and isinstance(turns[-1], dict) else None
+        clean_task = task_id or ""
+        if not (
+            last is not None
+            and last.get("role") == "status"
+            and last.get("agent") == agent
+            and (last.get("task_id") or "") == clean_task
+            and last.get("text") == text
+        ):
+            turns.append(
+                {
+                    "role": "status",
+                    "agent": agent,
+                    "task_id": clean_task,
+                    "text": text,
+                }
+            )
+            metrics["turns"] = turns[-120:]
+
     async def update_task_status(
         self,
         run_id: str,
@@ -357,25 +385,10 @@ class MachinaEngine:
         run = await self.store.get_run(run_id)
         if run is not None:
             metrics = dict(run.baseline_metrics or {})
-            turns = list(metrics.get("turns") or [])
-            last = turns[-1] if turns and isinstance(turns[-1], dict) else None
-            if not (
-                last is not None
-                and last.get("role") == "status"
-                and last.get("agent") == "executor"
-                and last.get("task_id") == task_id
-                and last.get("text") == clean
-            ):
-                turns.append(
-                    {
-                        "role": "status",
-                        "agent": "executor",
-                        "task_id": task_id,
-                        "text": clean,
-                    }
-                )
-                metrics["turns"] = turns[-120:]
-                await self.store.update_run_metrics(run_id, metrics)
+            self._append_status_turn(
+                metrics, agent="executor", task_id=task_id, text=clean
+            )
+            await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(
             run_id,
             "task_status",
@@ -386,16 +399,35 @@ class MachinaEngine:
 
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
-        await self.update_task_status(run_id, task_id, "Checking quality & acceptance tests…")
+        task_before = await self.store.get_task(run_id, task_id)
+        attempts_before = task_before.attempts if task_before is not None else 0
+        max_retries = task_before.max_retries if task_before is not None else 3
+        attempt_num = attempts_before + 1
+        start_msg = (
+            "Checking quality & acceptance tests…"
+            if attempt_num <= 1
+            else f"Retrying quality & acceptance checks (attempt {attempt_num}/{max_retries})…"
+        )
+        await self.update_task_status(run_id, task_id, start_msg)
         graph = self._task_graph()
         config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
         state = await graph.ainvoke(Command(resume={"action": "verify"}), config=config)
         passed = bool(state.get("dod_passed"))
-        status_msg = (
-            "Verified — ready to merge"
-            if passed
-            else "Reviewing feedback & fixing issues…"
-        )
+        if passed:
+            status_msg = "Verified — ready to merge"
+        else:
+            attempts_now = int(state.get("attempts") or attempt_num)
+            max_now = int(state.get("max_retries") or max_retries)
+            if attempts_now < max_now:
+                status_msg = (
+                    f"Verification failed on attempt {attempts_now}/{max_now} — "
+                    "fixing issues & retrying…"
+                )
+            else:
+                status_msg = (
+                    f"Verification failed on attempt {attempts_now}/{max_now} — "
+                    "escalating for manual fix…"
+                )
         await self.update_task_status(run_id, task_id, status_msg)
         task = await self.store.get_task(run_id, task_id)
         return {
@@ -407,6 +439,75 @@ class MachinaEngine:
             "max_retries": task.max_retries if task else state.get("max_retries", 3),
             "scope_warnings": state.get("scope_warnings", []),
             "sanitized_trace": state.get("sanitized_trace", ""),
+        }
+
+    async def report_plan_task(
+        self,
+        run_id: str,
+        task_id: str,
+        title: str,
+        *,
+        description: str = "",
+        depends_on: list[str] | None = None,
+        allowed_files: list[str] | None = None,
+        message: str | None = None,
+    ) -> dict[str, Any]:
+        """Record one task drafted by the planner so the TUI shows tasks progressively."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        clean_id = " ".join(str(task_id or "").split())[:20]
+        clean_title = " ".join(str(title or "").split())[:200]
+        if not clean_id or not clean_title:
+            raise ValueError("task_id and title are required.")
+        item = {
+            "id": clean_id,
+            "title": clean_title,
+            "description": str(description or "").strip()[:4000],
+            "depends_on": [str(dep).strip() for dep in (depends_on or []) if str(dep).strip()],
+            "allowed_files": [
+                str(path).strip() for path in (allowed_files or []) if str(path).strip()
+            ],
+        }
+        metrics = dict(run.baseline_metrics or {})
+        planned = [
+            dict(existing)
+            for existing in (metrics.get("planned_tasks") or [])
+            if isinstance(existing, dict)
+        ]
+        existing_idx = next(
+            (i for i, existing in enumerate(planned) if existing.get("id") == clean_id),
+            None,
+        )
+        if existing_idx is None:
+            planned.append(item)
+        else:
+            planned[existing_idx] = item
+        metrics["planned_tasks"] = planned[-100:]
+        status_text = " ".join(
+            str(message or f"Drafted task {clean_id}: {clean_title}").splitlines()
+        ).strip()[:260]
+        if status_text:
+            metrics["status_message"] = status_text
+            self._append_status_turn(
+                metrics, agent="planner", task_id=None, text=status_text
+            )
+        await self.store.update_run_metrics(run_id, metrics)
+        await self.store.append_event(
+            run_id,
+            "plan_task_drafted",
+            {
+                "task_id": clean_id,
+                "title": clean_title,
+                "depends_on": item["depends_on"],
+                "allowed_files": item["allowed_files"],
+            },
+        )
+        return {
+            "run_id": run_id,
+            "task_id": clean_id,
+            "title": clean_title,
+            "planned_tasks": len(metrics["planned_tasks"]),
         }
 
     async def resume_escalated_task(
@@ -475,7 +576,6 @@ class MachinaEngine:
         wm = WorktreeManager(repo_path)
         wt_path = Path(task.worktree_path)
 
-        # Commit any unstaged worktree edits before merging
         wm.commit_all(wt_path, f"machina({run_id}): complete task {task_id}")
         await self.store.update_run_status(run_id, RunStatus.INTEGRATING)
         await self.update_task_status(run_id, task_id, "Merging into integration branch…")
@@ -483,7 +583,6 @@ class MachinaEngine:
             run_id, task_id, task.branch_name, run.integration_branch
         )
 
-        # Optional post-merge integration verification in Docker
         if run_integration_check:
             cfg = load_config(repo_path)
             int_branch, int_wt = wm.create_worktree(
@@ -511,7 +610,6 @@ class MachinaEngine:
             finally:
                 wm.remove_worktree(int_wt, branch_name=int_branch, delete_branch=True)
 
-        # Clean up task worktree and mark MERGED
         wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
         await self.store.update_task(
             run_id,
@@ -526,7 +624,6 @@ class MachinaEngine:
             task_id=task_id,
         )
 
-        # Advance parent run_graph to unlock downstream tasks or open PR if complete
         graph = self._run_graph()
         config = {"configurable": {"thread_id": run_thread_id(run_id)}}
         await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
@@ -629,6 +726,10 @@ class MachinaEngine:
         if run.integration_branch == "fast":
             metrics["mode"] = "fast"
         metrics["status_message"] = clean
+        if run.integration_branch != "fast":
+            self._append_status_turn(
+                metrics, agent="planner", task_id=None, text=clean
+            )
         await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(run_id, "fast_status", {"message": clean})
         return {"run_id": run_id, "status_message": clean}
@@ -654,10 +755,7 @@ class MachinaEngine:
         turns = list(metrics.get("turns") or [])
         clean_agent = (agent or "").strip().lower()
         if not clean_agent and role == "assistant":
-            if (model or "").strip().lower() == "planner":
-                clean_agent = "planner"
-            else:
-                clean_agent = "executor"
+            clean_agent = "planner" if (model or "").strip().lower() == "planner" else "executor"
         turns.append(
             {
                 "role": role,

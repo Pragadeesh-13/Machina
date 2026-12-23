@@ -52,9 +52,7 @@ def build_pr_title(run: RunRecord, stories: list[Story] | None = None) -> str:
     if run.title:
         candidates.append(run.title)
     if stories:
-        for story in stories:
-            if story.title:
-                candidates.append(story.title)
+        candidates.extend(story.title for story in stories if story.title)
 
     for raw in candidates:
         cleaned = " ".join(raw.strip().lstrip("#").strip().split())

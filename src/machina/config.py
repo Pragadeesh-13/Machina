@@ -110,7 +110,6 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
     repo_path = repo_path.resolve()
     base_branch = _detect_base_branch(repo_path)
 
-    # Python repository
     if (repo_path / "pyproject.toml").exists() or (repo_path / "requirements.txt").exists():
         return MachinaConfig(
             docker=DockerConfig(image="python:3.12-slim"),
@@ -122,7 +121,6 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
             defaults=DefaultsConfig(base_branch=base_branch),
         )
 
-    # Node / TypeScript repository
     if (repo_path / "package.json").exists():
         return MachinaConfig(
             docker=DockerConfig(image="node:20-slim"),
@@ -135,7 +133,6 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
             defaults=DefaultsConfig(base_branch=base_branch),
         )
 
-    # Go repository
     if (repo_path / "go.mod").exists():
         return MachinaConfig(
             docker=DockerConfig(image="golang:1.22"),
@@ -147,7 +144,6 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
             defaults=DefaultsConfig(base_branch=base_branch),
         )
 
-    # Rust repository
     if (repo_path / "Cargo.toml").exists():
         return MachinaConfig(
             docker=DockerConfig(image="rust:1.80-slim"),
@@ -159,7 +155,6 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
             defaults=DefaultsConfig(base_branch=base_branch),
         )
 
-    # Generic fallback
     return MachinaConfig(
         docker=DockerConfig(image="ubuntu:24.04"),
         gates=GateCommands(

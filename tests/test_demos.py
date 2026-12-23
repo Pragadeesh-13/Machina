@@ -68,7 +68,6 @@ def test_record_run_demos_bugfix_before_and_after_command(tmp_path: Path) -> Non
         integration_branch=integration,
         status=RunStatus.INTEGRATING,
     )
-    # Custom command reads app.py from the checked-out worktree and writes it to $MACHINA_DEMO_OUT
     py_exe = sys.executable
     cmd = (
         f'"{py_exe}" -c "import os, pathlib; '

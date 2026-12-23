@@ -72,7 +72,7 @@ def _find_tool(name: str) -> str | None:
                 return str(matches[0])
     fallbacks = [
         local_app / "Microsoft" / "WinGet" / "Links" / f"{name}.exe",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / name / f"{name}.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / name / f"{name}.exe",
         home / "scoop" / "shims" / f"{name}.exe",
         home / "go" / "bin" / f"{name}.exe",
         Path(r"C:\ProgramData\chocolatey\bin") / f"{name}.exe",
@@ -99,7 +99,6 @@ def resolve_recorder(
     if mode == "vhs":
         return "vhs" if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path) else None
 
-    # Auto-detect
     if demo_cfg.command:
         return "command"
     if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
@@ -189,7 +188,7 @@ def _record_via_vhs(
     env = os.environ.copy()
     tool_dirs = [
         str(Path(exe).parent)
-        for exe in (_find_vhs(), _find_tool("ffmpeg"), _find_tool("ttyd"))
+        for exe in (vhs_exe, _find_tool("ffmpeg"), _find_tool("ttyd"))
         if exe
     ]
     if tool_dirs:

@@ -163,9 +163,101 @@ async def test_verify_task_failed_status_messages(tmp_path: Path) -> None:
     assert seen_during_verify == ["Checking quality & acceptance tests…"]
     assert store.status_history == [
         "Checking quality & acceptance tests…",
-        "Reviewing feedback & fixing issues…",
+        "Verification failed on attempt 1/3 — fixing issues & retrying…",
     ]
-    assert store.task.status_message == "Reviewing feedback & fixing issues…"
+    assert store.task.status_message == (
+        "Verification failed on attempt 1/3 — fixing issues & retrying…"
+    )
+
+
+@pytest.mark.asyncio
+async def test_verify_task_retry_attempt_and_pass_status_messages(tmp_path: Path) -> None:
+    run, task = _make_run_and_task(tmp_path, status=TaskStatus.IN_PROGRESS)
+    task = task.model_copy(update={"attempts": 1, "max_retries": 3})
+    store = _FakeStore(run, task)
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+
+    seen_during_verify: list[str] = []
+
+    class _FakeTaskGraph:
+        async def ainvoke(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            seen_during_verify.append(store.task.status_message or "")
+            return {"dod_passed": True, "status": TaskStatus.VERIFIED.value, "attempts": 2}
+
+    with patch.object(engine, "_task_graph", return_value=_FakeTaskGraph()):
+        result = await engine.verify_task(run.id, task.id)
+
+    assert result["passed"] is True
+    assert seen_during_verify == ["Retrying quality & acceptance checks (attempt 2/3)…"]
+    assert store.status_history == [
+        "Retrying quality & acceptance checks (attempt 2/3)…",
+        "Verified — ready to merge",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_update_fast_status_appends_planner_updates_to_conversation(
+    tmp_path: Path,
+) -> None:
+    run, task = _make_run_and_task(tmp_path, status=TaskStatus.READY)
+    store = _FakeStore(run, task)
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+
+    await engine.update_fast_status(run.id, "Drafting user stories…")
+    await engine.update_fast_status(run.id, "Drafting user stories…")
+    await engine.update_fast_status(run.id, "Drafting acceptance criteria…")
+    turns = store.run.baseline_metrics.get("turns") or []
+    assert [(t["role"], t["agent"], t["text"]) for t in turns] == [
+        ("status", "planner", "Drafting user stories…"),
+        ("status", "planner", "Drafting acceptance criteria…"),
+    ]
+    assert store.run.baseline_metrics["status_message"] == "Drafting acceptance criteria…"
+
+    fast_run = run.model_copy(update={"integration_branch": "fast"})
+    fast_store = _FakeStore(fast_run, task)
+    fast_engine = MachinaEngine(fast_store)  # type: ignore[arg-type]
+    await fast_engine.update_fast_status(fast_run.id, "Editing sidebar")
+    assert list(fast_store.run.baseline_metrics.get("turns") or []) == []
+    assert fast_store.run.baseline_metrics["mode"] == "fast"
+
+
+@pytest.mark.asyncio
+async def test_report_plan_task_tracks_drafted_tasks_and_planner_update(
+    tmp_path: Path,
+) -> None:
+    run, task = _make_run_and_task(tmp_path, status=TaskStatus.READY)
+    run = run.model_copy(update={"status": RunStatus.PLANNING, "baseline_metrics": {}})
+    store = _FakeStore(run, task)
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+
+    first = await engine.report_plan_task(
+        run.id,
+        "T1",
+        "Create setup helper",
+        description="Implement helper",
+        depends_on=[],
+        allowed_files=["src/machina/setup.py"],
+        message="Planning T1: Create setup helper",
+    )
+    assert first["planned_tasks"] == 1
+    await engine.report_plan_task(
+        run.id,
+        "T2",
+        "Add tests",
+        depends_on=["T1"],
+        allowed_files=["tests/test_setup.py"],
+    )
+    metrics = store.run.baseline_metrics
+    planned = metrics["planned_tasks"]
+    assert [item["id"] for item in planned] == ["T1", "T2"]
+    assert planned[1]["depends_on"] == ["T1"]
+    assert planned[1]["allowed_files"] == ["tests/test_setup.py"]
+    turns = metrics["turns"]
+    assert [(t["agent"], t["text"]) for t in turns] == [
+        ("planner", "Planning T1: Create setup helper"),
+        ("planner", "Drafted task T2: Add tests"),
+    ]
+    assert any(ev[1] == "plan_task_drafted" for ev in store.events)
 
 
 @pytest.mark.asyncio

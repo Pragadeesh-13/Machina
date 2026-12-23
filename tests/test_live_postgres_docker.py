@@ -40,7 +40,6 @@ def _init_python_fixture_repo(repo_path: Path) -> None:
         "        self.assertEqual(add(2, 3), 5)\n",
         encoding="utf-8",
     )
-    # Use stdlib unittest inside python:3.12-slim so container runs with --network none!
     cfg = MachinaConfig(
         docker=DockerConfig(
             image="python:3.12-slim",
@@ -57,7 +56,6 @@ def _init_python_fixture_repo(repo_path: Path) -> None:
     )
     save_config(repo_path, cfg)
 
-    # Ensure .machina is gitignored inside the fixture repo
     (repo_path / ".gitignore").write_text(".machina/\n__pycache__/\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo_path, check=True)
     subprocess.run(["git", "commit", "-m", "initial fixture"], cwd=repo_path, check=True, capture_output=True)
@@ -94,7 +92,6 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
         await store.setup()
         engine = MachinaEngine(store)
 
-        # 1. Submit plan -> saved for manual review with nothing auto-running
         submitted = await engine.submit_plan(
             repo_path=tmp_path,
             profile=RunProfile.FEATURE,
@@ -140,18 +137,15 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
         assert submitted["status"] == "awaiting_approval"
         assert submitted["awaiting_approval"] is True
 
-        # 3. Confirm the reviewed plan -> unlocks T1 only (T2 depends on T1)
         approved = await engine.approve_run(run_id, approved=True)
         assert approved["status"] == "running"
         assert approved["ready_tasks"] == ["T1"]
 
-        # 4. Claim T1 -> worktree created
         brief_t1 = await engine.claim_task(run_id, "T1", claimed_by="e2e-test")
         wt1 = Path(brief_t1["worktree_path"])
         assert wt1.exists()
         assert not (wt1 / "test_ac_01.py").exists()  # holdout is NEVER in worktree
 
-        # First attempt: buggy implementation -> DoD fails inside Docker
         (wt1 / "mathlib.py").write_text(
             "def add(a: int, b: int) -> int:\n    return a + b\n\n"
             "def multiply(a: int, b: int) -> int:\n    return a + b\n",
@@ -162,7 +156,6 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
         assert fail_res["attempts"] == 1
         assert "/holdouts/test_ac_01.py" not in fail_res["sanitized_trace"]
 
-        # Second attempt: correct implementation + out-of-scope edit (warn-only!)
         (wt1 / "mathlib.py").write_text(
             "def add(a: int, b: int) -> int:\n    return a + b\n\n"
             "def multiply(a: int, b: int) -> int:\n    return a * b\n",
@@ -174,12 +167,10 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
         assert pass_res["status"] == TaskStatus.VERIFIED.value
         assert pass_res["scope_warnings"] == ["NOTES.txt"]
 
-        # 5. Merge T1 -> unlocks T2
         merge_t1 = await engine.merge_task(run_id, "T1")
         assert merge_t1["unlocked_tasks"] == ["T2"]
         assert not wt1.exists()
 
-        # 6. Claim, implement, verify, and merge T2 -> run completes!
         brief_t2 = await engine.claim_task(run_id, "T2", claimed_by="e2e-test")
         wt2 = Path(brief_t2["worktree_path"])
         (wt2 / "test_mathlib.py").write_text(

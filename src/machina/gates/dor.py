@@ -82,7 +82,6 @@ def evaluate_dor(
     baseline_metrics: dict[str, Any] = {}
     repo_path = repo_path.resolve()
 
-    # 1. DAG validation
     _emit_check(on_check, "start", "dag_validation")
     try:
         order = validate_dag(tasks)
@@ -120,7 +119,6 @@ def evaluate_dor(
             baseline_metrics,
         )
 
-    # 1b. Parallel task file-overlap check (prevents intra-run merge conflicts)
     _emit_check(on_check, "start", "parallel_file_overlap")
     overlaps = find_parallel_file_overlaps(tasks)
     if overlaps:
@@ -150,7 +148,6 @@ def evaluate_dor(
         checks.append(overlap_res)
         _emit_check(on_check, "done", "parallel_file_overlap", overlap_res)
 
-    # 2. Holdouts presence check
     _emit_check(on_check, "start", "holdouts_present")
     h_dir = holdouts_dir(repo_path, run_id)
     has_holdouts = h_dir.exists() and any(p.is_file() for p in h_dir.rglob("*"))
@@ -175,7 +172,6 @@ def evaluate_dor(
         checks.append(holdouts_res)
         _emit_check(on_check, "done", "holdouts_present", holdouts_res)
 
-    # 3. Docker baseline checks on an isolated ephemeral worktree at base_commit
     wm = worktree_manager or WorktreeManager(repo_path)
     runner = docker_runner or DockerRunner(config.docker)
 

@@ -36,7 +36,6 @@ def test_worktree_lifecycle_and_scope_warnings(tmp_path: Path) -> None:
     assert wt.exists()
     assert (wt / "app.py").exists()
 
-    # Edit an in-scope file and an out-of-scope file
     (wt / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
     (wt / "README.md").write_text("# Updated\n", encoding="utf-8")
 
@@ -108,7 +107,6 @@ def test_sync_integration_branch_merges_cleanly_and_detects_conflicts(tmp_path: 
     mgr.merge_task_branch("run-sync1", "T1", b1, integration)
     mgr.remove_worktree(wt1, branch_name=b1, delete_branch=True)
 
-    # Advance main on a non-conflicting file
     (tmp_path / "README.md").write_text("# Updated on main\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-m", "docs: update readme"], cwd=tmp_path, check=True, capture_output=True)
@@ -116,7 +114,6 @@ def test_sync_integration_branch_merges_cleanly_and_detects_conflicts(tmp_path: 
     merged, _ = mgr.sync_integration_branch("run-sync1", integration, "main", fetch=False)
     assert merged is True
 
-    # Now create a conflicting change on main and on integration
     b2, wt2 = mgr.create_worktree("run-sync1", "T2", integration)
     (wt2 / "app.py").write_text("def greet():\n    return 'from integration'\n", encoding="utf-8")
     mgr.commit_all(wt2, "feat: integration greet")

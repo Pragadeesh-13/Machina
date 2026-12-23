@@ -75,24 +75,17 @@ def test_validate_image_path_accepts_valid_variants(
     spaced.write_bytes(b"png")
     expected = spaced.resolve()
 
-    # Direct
     assert validate_image_path(str(spaced)) == expected
-    # Quoted
     assert validate_image_path(f'"{spaced}"') == expected
     assert validate_image_path(f"'{spaced}'") == expected
-    # Relative to base_dir
     assert validate_image_path("my photo (1).png", base_dir=tmp_path) == expected
-    # Backslash-escaped spaces and parens
     escaped = str(spaced).replace(" ", r"\ ").replace("(", r"\(").replace(")", r"\)")
     assert validate_image_path(escaped) == expected
-    # file:// URI
     uri = f"file://{quote(str(spaced))}"
     assert validate_image_path(uri) == expected
-    # Uppercase extension
     upper = tmp_path / "CAPS.JPG"
     upper.write_bytes(b"jpg")
     assert validate_image_path(str(upper)) == upper.resolve()
-    # Tilde-prefixed
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert validate_image_path("~/my photo (1).png") == expected
@@ -138,18 +131,15 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
     items = dedupe_attachments(items, spaced)
     assert items == [p1.resolve(), p2.resolve(), p3.resolve(), spaced.resolve()]
 
-    # Remove by 1-based index
     after_idx = remove_attachment(items, "2")
     assert after_idx == [p1.resolve(), p3.resolve(), spaced.resolve()]
 
-    # Remove by basename (with and without base_dir, including another base_dir)
     after_name = remove_attachment(items, "first.png")
     assert after_name == [p2.resolve(), p3.resolve(), spaced.resolve()]
     other_dir = tmp_path / "other"
     other_dir.mkdir()
     assert remove_attachment(items, "first.png", base_dir=other_dir) == after_name
 
-    # Remove by quoted basename and quoted absolute path
     assert remove_attachment(items, "'first.png'") == after_name
     assert remove_attachment(items, '"first.png"', base_dir=tmp_path) == after_name
     assert remove_attachment(items, f'"{p2}"') == [
@@ -158,7 +148,6 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
         spaced.resolve(),
     ]
 
-    # Remove by tilde-prefixed path
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert remove_attachment(items, "~/second.jpg") == [
@@ -167,13 +156,11 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
         spaced.resolve(),
     ]
 
-    # Remove by file:// URI and backslash-escaped path
     uri = f"file://{quote(str(spaced))}"
     assert remove_attachment(items, uri) == [p1.resolve(), p2.resolve(), p3.resolve()]
     escaped = str(spaced).replace(" ", r"\ ").replace("(", r"\(").replace(")", r"\)")
     assert remove_attachment(items, escaped) == [p1.resolve(), p2.resolve(), p3.resolve()]
 
-    # Remove by relative path with base_dir and by symlink
     assert remove_attachment(items, "third.webp", base_dir=tmp_path) == [
         p1.resolve(),
         p2.resolve(),
@@ -182,18 +169,15 @@ def test_dedupe_and_remove_attachments(tmp_path: Path, monkeypatch: pytest.Monke
     if symlink.exists():
         assert remove_attachment(items, str(symlink)) == [p2.resolve(), p3.resolve(), spaced.resolve()]
 
-    # Remove by resolved path
     after_path = remove_attachment(items, str(p3.resolve()))
     assert after_path == [p1.resolve(), p2.resolve(), spaced.resolve()]
 
-    # Clear all
     assert remove_attachment(items, None) == []
     assert remove_attachment(items, "") == []
     assert remove_attachment(items, "   ") == []
     assert remove_attachment(items, "all") == []
     assert remove_attachment(items, "CLEAR") == []
 
-    # Invalid selectors
     with pytest.raises(ValueError, match="out of range"):
         remove_attachment(items, "0")
     with pytest.raises(ValueError, match="out of range"):

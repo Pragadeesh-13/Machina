@@ -152,7 +152,7 @@ class InMemoryStore:
 
 
 @pytest.mark.asyncio
-async def test_fastmcp_registers_all_8_tools() -> None:
+async def test_fastmcp_registers_all_tools() -> None:
     tools = await mcp.list_tools()
     tool_names = {t.name for t in tools}
     expected = {
@@ -160,10 +160,17 @@ async def test_fastmcp_registers_all_8_tools() -> None:
         "machina_get_dor_status",
         "machina_status",
         "machina_claim_task",
+        "machina_report_status",
+        "machina_complete_fast_run",
+        "machina_fast_status",
+        "machina_plan_task",
+        "machina_log_output",
         "machina_verify_task",
         "machina_merge_task",
         "machina_get_trace",
         "machina_release_task",
+        "machina_get_planning_session",
+        "machina_publish_planning_doc",
     }
     assert expected.issubset(tool_names)
 
@@ -219,7 +226,6 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
     def _fake_which(name: str) -> str | None:
         return "/fake/t3" if name == "t3" else None
 
-    # 1. Fresh thread start with provider, model, and thought_level
     def _run_start(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append((list(cmd), dict(kwargs)))
         return subprocess.CompletedProcess(cmd, 0, stdout='{"threadId": "thr-new-1"}', stderr="")
@@ -255,7 +261,6 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
     assert calls[0][1]["input"] == "Line 1\nLine 2"
     assert calls[0][1]["encoding"] == "utf-8"
 
-    # 2. Reuse existing thread via `t3 thread send`
     calls.clear()
 
     def _run_reuse(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -291,7 +296,6 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
     assert calls[1][0] == ["/fake/t3", "thread", "send", "--json", "thr-new-1", "-"]
     assert calls[1][1]["input"] == "Add AC-5"
 
-    # 3. Stale/expired thread automatically falls back to `t3 thread start`
     calls.clear()
 
     def _run_stale(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -315,7 +319,6 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
     assert calls[0][0][:5] == ["/fake/t3", "thread", "configure", "thr-expired", "--provider"]
     assert calls[1][0][:4] == ["/fake/t3", "thread", "start", "--title"]
 
-    # 4. Missing t3 binary raises FileNotFoundError
     with pytest.raises(FileNotFoundError):
         dispatch_t3_prompt(
             repo_path=tmp_path,
@@ -398,7 +401,6 @@ def test_scan_repo_tree_prunes_ignored_directories(tmp_path: Path) -> None:
     (tmp_path / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "README.md").write_text("# hi\n", encoding="utf-8")
 
-    # Create large ignored directories that must be pruned during traversal
     for ignored in (".git", ".machina", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"):
         d = tmp_path / ignored / "deep"
         d.mkdir(parents=True)
@@ -415,4 +417,3 @@ def test_scan_repo_tree_prunes_ignored_directories(tmp_path: Path) -> None:
     )
     assert scan_repo_tree(tmp_path, max_files=1) == [files[0]]
     assert scan_repo_tree(tmp_path, max_files=0) == []
-

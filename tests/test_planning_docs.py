@@ -166,7 +166,6 @@ def test_planning_session_lifecycle_and_prompt(tmp_path: Path) -> None:
     assert "machina_publish_planning_doc" in initial_prompt
     assert "machina_get_planning_session" in initial_prompt
 
-    # Publish DoR v1
     s1 = publish_planning_doc(
         tmp_path,
         "plan-abc12345",
@@ -185,7 +184,6 @@ def test_planning_session_lifecycle_and_prompt(tmp_path: Path) -> None:
     assert s1.dor.source == "agent"
     assert s1.dor.change_notes == ["v1: Initial draft"]
 
-    # Submit feedback -> revising
     s_rev = submit_planning_feedback(tmp_path, "plan-abc12345", "  Include dead-letter queue  ")
     assert s_rev.status == "revising"
     assert s_rev.pending_feedback == "Include dead-letter queue"
@@ -193,7 +191,6 @@ def test_planning_session_lifecycle_and_prompt(tmp_path: Path) -> None:
     assert "Include dead-letter queue" in rev_prompt
     assert "dor" in rev_prompt
 
-    # Publish DoR v2 clears pending_feedback
     s2 = publish_planning_doc(
         tmp_path,
         "plan-abc12345",
@@ -211,7 +208,6 @@ def test_planning_session_lifecycle_and_prompt(tmp_path: Path) -> None:
     assert s2.dor.version == 2
     assert s2.dor.change_notes == ["v1: Initial draft", "v2: Added DLQ item"]
 
-    # Publish DoD v1
     s3 = publish_planning_doc(
         tmp_path,
         "plan-abc12345",
@@ -221,23 +217,19 @@ def test_planning_session_lifecycle_and_prompt(tmp_path: Path) -> None:
     )
     assert s3.dod is not None and s3.dod.version == 1
 
-    # Confirm DoR -> stage moves to dod
     s4 = confirm_planning_stage(tmp_path, "plan-abc12345")
     assert s4.stage == "dod"
     assert s4.dor is not None and s4.dor.confirmed is True
 
-    # Confirm DoD -> stage & status become confirmed
     s5 = confirm_planning_stage(tmp_path, "plan-abc12345")
     assert s5.stage == "confirmed"
     assert s5.status == "confirmed"
     assert s5.dod is not None and s5.dod.confirmed is True
 
-    # Save round-trip preserves t3_thread_id
     s5.t3_thread_id = "thread-xyz"
     save_planning_session(tmp_path, s5)
     assert load_planning_session(tmp_path, "plan-abc12345") == s5
 
-    # Missing session raises ValueError
     with pytest.raises(ValueError, match="Planning session not found"):
         publish_planning_doc(tmp_path, "plan-nope", "dor", items=["x"])
 

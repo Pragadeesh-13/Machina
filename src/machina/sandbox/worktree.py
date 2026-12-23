@@ -325,11 +325,11 @@ class WorktreeManager:
             return []
 
         changed = self.changed_files(worktree_path, base_ref)
-        warnings: list[str] = []
-        for path in changed:
-            if not any(_matches_scope(path, pattern) for pattern in allowed_files):
-                warnings.append(path)
-        return warnings
+        return [
+            path
+            for path in changed
+            if not any(_matches_scope(path, pattern) for pattern in allowed_files)
+        ]
 
     def commit_all(self, worktree_path: Path, message: str) -> bool:
         """Stage and commit all working tree changes in a worktree."""

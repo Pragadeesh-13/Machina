@@ -129,7 +129,6 @@ async def test_manual_plan_review_skips_auto_dor_until_confirm(tmp_path: Path) -
         definition_of_done=["test_greet.py passes inside Docker"],
     )
 
-    # Nothing auto-runs: no DoR gate, no Docker, plan lands awaiting user review.
     assert submitted["run_id"] == "r-review"
     assert submitted["status"] == "awaiting_approval"
     assert submitted["awaiting_approval"] is True
@@ -145,7 +144,6 @@ async def test_manual_plan_review_skips_auto_dor_until_confirm(tmp_path: Path) -
     assert "plan_ready_for_review" in event_types
     assert "dor_passed" not in event_types
 
-    # Revising before confirm still runs nothing and keeps the run awaiting review.
     await engine.submit_plan(
         repo_path=tmp_path,
         profile=RunProfile.FEATURE,
@@ -181,7 +179,6 @@ async def test_manual_plan_review_skips_auto_dor_until_confirm(tmp_path: Path) -
     run = await store.get_run("r-review")
     assert run is not None and run.status == "awaiting_approval"
 
-    # Confirm -> plan approved, Wave 0 READY, still no automated DoR gate.
     approved = await engine.approve_run("r-review", approved=True)
     assert approved["status"] == "running"
     assert approved["ready_tasks"] == ["T1"]
@@ -189,7 +186,6 @@ async def test_manual_plan_review_skips_auto_dor_until_confirm(tmp_path: Path) -
     event_types = [ev.event_type for ev in store.events.get("r-review", [])]
     assert "plan_approved" in event_types
 
-    # Executor can claim the READY task and read the planned contract & ACs.
     brief = await engine.claim_task("r-review", "T1")
     assert brief["contract"] == "greet(name) -> str"
     assert any(
@@ -197,7 +193,6 @@ async def test_manual_plan_review_skips_auto_dor_until_confirm(tmp_path: Path) -
         for ac in brief["acceptance_criteria"]
     )
 
-    # Planner-provided DoR/DoD definitions are stored and appended updates land in turns.
     run = await store.get_run("r-review")
     assert run is not None
     assert run.baseline_metrics.get("definition_of_ready") == [
@@ -244,12 +239,10 @@ async def test_human_escalation_and_manual_fix_resume(tmp_path: Path) -> None:
     brief = await engine.claim_task("r-esc", "T1")
     wt = Path(brief["worktree_path"])
 
-    # Attempt 1 fails -> max_retries=1 exhausted -> ESCALATED (LangGraph interrupt)
     res1 = await engine.verify_task("r-esc", "T1")
     assert res1["passed"] is False
     assert res1["status"] == TaskStatus.ESCALATED.value
 
-    # Human fixes the file manually in the worktree and resumes with action="manual_fix"
     (wt / "app.py").write_text("def multiply(a, b):\n    return a * b\n", encoding="utf-8")
     resumed = await engine.resume_escalated_task("r-esc", "T1", action="manual_fix")
     assert resumed["dod_passed"] is True
@@ -278,7 +271,6 @@ async def test_autonomous_worker_recovers_on_retry_and_completes_sprint(tmp_path
     )
     await engine.approve_run("r-auto", approved=True)
 
-    # Mock LLM: attempt 1 returns buggy code, attempt 2 sees trace and returns correct code!
     responses = iter(
         [
             json.dumps(

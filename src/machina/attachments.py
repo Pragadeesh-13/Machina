@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -37,7 +38,19 @@ def normalize_image_path(raw: str, *, base_dir: Path | None = None) -> str:
         s = s[1:-1]
     if s.startswith("file://"):
         parsed = urlparse(s)
-        s = unquote(parsed.path)
+        raw_uri_path = unquote(parsed.path)
+        raw_netloc = unquote(parsed.netloc)
+        if raw_netloc and raw_netloc.lower() != "localhost":
+            if not raw_uri_path:
+                s = raw_netloc
+            elif len(raw_netloc) == 2 and raw_netloc[1] == ":":
+                s = f"{raw_netloc}{raw_uri_path}"
+            else:
+                s = f"//{raw_netloc}{raw_uri_path}"
+        else:
+            s = raw_uri_path
+        if os.name == "nt" and len(s) >= 3 and s[0] == "/" and s[2] == ":":
+            s = s[1:]
     for escaped, unescaped in _ESCAPED_DELIMITERS:
         s = s.replace(escaped, unescaped)
     if not s:

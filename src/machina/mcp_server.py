@@ -7,6 +7,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from machina.config import run_dir
 from machina.db.store import MachinaStore
 from machina.engine import MachinaEngine
 from machina.models import AcceptanceCriterion, GateType, RunProfile, Story, TaskSpec
@@ -31,9 +32,17 @@ async def machina_submit_plan(
     contract: str,
     tasks: list[dict[str, Any]],
     holdouts: dict[str, str],
+    definition_of_ready: list[str] | None = None,
+    definition_of_done: list[str] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Create a Machina run, persist artifacts & hidden holdouts outside worktrees, and run DoR."""
+    """Create a Machina run, persist artifacts & hidden holdouts, and present the plan (stories, ACs, request-specific DoR/DoD, tasks) for user review without running any automated checks.
+
+    `definition_of_ready` and `definition_of_done` must be tailored to this request
+    (reference the actual stories, AC IDs, files, behaviors, and verification steps) —
+    not a generic boilerplate checklist. Split work into as many DAG tasks as the
+    request needs (multiple tasks when it spans areas/verification), not a single catch-all.
+    """
     parsed_profile = RunProfile(profile)
     parsed_stories = [
         Story(
@@ -60,7 +69,8 @@ async def machina_submit_plan(
             tasks=parsed_tasks,
             holdouts=holdouts,
             run_id=run_id,
-            run_dor=True,
+            definition_of_ready=definition_of_ready,
+            definition_of_done=definition_of_done,
         )
 
     return await _with_engine(_run)
@@ -68,7 +78,7 @@ async def machina_submit_plan(
 
 @mcp.tool()
 async def machina_get_dor_status(run_id: str) -> dict[str, Any]:
-    """Return automated Definition of Ready (DoR) results and whether human approval is pending."""
+    """Return plan-review status, whether confirmation is pending, and any on-demand DoR gate results."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         run = await engine.store.get_run(run_id)
@@ -90,15 +100,22 @@ async def machina_get_dor_status(run_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def machina_status(run_id: str) -> dict[str, Any]:
-    """Return Task DAG state, unlocked READY tasks, and overall run progress."""
+    """Return run state, the confirmed plan docs (stories/ACs/contract), Task DAG, and READY tasks."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         run = await engine.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
         tasks = await engine.store.list_tasks(run_id)
+        stories = await engine.store.list_stories(run_id)
+        contract_text = ""
+        contract_path = run_dir(Path(run.repo_path), run_id) / "contract.md"
+        if contract_path.exists():
+            contract_text = contract_path.read_text(encoding="utf-8")
         return {
             "run": run.model_dump(mode="json"),
+            "stories": [s.model_dump(mode="json") for s in stories],
+            "contract": contract_text,
             "ready_tasks": [t.id for t in tasks if t.status.value == "ready"],
             "tasks": [t.model_dump(mode="json") for t in tasks],
         }
@@ -134,10 +151,67 @@ async def machina_report_status(
     task_id: str,
     message: str,
 ) -> dict[str, Any]:
-    """Stream a concise one-line status update for the active task to the Machina TUI."""
+    """Stream a concise milestone update for the active task (shown in Machina Activity and appended directly to Conversation, e.g. verifying each Acceptance Criterion, story completion, DoD checks, and merge)."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         return await engine.update_task_status(run_id, task_id, message)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_complete_fast_run(
+    run_id: str,
+    summary: str,
+    status: str = "completed",
+    files_changed: list[str] | None = None,
+    pr_url: str | None = None,
+) -> dict[str, Any]:
+    """Mark a Fast Mode burst completed (or failed/aborted) and send its summary to Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.complete_fast_run(
+            run_id,
+            summary,
+            status=status,
+            files_changed=files_changed,
+            pr_url=pr_url,
+        )
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_fast_status(run_id: str, message: str) -> dict[str, Any]:
+    """Stream a concise live status message for an ongoing Fast Mode burst to Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.update_fast_status(run_id, message)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_log_output(
+    run_id: str,
+    summary: str,
+    task_id: str | None = None,
+    files_changed: list[str] | None = None,
+    model: str | None = None,
+    agent: str | None = None,
+) -> dict[str, Any]:
+    """Append a model output summary to a run's Conversation log in Machina TUI."""
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.record_run_output(
+            run_id,
+            summary,
+            role="assistant",
+            task_id=task_id,
+            files_changed=files_changed,
+            model=model,
+            agent=agent,
+        )
 
     return await _with_engine(_run)
 

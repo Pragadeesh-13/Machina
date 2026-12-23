@@ -51,7 +51,45 @@ def planned_demo_stages(profile: RunProfile, run: RunRecord) -> list[tuple[Liter
     return [("after", run.integration_branch, "Feature Demo")]
 
 
-def resolve_recorder(worktree_path: Path, demo_cfg: DemoConfig) -> str | None:
+def _find_tool(name: str) -> str | None:
+    """Locate a CLI tool even when the parent environment PATH is minimal (e.g. T3 MCP)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+    winget_globs = {
+        "vhs": ("charmbracelet.vhs*", "vhs.exe"),
+        "ffmpeg": ("Gyan.FFmpeg*", "ffmpeg.exe"),
+        "ttyd": ("tsl0922.ttyd*", "ttyd.exe"),
+    }
+    if name in winget_globs:
+        pattern, exe_name = winget_globs[name]
+        roots = local_app / "Microsoft" / "WinGet" / "Packages"
+        if roots.exists():
+            matches = sorted(roots.glob(f"{pattern}/**/{exe_name}"), reverse=True)
+            if matches:
+                return str(matches[0])
+    fallbacks = [
+        local_app / "Microsoft" / "WinGet" / "Links" / f"{name}.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / name / f"{name}.exe",
+        home / "scoop" / "shims" / f"{name}.exe",
+        home / "go" / "bin" / f"{name}.exe",
+        Path(r"C:\ProgramData\chocolatey\bin") / f"{name}.exe",
+    ]
+    for candidate in fallbacks:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def _find_vhs() -> str | None:
+    return _find_tool("vhs")
+
+
+def resolve_recorder(
+    worktree_path: Path, demo_cfg: DemoConfig, repo_path: Path | None = None
+) -> str | None:
     """Choose the best available recorder for `worktree_path` based on `demo_cfg`."""
     mode = demo_cfg.mode
     if mode == "command":
@@ -59,14 +97,14 @@ def resolve_recorder(worktree_path: Path, demo_cfg: DemoConfig) -> str | None:
     if mode == "playwright":
         return "playwright" if _has_playwright() else None
     if mode == "vhs":
-        return "vhs" if shutil.which("vhs") and _find_tape(worktree_path, demo_cfg) else None
+        return "vhs" if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path) else None
 
     # Auto-detect
     if demo_cfg.command:
         return "command"
     if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
         return "playwright"
-    if shutil.which("vhs") and _find_tape(worktree_path, demo_cfg):
+    if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path):
         return "vhs"
     return None
 
@@ -75,12 +113,23 @@ def _has_playwright() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
-def _find_tape(worktree_path: Path, demo_cfg: DemoConfig) -> Path | None:
-    if demo_cfg.tape:
-        candidate = (worktree_path / demo_cfg.tape).resolve()
-        return candidate if candidate.exists() else None
-    default_tape = worktree_path / ".machina" / "demo.tape"
-    return default_tape if default_tape.exists() else None
+def _find_tape(
+    worktree_path: Path, demo_cfg: DemoConfig, repo_path: Path | None = None
+) -> Path | None:
+    """Find the VHS tape in the worktree OR the local repo (`.machina/` is gitignored)."""
+    roots = [worktree_path]
+    if repo_path is not None and repo_path.resolve() != worktree_path.resolve():
+        roots.append(repo_path)
+    for root in roots:
+        if demo_cfg.tape:
+            candidate = (root / demo_cfg.tape).resolve()
+            if candidate.exists():
+                return candidate
+        else:
+            default_tape = root / ".machina" / "demo.tape"
+            if default_tape.exists():
+                return default_tape
+    return None
 
 
 def _record_via_command(
@@ -129,18 +178,36 @@ def _record_via_vhs(
     worktree_path: Path,
     out_path: Path,
     demo_cfg: DemoConfig,
+    repo_path: Path | None = None,
 ) -> tuple[Path | None, str]:
-    tape = _find_tape(worktree_path, demo_cfg)
+    tape = _find_tape(worktree_path, demo_cfg, repo_path)
     if tape is None:
         return None, "No VHS tape file found (.machina/demo.tape)."
-    proc = subprocess.run(
-        ["vhs", str(tape), "-o", str(out_path)],
-        cwd=worktree_path,
-        capture_output=True,
-        text=True,
-        timeout=demo_cfg.timeout_seconds,
-        check=False,
-    )
+    vhs_exe = _find_vhs()
+    if not vhs_exe:
+        return None, "VHS executable not found."
+    env = os.environ.copy()
+    tool_dirs = [
+        str(Path(exe).parent)
+        for exe in (_find_vhs(), _find_tool("ffmpeg"), _find_tool("ttyd"))
+        if exe
+    ]
+    if tool_dirs:
+        env["PATH"] = os.pathsep.join([*tool_dirs, env.get("PATH", "")])
+    try:
+        proc = subprocess.run(
+            [vhs_exe, str(tape), "-o", str(out_path)],
+            cwd=worktree_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=demo_cfg.timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"VHS timed out after {demo_cfg.timeout_seconds}s."
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
         return None, f"VHS exited {proc.returncode}: {err[:300]}"
@@ -366,7 +433,7 @@ def record_run_demos(
     for stage, git_ref, heading in planned_demo_stages(run.profile, run):
         wt_path = wm.create_detached_worktree(run.id, f"_demo_{stage}", git_ref)
         try:
-            recorder = resolve_recorder(wt_path, config.demo)
+            recorder = resolve_recorder(wt_path, config.demo, repo_path)
             if recorder is None:
                 artifacts.append(
                     DemoArtifact(
@@ -399,6 +466,7 @@ def record_run_demos(
                         worktree_path=wt_path,
                         out_path=out_path,
                         demo_cfg=config.demo,
+                        repo_path=repo_path,
                     )
                 elif recorder == "playwright":
                     recorded, err = _record_via_playwright(

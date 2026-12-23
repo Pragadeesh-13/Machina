@@ -47,6 +47,12 @@ class _FakeStore:
         self.run = self.run.model_copy(update={"status": status})
         return self.run
 
+    async def update_run_metrics(
+        self, run_id: str, metrics: dict[str, object]
+    ) -> RunRecord:
+        self.run = self.run.model_copy(update={"baseline_metrics": dict(metrics)})
+        return self.run
+
     async def update_task(self, run_id: str, task_id: str, **kwargs: object) -> TaskRecord:
         if "status_message" in kwargs and kwargs["status_message"] is not None:
             self.status_history.append(str(kwargs["status_message"]))
@@ -196,10 +202,10 @@ async def test_merge_task_sets_completed_and_merged_status_message(tmp_path: Pat
     assert seen_during_merge == [(RunStatus.INTEGRATING, "Merging into integration branch…")]
     assert store.run_status_history == [RunStatus.INTEGRATING]
     assert store.task.status == TaskStatus.MERGED
-    assert store.task.status_message == "Completed & merged"
+    assert store.task.status_message == "Verified & ready for PR"
     assert store.status_history == [
         "Merging into integration branch…",
-        "Completed & merged",
+        "Verified & ready for PR",
     ]
 
 

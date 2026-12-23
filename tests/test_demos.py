@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from machina.config import DemoConfig, MachinaConfig
 from machina.demos import DemoArtifact, planned_demo_stages, record_run_demos
 from machina.models import RunProfile, RunRecord, RunStatus
@@ -83,6 +85,30 @@ def test_record_run_demos_bugfix_before_and_after_command(tmp_path: Path) -> Non
     assert demos[1].stage == "after"
     assert demos[0].local_path and Path(demos[0].local_path).read_text().startswith("before:STATE = 'buggy'")
     assert demos[1].local_path and Path(demos[1].local_path).read_text().startswith("after:STATE = 'fixed'")
+
+
+def test_vhs_recorder_falls_back_to_repo_tape_and_finds_winget_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from machina import demos
+    from machina.config import DemoConfig
+
+    repo = tmp_path / "repo"
+    worktree = tmp_path / "worktree"
+    (repo / ".machina").mkdir(parents=True)
+    (repo / ".machina" / "demo.tape").write_text("Set Shell powershell\n", encoding="utf-8")
+    worktree.mkdir()
+    cfg = DemoConfig(enabled=True, mode="auto", upload_strategy="none")
+
+    fake_vhs = tmp_path / "vhs.exe"
+    fake_vhs.write_text("", encoding="utf-8")
+    monkeypatch.setattr(demos, "_find_vhs", lambda: str(fake_vhs))
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "vhs" else f"/bin/{name}")
+
+    assert demos._find_tape(worktree, cfg, repo) == (repo / ".machina" / "demo.tape").resolve()
+    assert demos.resolve_recorder(worktree, cfg, repo) == "vhs"
 
 
 def test_render_report_embeds_video_walkthrough_urls() -> None:

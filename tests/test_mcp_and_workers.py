@@ -274,16 +274,29 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
         run_fn=_run_reuse,
     )
     assert res_reuse == T3DispatchResult(thread_id="thr-new-1", reused=True, fell_back=False)
-    assert len(calls) == 1
-    assert calls[0][0] == ["/fake/t3", "thread", "send", "--json", "thr-new-1", "-"]
-    assert calls[0][1]["input"] == "Add AC-5"
+    assert len(calls) == 2
+    assert calls[0][0] == [
+        "/fake/t3",
+        "thread",
+        "configure",
+        "thr-new-1",
+        "--provider",
+        "antigravity",
+        "--model",
+        "gemini-4-neon",
+        "--option",
+        "thought_level=low",
+        "--json",
+    ]
+    assert calls[1][0] == ["/fake/t3", "thread", "send", "--json", "thr-new-1", "-"]
+    assert calls[1][1]["input"] == "Add AC-5"
 
     # 3. Stale/expired thread automatically falls back to `t3 thread start`
     calls.clear()
 
     def _run_stale(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append((list(cmd), dict(kwargs)))
-        if cmd[1:3] == ["thread", "send"]:
+        if cmd[1:3] in (["thread", "configure"], ["thread", "send"]):
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="thread not found")
         return subprocess.CompletedProcess(cmd, 0, stdout='{"threadId": "thr-fallback-2"}', stderr="")
 
@@ -299,7 +312,7 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
     )
     assert res_fb == T3DispatchResult(thread_id="thr-fallback-2", reused=False, fell_back=True)
     assert len(calls) == 2
-    assert calls[0][0] == ["/fake/t3", "thread", "send", "--json", "thr-expired", "-"]
+    assert calls[0][0][:5] == ["/fake/t3", "thread", "configure", "thr-expired", "--provider"]
     assert calls[1][0][:4] == ["/fake/t3", "thread", "start", "--title"]
 
     # 4. Missing t3 binary raises FileNotFoundError
@@ -311,6 +324,73 @@ def test_dispatch_t3_prompt_start_reuse_and_stale_fallback(tmp_path: Path) -> No
             which_fn=lambda _: None,
             run_fn=_run_start,
         )
+
+
+def test_dispatch_t3_prompt_uses_dynamic_thinking_option_id(tmp_path: Path) -> None:
+    import subprocess
+
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"threadId": "thr-open"}', stderr="")
+
+    res = dispatch_t3_prompt(
+        repo_path=tmp_path,
+        title="OpenCode reasoning",
+        prompt_text="build",
+        provider="opencode",
+        model="opencode-go/deepseek-v4.1-flash",
+        thought_option_id="variant",
+        thought_level="t3:default",
+        which_fn=lambda name: "/fake/t3" if name == "t3" else None,
+        run_fn=_fake_run,
+    )
+    assert res.thread_id == "thr-open"
+    cmd = calls[0][0]
+    option_idx = cmd.index("--option")
+    assert cmd[option_idx + 1] == "variant=t3:default"
+
+
+def test_dispatch_t3_prompt_retries_without_rejected_thinking_option(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(list(cmd))
+        if "--option" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr=(
+                    "Model x on provider opencode rejected options: "
+                    "Unknown option thought_level; supported options: variant."
+                ),
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout='{"threadId": "thr-retry"}', stderr=""
+        )
+
+    res = dispatch_t3_prompt(
+        repo_path=tmp_path,
+        title="Fallback option",
+        prompt_text="build",
+        provider="opencode",
+        model="opencode-go/deepseek-v4.1-flash",
+        thought_option_id="thought_level",
+        thought_level="medium",
+        which_fn=lambda name: "/fake/t3" if name == "t3" else None,
+        run_fn=_fake_run,
+    )
+    assert res.thread_id == "thr-retry"
+    assert len(calls) == 2
+    assert "--option" in calls[0]
+    assert "--option" not in calls[1]
 
 
 def test_scan_repo_tree_prunes_ignored_directories(tmp_path: Path) -> None:

@@ -8,6 +8,7 @@ description: Thin T3 Code playbook for running Machina's deterministic Agile Sof
 Machina enforces deterministic software-engineering gates in code (LangGraph + PostgreSQL + isolated Git worktrees + Docker-only holdout verification). Follow this two-session protocol to preserve **No Self-Grading**:
 
 ## 1. Planner Session (Authoring Stories, DAG & Hidden Holdouts)
+0. When child subagents are available, use planning fan-out / fan-in under the same plan thread: lead defines the high-level story list + AC-ID boundaries, then child subagents draft per-story ACs, contract sections, DoR/DoD items, and (after ACs are finalized) hidden holdouts per AC batch; each streams progress with `machina_fast_status(run_id, message, worker="<label>")`; lead fans in and reconciles all results before one `machina_submit_plan`. Fall back to sequential if subagents are unavailable.
 1. Inspect the target repository structure, conventions, and existing tests.
 2. Draft:
    - **User Stories** (`As a <role>, I want <X>, so that <Y>`)

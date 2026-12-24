@@ -182,11 +182,11 @@ async def machina_complete_fast_run(
 
 
 @mcp.tool()
-async def machina_fast_status(run_id: str, message: str) -> dict[str, Any]:
-    """Stream a concise live status update for an active planning run or Fast Mode burst to the Machina TUI (appended to Conversation during planning)."""
+async def machina_fast_status(run_id: str, message: str, worker: str = "") -> dict[str, Any]:
+    """Stream a concise live status update for an active planning run or Fast Mode burst (shown in Machina Activity and appended to Conversation). Optional `worker` labels a parallel planning subagent so per-subagent progress stays separate."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
-        return await engine.update_fast_status(run_id, message)
+        return await engine.update_fast_status(run_id, message, worker=worker)
 
     return await _with_engine(_run)
 

@@ -73,6 +73,108 @@ def _parse_json_object(raw: str) -> dict[str, Any]:
     return {}
 
 
+def _extract_tool_json(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract a JSON object from an MCP `tools/call` response payload."""
+    res = payload.get("result")
+    if not isinstance(res, dict):
+        return {}
+    structured = res.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    content = res.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                parsed = _parse_json_object(text)
+                if parsed:
+                    return parsed
+    return {}
+
+
+def _discover_descendant_threads(
+    requester: Callable[..., tuple[int, dict[str, str], str]],
+    mcp_url: str,
+    session_headers: dict[str, str],
+    root_ids: list[str],
+    *,
+    start_rpc_id: int,
+    timeout: float,
+) -> tuple[list[tuple[str, str]], int]:
+    """Find active child/subagent threads under `root_ids` (deepest descendants first)."""
+    rpc_id = start_rpc_id
+    all_threads: list[dict[str, Any]] = []
+    cursor: int | None = None
+    for _ in range(5):
+        args: dict[str, Any] = {
+            "allProjects": True,
+            "includeSubagents": True,
+            "statuses": ["preparing", "queued", "starting", "running", "waiting"],
+            "limit": 100,
+        }
+        if cursor is not None:
+            args["cursor"] = cursor
+        try:
+            status, _, body = requester(
+                "POST",
+                mcp_url,
+                dict(session_headers),
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "tools/call",
+                    "params": {"name": "t3_thread_list", "arguments": args},
+                },
+                timeout=timeout,
+            )
+        except Exception:  # noqa: BLE001
+            break
+        rpc_id += 1
+        if status >= 400:
+            break
+        parsed = _extract_tool_json(_parse_json_object(body))
+        threads = parsed.get("threads")
+        if not isinstance(threads, list) or not threads:
+            break
+        all_threads.extend(t for t in threads if isinstance(t, dict))
+        next_cursor = parsed.get("nextCursor")
+        if isinstance(next_cursor, int) and next_cursor > 0:
+            cursor = next_cursor
+        else:
+            break
+
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for thread in all_threads:
+        parent_id = str(thread.get("parentThreadId") or "").strip()
+        tid = str(thread.get("threadId") or thread.get("id") or "").strip()
+        if parent_id and tid:
+            children_by_parent.setdefault(parent_id, []).append(thread)
+
+    seen: set[str] = set(root_ids)
+    queue: list[str] = list(root_ids)
+    descendants: list[tuple[str, str]] = []
+    while queue:
+        parent = queue.pop(0)
+        for child in children_by_parent.get(parent, ()):
+            cid = str(child.get("threadId") or child.get("id") or "").strip()
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            task_id = str(
+                child.get("taskId")
+                or child.get("delegatedTaskId")
+                or ""
+            ).strip()
+            descendants.append((cid, task_id))
+            queue.append(cid)
+
+    # Stop deepest subagents before their parent subagents / top-level threads.
+    descendants.reverse()
+    return descendants, rpc_id
+
+
 def interrupt_t3_threads(
     thread_ids: Iterable[str],
     *,
@@ -82,7 +184,7 @@ def interrupt_t3_threads(
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     request_fn: Callable[..., tuple[int, dict[str, str], str]] | None = None,
 ) -> dict[str, bool]:
-    """Interrupt each T3 Code thread immediately; returns `{thread_id: interrupted}`."""
+    """Interrupt each T3 Code thread and any active child subagents immediately."""
     ids: list[str] = []
     for raw in thread_ids:
         tid = str(raw or "").strip()
@@ -173,32 +275,65 @@ def interrupt_t3_threads(
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 timeout=timeout,
             )
-        for idx, tid in enumerate(ids, start=2):
+
+        descendants, rpc_id = _discover_descendant_threads(
+            requester,
+            mcp_url,
+            session_headers,
+            ids,
+            start_rpc_id=2,
+            timeout=timeout,
+        )
+
+        def _call_tool(name: str, arguments: dict[str, Any]) -> bool:
+            nonlocal rpc_id
+            req_id = rpc_id
+            rpc_id += 1
             try:
-                status, _, body = requester(
+                resp_status, _, body = requester(
                     "POST",
                     mcp_url,
                     dict(session_headers),
                     {
                         "jsonrpc": "2.0",
-                        "id": idx,
+                        "id": req_id,
                         "method": "tools/call",
-                        "params": {
-                            "name": "t3_thread_interrupt",
-                            "arguments": {"threadId": tid, "reason": reason},
-                        },
+                        "params": {"name": name, "arguments": arguments},
                     },
                     timeout=timeout,
                 )
-            except Exception:  # noqa: BLE001, S112
-                continue
+            except Exception:  # noqa: BLE001
+                return False
             payload = _parse_json_object(body)
             is_error = bool(
-                status >= 400
+                resp_status >= 400
                 or payload.get("error")
-                or (isinstance(payload.get("result"), dict) and payload["result"].get("isError"))
+                or (
+                    isinstance(payload.get("result"), dict)
+                    and payload["result"].get("isError")
+                )
             )
-            result[tid] = not is_error
+            return not is_error
+
+        # Stop active subagents/delegates first so they cannot wake the parent thread.
+        for child_tid, task_id in descendants:
+            stopped = False
+            if task_id:
+                stopped = _call_tool(
+                    "task_cancel", {"taskId": task_id, "reason": reason}
+                )
+            if not stopped:
+                stopped = _call_tool(
+                    "t3_thread_interrupt",
+                    {"threadId": child_tid, "reason": reason, "stop": True},
+                )
+            result[child_tid] = stopped
+
+        for tid in ids:
+            result[tid] = _call_tool(
+                "t3_thread_interrupt",
+                {"threadId": tid, "reason": reason, "stop": True},
+            )
     except Exception:  # noqa: BLE001, S110
         pass
     finally:

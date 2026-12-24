@@ -375,3 +375,27 @@ async def test_update_task_status_empty_task_id_records_parent_wave_update(tmp_p
     assert turns[-1]["text"].startswith("Wave 0: starting parallel subagents")
     assert store.task.status_message == ""
 
+@pytest.mark.asyncio
+async def test_update_fast_status_worker_tracks_planning_subagents(tmp_path: Path) -> None:
+    run, task = _make_run_and_task(tmp_path, status=TaskStatus.READY)
+    run = run.model_copy(update={"status": RunStatus.PLANNING})
+    store = _FakeStore(run, task)
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+
+    await engine.update_fast_status(
+        run.id, "Drafting story + ACs…", worker="story S1"
+    )
+    await engine.update_fast_status(
+        run.id, "Drafting interface contract…", worker="contract"
+    )
+    metrics = store.run.baseline_metrics
+    assert metrics["planning_workers"] == {
+        "story S1": "Drafting story + ACs…",
+        "contract": "Drafting interface contract…",
+    }
+    assert metrics["status_message"] == "[contract] Drafting interface contract…"
+    turns = metrics.get("turns") or []
+    assert turns[-1]["role"] == "status"
+    assert turns[-1]["agent"] == "planner"
+    assert turns[-1]["text"] == "[contract] Drafting interface contract…"
+

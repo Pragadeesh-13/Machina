@@ -410,6 +410,10 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Pat
         assert "machina_submit_plan" in launched[0][2]
         assert "Prefer WIDE PARALLEL WAVES" in launched[0][2]
         assert "Maximize independent READY tasks in Wave 0" in launched[0][2]
+        assert "PLANNING FAN-OUT / FAN-IN" in launched[0][2]
+        assert "FAN OUT independent planning jobs" in launched[0][2]
+        assert "FAN IN: reconcile all child outputs" in launched[0][2]
+        assert 'worker="<label>"' in launched[0][2]
         assert app._t3_plan_thread_id == "thread-plan-123"
 
         store.runs["run-b"].status = RunStatus.RUNNING
@@ -4733,4 +4737,227 @@ async def test_tui_exec_prompt_parallel_subagents_and_activity_progress(tmp_path
         assert "Claimed T1" in convo and "Claimed T2" in convo
         assert "AC-1 verified: parser handles input" in convo
         assert convo.count("Executor") == 1
+
+@pytest.mark.asyncio
+async def test_tui_planning_subagent_progress_in_activity_and_conversation(tmp_path: Path) -> None:
+    """Worker-labelled planner updates render per-subagent progress in Activity and Conversation."""
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-plan-fan",
+        title="Fan-out planning",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="pending",
+        status=RunStatus.PLANNING,
+        baseline_metrics={
+            "plan_thread_id": "thread-plan-1",
+            "status_message": "[holdouts AC-1..AC-2] Writing hidden tests…",
+            "planning_workers": {
+                "story S1": "Drafting story + ACs…",
+                "contract": "Drafting interface contract…",
+                "holdouts AC-1..AC-2": "Writing hidden tests…",
+            },
+            "turns": [
+                {"role": "user", "text": "Plan this feature"},
+                {
+                    "role": "status",
+                    "agent": "planner",
+                    "text": "[lead] FAN OUT: story S1, contract, holdouts",
+                },
+                {
+                    "role": "status",
+                    "agent": "planner",
+                    "text": "[story S1] Drafting story + ACs…",
+                },
+                {
+                    "role": "status",
+                    "agent": "planner",
+                    "text": "[holdouts AC-1..AC-2] Writing hidden tests…",
+                },
+            ],
+        },
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_tasks = []
+    app.active_events = []
+    console = Console(width=140, record=True)
+    console.print(app._build_overview_tab(run))
+    activity = console.export_text()
+    assert "3 planning subagents active" in activity
+    assert "[story S1]" in activity
+    assert "Drafting story + ACs…" in activity
+    assert "[contract]" in activity
+    assert "Drafting interface contract…" in activity
+    assert "[holdouts AC-1..AC-2]" in activity
+    assert "Writing hidden tests…" in activity
+
+    convo_console = Console(width=140, record=True)
+    for block in app._build_conversation_blocks(run):
+        convo_console.print(block)
+    convo = convo_console.export_text()
+    assert "[lead] FAN OUT: story S1, contract, holdouts" in convo
+    assert "[story S1] Drafting story + ACs…" in convo
+    assert "[holdouts AC-1..AC-2] Writing hidden tests…" in convo
+    assert convo.count("Planner") == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_blocks_all_mutations_and_streams_on_aborted_run(tmp_path: Path) -> None:
+    """Once a run is aborted, no engine/MCP call may claim, verify, merge, approve, or stream."""
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from machina.engine import MachinaEngine
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-abort-guard-1",
+        title="Aborted run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-abort-guard-1/integration",
+        status=RunStatus.ABORTED,
+        baseline_metrics={
+            "aborted_by_user": True,
+            "status_message": "User aborted run",
+            "turns": [{"role": "abort", "text": "User aborted run"}],
+        },
+    )
+    store.runs[run.id] = run
+    store.tasks[run.id] = {
+        "T1": TaskRecord(
+            run_id=run.id,
+            id="T1",
+            title="Some task",
+            allowed_files=["src/a.py"],
+            status=TaskStatus.VERIFIED,
+            branch_name="machina/run-abort-guard-1/T1",
+            worktree_path=str(tmp_path),
+        )
+    }
+
+    engine = MachinaEngine(store, checkpointer=MemorySaver())  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="aborted"):
+        await engine.claim_task(run.id, "T1")
+    with pytest.raises(ValueError, match="aborted"):
+        await engine.verify_task(run.id, "T1")
+    with pytest.raises(ValueError, match="aborted"):
+        await engine.merge_task(run.id, "T1")
+    with pytest.raises(ValueError, match="aborted"):
+        await engine.approve_run(run.id, approved=True)
+
+    res_status = await engine.update_task_status(run.id, "T1", "Should not stream")
+    assert res_status["aborted"] is True
+    assert store.tasks[run.id]["T1"].status_message != "Should not stream"
+
+    res_plan_task = await engine.report_plan_task(run.id, "T2", "Should not appear")
+    assert res_plan_task["aborted"] is True
+
+    res_out = await engine.record_run_output(run.id, "Should not append")
+    assert res_out["aborted"] is True
+    assert len(store.runs[run.id].baseline_metrics["turns"]) == 1
+
+    res_fast = await engine.update_fast_status(run.id, "Still going?")
+    assert res_fast["status_message"] == "User aborted run"
+
+    res_done = await engine.complete_fast_run(run.id, "Done anyway")
+    assert res_done["status"] == RunStatus.ABORTED.value
+    assert store.runs[run.id].status == RunStatus.ABORTED
+
+
+@pytest.mark.asyncio
+async def test_tui_aborted_run_is_terminal_retires_threads_and_cannot_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aborting a run stops threads, clears reused slots, stays out of ONGOING, and blocks resume."""
+    from rich.console import Console
+
+    from machina.config import detect_repo_config, load_config, save_config
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_plan_thread_id = "mcp:plan-1"
+    cfg.defaults.t3_exec_thread_id = "mcp:exec-1"
+    save_config(tmp_path, cfg)
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-abort-tui-1",
+        title="Trash icon run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-abort-tui-1/integration",
+        status=RunStatus.INTEGRATING,
+        baseline_metrics={
+            "plan_thread_id": "mcp:plan-1",
+            "exec_thread_id": "mcp:exec-1",
+            "turns": [{"role": "user", "text": "Add trash icon"}],
+        },
+    )
+    store.runs[run.id] = run
+
+    interrupted: list[list[str]] = []
+    monkeypatch.setattr(
+        "machina.tui.interrupt_t3_threads",
+        lambda tids, reason="": interrupted.append(list(tids)) or {t: True for t in tids},
+    )
+    dispatched: list[tuple[str, str, str]] = []
+
+    async def _fake_t3(repo: str, title: str, prompt: str) -> str:
+        dispatched.append((repo, title, prompt))
+        return "mcp:should-not-launch"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_t3,
+    )
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        app._sync_guided_bar()
+        await pilot.pause()
+        assert app._t3_plan_thread_id == "mcp:plan-1"
+        assert app._t3_exec_thread_id == "mcp:exec-1"
+
+        await app._stop_turn_only(run)
+        await pilot.pause()
+
+        assert interrupted == [["mcp:plan-1", "mcp:exec-1"]]
+        assert store.runs[run.id].status == RunStatus.ABORTED
+        assert store.runs[run.id].baseline_metrics["aborted_by_user"] is True
+        # Reused thread slots matching the aborted run are retired so future runs start fresh.
+        assert app._t3_plan_thread_id == ""
+        assert app._t3_exec_thread_id == ""
+        reloaded = load_config(tmp_path)
+        assert reloaded.defaults.t3_plan_thread_id is None
+        assert reloaded.defaults.t3_exec_thread_id is None
+
+        # Aborted run is terminal and never appears in ONGOING.
+        ongoing, completed = app._partition_runs()
+        assert all(r.id != run.id for r in ongoing)
+        assert any(r.id == run.id for r in completed)
+
+        # Prompt bar is read-only and continuing an aborted run is blocked.
+        prompt = app.query_one("#prompt-input", Input)
+        assert "aborted" in prompt.placeholder.lower()
+        await app._continue_active_run(store.runs[run.id], "keep going")
+        await pilot.pause()
+        assert dispatched == []
+        assert store.runs[run.id].status == RunStatus.ABORTED
+
+        # Even if a stale DB row had status=INTEGRATING with aborted_by_user=True,
+        # Overview never renders shimmering "Integrating."
+        stale = store.runs[run.id].model_copy(update={"status": RunStatus.INTEGRATING})
+        assert app._is_completed_run(stale) is True
+        console = Console(width=120, record=True)
+        console.print(app._build_overview_tab(stale))
+        rendered = console.export_text()
+        assert "User aborted" in rendered
+        assert "Integrating." not in rendered
+
 

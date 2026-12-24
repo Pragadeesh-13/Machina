@@ -2303,7 +2303,11 @@ class MachinaTUI(App[None]):
                 active = self._active_run()
                 if active is not None:
                     prompt = self.query_one("#prompt-input", Input)
-                    if self._is_fast_run(active):
+                    if self._is_aborted_run(active):
+                        prompt.placeholder = (
+                            "Run aborted — read-only (use /new or + New Run for a fresh run)"
+                        )
+                    elif self._is_fast_run(active):
                         prompt.placeholder = (
                             "⚡ Continue this fast run… (or /new for a fresh run)"
                         )
@@ -2707,8 +2711,17 @@ class MachinaTUI(App[None]):
         return self.runs[0]
 
     @staticmethod
+    def _is_aborted_run(run: RunRecord) -> bool:
+        return run.status == RunStatus.ABORTED or bool(
+            (run.baseline_metrics or {}).get("aborted_by_user")
+        )
+
+    @staticmethod
     def _is_completed_run(run: RunRecord) -> bool:
-        return run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED)
+        return (
+            run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED)
+            or MachinaTUI._is_aborted_run(run)
+        )
 
     @staticmethod
     def _is_fast_run(run: RunRecord) -> bool:
@@ -2722,7 +2735,7 @@ class MachinaTUI(App[None]):
     @staticmethod
     def _activity_indicator(run: RunRecord) -> tuple[str, str] | None:
         """Return `(label, color)` for an in-progress PR recording / PR creation phase."""
-        if run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED):
+        if MachinaTUI._is_completed_run(run):
             return None
         metrics = run.baseline_metrics or {}
         status_msg = str(metrics.get("status_message") or "").strip()
@@ -3329,6 +3342,14 @@ class MachinaTUI(App[None]):
             bool(active.baseline_metrics.get("pr_creating")),
             active.baseline_metrics.get("pr_status"),
             active.baseline_metrics.get("plan_status"),
+            tuple(
+                sorted(
+                    (str(k), str(v))
+                    for k, v in (active.baseline_metrics.get("planning_workers") or {}).items()
+                )
+            )
+            if isinstance(active.baseline_metrics.get("planning_workers"), dict)
+            else (),
             active.baseline_metrics.get("plan_thread_id"),
             active.baseline_metrics.get("exec_status"),
             active.baseline_metrics.get("exec_thread_id"),
@@ -3503,6 +3524,17 @@ class MachinaTUI(App[None]):
                     ids.append(clean)
         return ids
 
+    def _retire_aborted_threads(self, thread_ids: list[str]) -> None:
+        """Detach aborted threads from reusable slots so future runs start fresh."""
+        aborted_set = {tid.strip() for tid in thread_ids if tid and tid.strip()}
+        if self._t3_plan_thread_id and self._t3_plan_thread_id in aborted_set:
+            self._persist_t3_thread("plan", None)
+        if self._t3_exec_thread_id and self._t3_exec_thread_id in aborted_set:
+            self._persist_t3_thread("exec", None)
+        self._planning_in_progress = False
+        self._plan_started_at = None
+        self._update_agent_thread_status()
+
     async def _stop_and_clear_run(self, run: RunRecord) -> None:
         label = run.title or run.id
         repo = Path(run.repo_path) if run.repo_path else None
@@ -3552,6 +3584,7 @@ class MachinaTUI(App[None]):
 
         try:
             thread_ids = self._interruptible_thread_ids(run)
+            self._retire_aborted_threads(thread_ids)
             interrupt_task = (
                 asyncio.to_thread(
                     interrupt_t3_threads, thread_ids, reason="User aborted run"
@@ -3617,6 +3650,8 @@ class MachinaTUI(App[None]):
             )
 
         thread_ids = self._interruptible_thread_ids(run)
+        self._retire_aborted_threads(thread_ids)
+        self._exec_dispatch_inflight.discard(run.id)
         try:
             coros: list[Any] = [self._with_store(_abort)]
             if thread_ids:
@@ -3632,10 +3667,11 @@ class MachinaTUI(App[None]):
             if isinstance(store_result, BaseException):
                 raise store_result
             await self._refresh_state()
+            self._sync_guided_bar()
             self._focus_prompt()
             self._show(
                 Text(
-                    f"⏹ User aborted run: {label} — T3 thread stopped; history kept.",
+                    f"⏹ User aborted run: {label} — T3 thread & subagents stopped; run permanently closed.",
                     style="#f38ba8",
                 ),
                 ttl=6.0,
@@ -4391,6 +4427,10 @@ class MachinaTUI(App[None]):
         }
 
         if aborted_by_user:
+            stages = [
+                (stage_key, ("fail" if stage_st == "active" else stage_st))
+                for stage_key, stage_st in stages
+            ]
             for stage_key, copy in list(stage_copy.items()):
                 pending_lbl, active_lbl, done_lbl, _fail_lbl = copy
                 stage_copy[stage_key] = (
@@ -4409,17 +4449,20 @@ class MachinaTUI(App[None]):
             if aborted_by_user
             else ("#a6e3a1" if active.status == RunStatus.COMPLETED else "#71717a")
         )
-        for key, st in stages:
-            _, active_lbl, _, fail_lbl = stage_copy.get(key, (key, key, key, f"{key} failed"))
-            if st == "fail":
-                current_stage_lbl = fail_lbl
-                current_stage_style = "#f38ba8"
-                break
-            if st == "active":
-                dots = "." * ((self._shimmer_frame // 2) % 3 + 1)
-                current_stage_lbl = f"{active_lbl}{dots}"
-                current_stage_style = "#c4b5fd"
-                break
+        if not aborted_by_user:
+            for key, st in stages:
+                _, active_lbl, _, fail_lbl = stage_copy.get(
+                    key, (key, key, key, f"{key} failed")
+                )
+                if st == "fail":
+                    current_stage_lbl = fail_lbl
+                    current_stage_style = "#f38ba8"
+                    break
+                if st == "active":
+                    dots = "." * ((self._shimmer_frame // 2) % 3 + 1)
+                    current_stage_lbl = f"{active_lbl}{dots}"
+                    current_stage_style = "#c4b5fd"
+                    break
 
         if activity_indicator is not None and not aborted_by_user:
             current_stage_lbl = activity_indicator[0]
@@ -4542,6 +4585,26 @@ class MachinaTUI(App[None]):
                         short_tid = plan_tid if len(plan_tid) <= 18 else f"{plan_tid[:15]}…"
                         sub.append(f"Plan thread {short_tid}", style="#71717a")
                     pipeline_lines.append(sub)
+                planning_workers = metrics.get("planning_workers")
+                if isinstance(planning_workers, dict) and planning_workers:
+                    worker_items = list(planning_workers.items())[-6:]
+                    if len(worker_items) >= 2:
+                        whdr = Text()
+                        whdr.append("    ⚡ ", style="bold #c4b5fd")
+                        whdr.append_text(
+                            self._shimmer_text(
+                                f"{len(worker_items)} planning subagents active",
+                                self._shimmer_frame,
+                                dots=False,
+                            )
+                        )
+                        pipeline_lines.append(whdr)
+                    for wlabel, wmsg in worker_items:
+                        wline = Text(no_wrap=True, overflow="ellipsis")
+                        wline.append("      ● ", style="#c4b5fd")
+                        wline.append(f"[{wlabel}] ", style="bold #c4b5fd")
+                        wline.append(str(wmsg), style="#a1a1aa")
+                        pipeline_lines.append(wline)
             elif key == "EXEC" and (st in ("active", "fail") or (st == "done" and active.status == RunStatus.RUNNING)):
                 live_exec_msg = str(metrics.get("exec_status") or "").strip()
                 exec_tid = str(metrics.get("exec_thread_id") or "").strip()
@@ -6575,9 +6638,16 @@ class MachinaTUI(App[None]):
             if title_override is None and reuse_run_id is not None:
                 created_run_id = reuse_run_id
                 existing_run = next((r for r in self.runs if r.id == reuse_run_id), None)
+                if existing_run is not None and self._is_aborted_run(existing_run):
+                    self._show(
+                        Text(
+                            "⏹ Aborted run cannot be resumed — use /new or + New Run for a fresh run.",
+                            style="#f38ba8",
+                        ),
+                        ttl=6.0,
+                    )
+                    return
                 updated_metrics = dict(existing_run.baseline_metrics or {}) if existing_run else {}
-                updated_metrics.pop("aborted_by_user", None)
-                updated_metrics.pop("abort_reason", None)
                 if is_fast:
                     updated_metrics["mode"] = "fast"
                     updated_metrics["status_message"] = "Running follow-up burst..."
@@ -6898,6 +6968,19 @@ class MachinaTUI(App[None]):
                 '  5. "Writing hidden holdout tests…"\n'
                 "Send a concise `machina_fast_status` update before every major step — never sit "
                 "silent for long stretches; these updates appear live in the Planner Conversation.\n"
+                "PLANNING FAN-OUT / FAN-IN: when your provider can spawn child subagents, "
+                "orchestrate them under THIS SAME plan thread (never launch separate top-level "
+                "threads). First as lead refresh the high-level story list + AC-ID boundaries; then "
+                "FAN OUT independent subsets — per-story Given/When/Then AC drafting, contract "
+                "sections, request-specific DoR/DoD items, and (once ACs are finalized) hidden "
+                "holdout tests per AC batch — using "
+                f'`machina_fast_status(run_id="{run.id}", message="...", worker="<label>")` for '
+                "each subagent's live progress (e.g. worker='story S1', worker='contract', "
+                "worker='holdouts AC-1..AC-3') and worker='lead' for wave start/fan-in updates. "
+                "Wait for all children, FAN IN and reconcile their outputs yourself, enforce exact "
+                "1-to-1 holdout coverage for every finalized acceptance criterion, then submit ONE "
+                "plan. Fall back to doing these steps sequentially yourself if child subagents are "
+                "unavailable.\n"
                 "As soon as each task is drafted, call "
                 f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
                 'description="...", depends_on=[...], allowed_files=[...], '
@@ -6928,6 +7011,19 @@ class MachinaTUI(App[None]):
                 '  6. "Submitting plan for review…"\n'
                 "Send a concise `machina_fast_status` update before every major step — never sit "
                 "silent for long stretches; these updates appear live in the Planner Conversation.\n"
+                "PLANNING FAN-OUT / FAN-IN: use child subagents under THIS SAME plan thread when "
+                "available (never separate top-level threads). As lead, first draft the high-level "
+                "story list + AC-ID boundaries; then FAN OUT independent planning jobs in parallel: "
+                "per-story subagents for story text + Given/When/Then ACs, a contract subagent for "
+                "interface contract sections, a DoR/DoD subagent for request-specific items, and "
+                "(only after ACs are finalized) holdout-test subagents per AC batch. Every subagent "
+                "streams progress with "
+                f'`machina_fast_status(run_id="{run.id}", message="...", worker="<label>")` '
+                "(e.g. worker='story S1', worker='contract', worker='holdouts AC-1..AC-3'); the "
+                "lead reports wave start/fan-in with worker='lead'. Then FAN IN: reconcile all "
+                "child outputs, verify every finalized AC has exactly one matching hidden holdout "
+                "test, resolve overlaps/contradictions, build the wide parallel task DAG, and "
+                "submit ONE plan. Fall back to sequential steps if child subagents are unavailable.\n"
                 "As soon as each task is drafted, call "
                 f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
                 'description="...", depends_on=[...], allowed_files=[...], '
@@ -7222,6 +7318,15 @@ class MachinaTUI(App[None]):
 
     async def _continue_active_run(self, active: RunRecord, follow_up: str) -> None:
         """Continue iterating inside the active run (fast burst or Plan-thread revision)."""
+        if self._is_aborted_run(active):
+            self._show(
+                Text(
+                    "⏹ Aborted run cannot be resumed — use /new or + New Run for a fresh run.",
+                    style="#f38ba8",
+                ),
+                ttl=6.0,
+            )
+            return
         if self._is_fast_run(active):
             saved_tid = str((active.baseline_metrics or {}).get("t3_thread_id") or "").strip()
             await self._start_fast_run(
@@ -7234,8 +7339,6 @@ class MachinaTUI(App[None]):
             return
 
         metrics = dict(active.baseline_metrics or {})
-        metrics.pop("aborted_by_user", None)
-        metrics.pop("abort_reason", None)
         turns = list(metrics.get("turns") or [])
         turns.append({"role": "user", "text": follow_up})
         metrics["turns"] = turns[-30:]

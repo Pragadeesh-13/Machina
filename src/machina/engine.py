@@ -60,6 +60,20 @@ class MachinaEngine:
         async with lock:
             yield
 
+    @staticmethod
+    def _is_run_aborted(run: RunRecord | None) -> bool:
+        if run is None:
+            return False
+        metrics = run.baseline_metrics or {}
+        return run.status == RunStatus.ABORTED or bool(metrics.get("aborted_by_user"))
+
+    @classmethod
+    def _ensure_run_not_aborted(cls, run: RunRecord | None, run_id: str) -> None:
+        if cls._is_run_aborted(run):
+            raise ValueError(
+                f"Run {run_id} was aborted and cannot be modified or resumed."
+            )
+
     def _run_graph(self) -> Any:
         return build_run_graph(
             self.store,
@@ -99,6 +113,9 @@ class MachinaEngine:
         """
         repo_path = repo_path.resolve()
         rid = run_id or f"run-{uuid.uuid4().hex[:8]}"
+        if run_id:
+            existing_before = await self.store.get_run(rid)
+            self._ensure_run_not_aborted(existing_before, rid)
         dor_items = [str(item).strip() for item in (definition_of_ready or []) if str(item).strip()]
         dod_items = [str(item).strip() for item in (definition_of_done or []) if str(item).strip()]
 
@@ -223,6 +240,7 @@ class MachinaEngine:
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
+        self._ensure_run_not_aborted(run, run_id)
         repo_path = Path(run.repo_path).resolve()
         cfg = load_config(repo_path)
         tasks = await self.store.list_tasks(run_id)
@@ -255,6 +273,7 @@ class MachinaEngine:
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
+        self._ensure_run_not_aborted(run, run_id)
         if not approved:
             await self.store.update_run_status(run_id, RunStatus.ABORTED)
             await self.store.append_event(run_id, "plan_rejected", {})
@@ -287,6 +306,7 @@ class MachinaEngine:
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
+        self._ensure_run_not_aborted(run, run_id)
 
         tasks = await self.store.list_tasks(run_id)
         target: TaskRecord | None = None
@@ -400,9 +420,20 @@ class MachinaEngine:
         """
         clean = " ".join(message.strip().splitlines())[:260]
         clean_task = (task_id or "").strip()
+        run = await self.store.get_run(run_id)
+        if self._is_run_aborted(run):
+            aborted_msg = str(
+                ((run.baseline_metrics or {}) if run is not None else {}).get("status_message")
+                or "User aborted run"
+            )
+            return {
+                "run_id": run_id,
+                "task_id": clean_task,
+                "status_message": aborted_msg,
+                "aborted": True,
+            }
         if clean_task:
             await self.store.update_task(run_id, clean_task, status_message=clean)
-        run = await self.store.get_run(run_id)
         if run is not None:
             metrics = dict(run.baseline_metrics or {})
             self._append_status_turn(
@@ -419,6 +450,8 @@ class MachinaEngine:
 
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
+        run = await self.store.get_run(run_id)
+        self._ensure_run_not_aborted(run, run_id)
         task_before = await self.store.get_task(run_id, task_id)
         attempts_before = task_before.attempts if task_before is not None else 0
         max_retries = task_before.max_retries if task_before is not None else 3
@@ -478,6 +511,13 @@ class MachinaEngine:
             raise ValueError(f"Run not found: {run_id}")
         clean_id = " ".join(str(task_id or "").split())[:20]
         clean_title = " ".join(str(title or "").split())[:200]
+        if self._is_run_aborted(run):
+            return {
+                "run_id": run_id,
+                "task_id": clean_id,
+                "title": clean_title,
+                "aborted": True,
+            }
         if not clean_id or not clean_title:
             raise ValueError("task_id and title are required.")
         item = {
@@ -539,6 +579,8 @@ class MachinaEngine:
         extra_retries: int = 2,
     ) -> dict[str, Any]:
         """Resolve a `human_escalation` interrupt (`grant_retries`, `manual_fix`, or `abort`)."""
+        run = await self.store.get_run(run_id)
+        self._ensure_run_not_aborted(run, run_id)
         graph = self._task_graph()
         config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
         state = await graph.ainvoke(
@@ -559,6 +601,8 @@ class MachinaEngine:
         self, run_id: str, task_id: str, reason: str = "released by worker"
     ) -> dict[str, Any]:
         """Release a claimed task back to READY."""
+        run = await self.store.get_run(run_id)
+        self._ensure_run_not_aborted(run, run_id)
         graph = self._task_graph()
         config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
         await graph.ainvoke(
@@ -586,6 +630,7 @@ class MachinaEngine:
             task = await self.store.get_task(run_id, task_id)
             if run is None or task is None:
                 raise ValueError(f"Run {run_id} or task {task_id} not found.")
+            self._ensure_run_not_aborted(run, run_id)
             if task.status != TaskStatus.VERIFIED:
                 raise ValueError(
                     f"Task {task_id} must be VERIFIED before merging (currently {task.status.value})."
@@ -631,6 +676,9 @@ class MachinaEngine:
                 finally:
                     wm.remove_worktree(int_wt, branch_name=int_branch, delete_branch=True)
 
+            latest_before_finish = await self.store.get_run(run_id)
+            self._ensure_run_not_aborted(latest_before_finish, run_id)
+
             wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
             await self.store.update_task(
                 run_id,
@@ -675,7 +723,7 @@ class MachinaEngine:
             raise ValueError(f"Run not found: {run_id}")
 
         existing_metrics = dict(run.baseline_metrics or {})
-        if existing_metrics.get("aborted_by_user"):
+        if self._is_run_aborted(run):
             return {
                 "run_id": run_id,
                 "status": RunStatus.ABORTED.value,
@@ -746,28 +794,46 @@ class MachinaEngine:
             "files_changed": clean_files,
         }
 
-    async def update_fast_status(self, run_id: str, message: str) -> dict[str, Any]:
-        """Update the live single-line status message for a planning run or Fast Mode burst."""
+    async def update_fast_status(
+        self, run_id: str, message: str, *, worker: str = ""
+    ) -> dict[str, Any]:
+        """Update the live status message for a planning run or Fast Mode burst.
+
+        Optional `worker` labels a parallel planning subagent (e.g. `story S1`,
+        `contract`, `holdouts AC-1..AC-3`) so its progress is rendered separately.
+        """
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
         clean = " ".join(message.strip().splitlines())[:240]
+        clean_worker = " ".join(str(worker or "").strip().splitlines())[:40]
         metrics = dict(run.baseline_metrics or {})
-        if metrics.get("aborted_by_user"):
+        if self._is_run_aborted(run):
             return {
                 "run_id": run_id,
                 "status_message": str(metrics.get("status_message") or "User aborted run"),
             }
         if run.integration_branch == "fast":
             metrics["mode"] = "fast"
-        metrics["status_message"] = clean
+        turn_text = f"[{clean_worker}] {clean}" if clean_worker else clean
+        if clean_worker:
+            workers = dict(metrics.get("planning_workers") or {})
+            workers[clean_worker] = clean[:160]
+            if len(workers) > 12:
+                workers = dict(list(workers.items())[-12:])
+            metrics["planning_workers"] = workers
+        metrics["status_message"] = turn_text if clean_worker else clean
         if run.integration_branch != "fast":
             self._append_status_turn(
-                metrics, agent="planner", task_id=None, text=clean
+                metrics, agent="planner", task_id=None, text=turn_text
             )
         await self.store.update_run_metrics(run_id, metrics)
-        await self.store.append_event(run_id, "fast_status", {"message": clean})
-        return {"run_id": run_id, "status_message": clean}
+        await self.store.append_event(
+            run_id,
+            "fast_status",
+            {"message": clean, **({"worker": clean_worker} if clean_worker else {})},
+        )
+        return {"run_id": run_id, "status_message": metrics["status_message"]}
 
     async def record_run_output(
         self,
@@ -787,6 +853,13 @@ class MachinaEngine:
         clean_text = summary.strip()[:4000]
         clean_files = [f.strip() for f in (files_changed or []) if f and f.strip()]
         metrics = dict(run.baseline_metrics or {})
+        if self._is_run_aborted(run):
+            return {
+                "run_id": run_id,
+                "turns_count": len(metrics.get("turns") or []),
+                "summary": str(metrics.get("summary") or ""),
+                "aborted": True,
+            }
         turns = list(metrics.get("turns") or [])
         clean_agent = (agent or "").strip().lower()
         if not clean_agent and role == "assistant":

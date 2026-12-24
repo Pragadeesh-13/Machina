@@ -4757,3 +4757,187 @@ async def test_delete_completed_run_reports_store_failure_and_preserves_state(
         assert app.active_run_id == run.id
         log = str(app.query_one("#command-log", Static).render())
         assert "Delete failed: db down" in log
+
+
+def _trash_test_run(
+    rid: str, title: str, profile: RunProfile, status: RunStatus, repo: Path
+) -> RunRecord:
+    return RunRecord(
+        id=rid,
+        title=title,
+        repo_path=str(repo),
+        profile=profile,
+        base_commit="abc1234",
+        integration_branch=f"machina/{rid}/integration",
+        status=status,
+    )
+
+
+@pytest.mark.asyncio
+async def test_completed_sidebar_rows_render_one_trash_icon_with_hit_zone(tmp_path: Path) -> None:
+    from rich.text import Text
+
+    store = InMemoryStore()
+    runs = [
+        _trash_test_run("r-run", "Active run", RunProfile.FEATURE, RunStatus.RUNNING, tmp_path),
+        _trash_test_run("r-int", "Merging run", RunProfile.BUGFIX, RunStatus.INTEGRATING, tmp_path),
+        _trash_test_run("r-dor", "DoR run", RunProfile.OPTIMIZE, RunStatus.DOR_PENDING, tmp_path),
+        _trash_test_run(
+            "r-app", "Approve run", RunProfile.FEATURE, RunStatus.AWAITING_APPROVAL, tmp_path
+        ),
+        _trash_test_run("r-ok", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED, tmp_path),
+        _trash_test_run("r-fail", "Fail run", RunProfile.OPTIMIZE, RunStatus.FAILED, tmp_path),
+        _trash_test_run("r-abt", "Abort run", RunProfile.FEATURE, RunStatus.ABORTED, tmp_path),
+    ]
+    for run in runs:
+        store.runs[run.id] = run
+
+    def _span_styles(txt: Text, needle: str) -> list[str]:
+        styles: list[str] = []
+        start = 0
+        while True:
+            idx = txt.plain.find(needle, start)
+            if idx == -1:
+                break
+            end = idx + len(needle)
+            styles.extend(
+                str(span.style)
+                for span in txt.spans
+                if span.start <= idx and span.end >= end
+            )
+            start = idx + 1
+        return styles
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.pg_online = False
+        app.docker_version = "26.0"
+        app.runs = runs
+        app.active_run_id = "r-ok"
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        widget = app.query_one("#sidebar-content", Static)
+        rendered = widget.content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+        lines_by_id = {rid: start for start, _end, rid in app._sidebar_run_lines}
+        zones = app._sidebar_delete_zones
+        assert [rid for _line, _cs, _ce, rid in zones] == ["r-ok", "r-fail", "r-abt"]
+        for line_idx, col_start, col_end, rid in zones:
+            assert line_idx == lines_by_id[rid]
+            assert 0 <= col_start < col_end <= widget.region.width
+            line = lines[line_idx]
+            assert line.count("🗑") == 1
+            assert line.rstrip().endswith("🗑")
+            assert "#f38ba8" in _span_styles(rendered, "🗑")
+        for rid in ("r-run", "r-int", "r-dor", "r-app"):
+            line_idx = lines_by_id[rid]
+            assert "🗑" not in lines[line_idx]
+            assert all(zone_rid != rid for *_rest, zone_rid in zones)
+        assert lines[lines_by_id["r-ok"] + 1] == "  bugfix"
+        assert lines[lines_by_id["r-fail"] + 1] == "  optimize · failed"
+        assert lines[lines_by_id["r-abt"] + 1] == "  feature · aborted"
+        assert "ONGOING (4)" in rendered.plain
+        assert "COMPLETED (3)" in rendered.plain
+
+        app._completed_expanded = False
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        collapsed = app.query_one("#sidebar-content", Static).content
+        assert isinstance(collapsed, Text)
+        assert "🗑" not in collapsed.plain
+        assert app._sidebar_delete_zones == []
+
+
+@pytest.mark.asyncio
+async def test_completed_sidebar_trash_respects_six_item_limit_and_width(tmp_path: Path) -> None:
+    from rich.cells import cell_len
+    from rich.text import Text
+
+    store = InMemoryStore()
+    runs = [
+        _trash_test_run(
+            f"r-{idx}",
+            f"Very long completed run title number {idx}",
+            RunProfile.FEATURE,
+            RunStatus.COMPLETED,
+            tmp_path,
+        )
+        for idx in range(8)
+    ]
+    for run in runs:
+        store.runs[run.id] = run
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        widget = app.query_one("#sidebar-content", Static)
+        rendered = widget.content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+        assert "COMPLETED (8)" in rendered.plain
+        assert len(app._sidebar_delete_zones) == 6
+        for line_idx, _cs, _ce, _rid in app._sidebar_delete_zones:
+            assert cell_len(lines[line_idx]) <= widget.content_region.width
+        assert sum(1 for line in lines if "🗑" in line) == 6
+
+
+@pytest.mark.asyncio
+async def test_sidebar_trash_click_deletes_run_and_row_body_click_selects(tmp_path: Path) -> None:
+    store = InMemoryStore()
+    active = _trash_test_run(
+        "r-active", "Active planning", RunProfile.FEATURE, RunStatus.AWAITING_APPROVAL, tmp_path
+    )
+    done_a = _trash_test_run("r-a", "Alpha done", RunProfile.BUGFIX, RunStatus.COMPLETED, tmp_path)
+    done_b = _trash_test_run("r-b", "Beta done", RunProfile.OPTIMIZE, RunStatus.FAILED, tmp_path)
+    for run in (active, done_a, done_b):
+        store.runs[run.id] = run
+    for rid in ("r-active", "r-a", "r-b"):
+        marker = tmp_path / ".machina" / "runs" / rid / "marker.txt"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(rid, encoding="utf-8")
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = "r-active"
+        app._completed_expanded = True
+        await app._refresh_state(force=True)
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        zone = next(z for z in app._sidebar_delete_zones if z[3] == "r-a")
+        line_idx, col_start, _col_end, _rid = zone
+        await pilot.click("#sidebar-content", offset=(col_start, line_idx))
+        await pilot.pause()
+        assert "r-a" not in store.runs
+        assert not (tmp_path / ".machina" / "runs" / "r-a").exists()
+        assert "r-b" in store.runs
+        assert app.active_run_id == "r-active"
+        assert "✓ Deleted Alpha done" in str(app.query_one("#command-log", Static).render())
+        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
+        assert "Alpha done" not in sidebar_text
+        assert "COMPLETED (1)" in sidebar_text
+        assert all(z[3] != "r-a" for z in app._sidebar_delete_zones)
+
+        zone_b = next(z for z in app._sidebar_delete_zones if z[3] == "r-b")
+        body_line = zone_b[0]
+        await pilot.click("#sidebar-content", offset=(2, body_line))
+        await pilot.pause()
+        assert "r-b" in store.runs
+        assert app.active_run_id == "r-b"
+        assert (tmp_path / ".machina" / "runs" / "r-b" / "marker.txt").exists()
+
+        app._completed_expanded = False
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        assert app._sidebar_delete_zones == []
+        await pilot.click("#sidebar-content", offset=(col_start, line_idx))
+        await pilot.pause()
+        assert "r-b" in store.runs

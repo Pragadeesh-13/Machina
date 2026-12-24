@@ -33,6 +33,50 @@ from machina.models import (
 from machina.sandbox.docker_runner import DockerRunner
 from machina.sandbox.worktree import WorktreeManager
 
+_FAST_ORCHESTRATOR_LABELS = frozenset({
+    "lead",
+    "lead agent",
+    "plan lead",
+    "planner lead",
+    "main",
+    "root",
+    "coordinator",
+    "planner",
+    "exec",
+    "executor",
+    "exec agent",
+    "executor agent",
+    "tester",
+    "testing",
+    "test",
+    "tests",
+    "qa",
+    "holdout",
+    "holdouts",
+    "holdout agent",
+    "holdouts agent",
+    "orchestrator",
+    "orchestrator agent",
+})
+
+
+def is_orchestrator_worker_label(worker: str) -> bool:
+    """Return True for lane-level Orchestrator status labels (not concrete subagents)."""
+    low = " ".join(str(worker or "").strip().lower().split())
+    if not low:
+        return False
+    if "orchestrator" in low or "coordinator" in low:
+        return True
+    return low in _FAST_ORCHESTRATOR_LABELS
+
+
+def worker_lane(worker: str) -> str:
+    """Map a worker label to the tester or exec lane."""
+    low = str(worker or "").lower()
+    if any(tok in low for tok in ("test", "holdout", "qa")):
+        return "tester"
+    return "exec"
+
 
 class MachinaEngine:
     """Facade coordinating Postgres state, on-disk `.machina/` artifacts, and LangGraph threads."""
@@ -974,12 +1018,26 @@ class MachinaEngine:
             }
         if run.integration_branch == "fast":
             metrics["mode"] = "fast"
+        is_fast_mode = run.integration_branch == "fast" or self._is_fast_run(run)
         turn_text = f"[{clean_worker}] {clean}" if clean_worker else clean
         is_title_worker = clean_worker.lower() in ("title", "title agent", "title subagent")
         if is_title_worker:
             # Title subagent runs silently in the background; never clutter UI cards or exec status.
             return {"run_id": run_id, "status_message": str(metrics.get("status_message") or "")}
-        if clean_worker:
+        orch_lane: str | None = None
+        if clean_worker and is_fast_mode and is_orchestrator_worker_label(clean_worker):
+            # Lane-level Orchestrator updates belong only in the centered header, never as
+            # agent cards/tasks or Conversation entries.
+            orch_lane = worker_lane(clean_worker)
+            orch_status = dict(metrics.get("orchestrator_status") or {})
+            orch_status[orch_lane] = clean[:160]
+            metrics["orchestrator_status"] = orch_status
+            status_seq = int(metrics.get("fast_status_seq") or 0) + 1
+            metrics["fast_status_seq"] = status_seq
+            orch_seq = dict(metrics.get("orchestrator_status_seq") or {})
+            orch_seq[orch_lane] = status_seq
+            metrics["orchestrator_status_seq"] = orch_seq
+        elif clean_worker:
             # Lightweight producer -> consumer order enforcement for streaming planning.
             if (
                 run.status == RunStatus.PLANNING
@@ -1015,8 +1073,14 @@ class MachinaEngine:
             if len(workers) > 12:
                 workers = dict(list(workers.items())[-12:])
             metrics["planning_workers"] = workers
+            if is_fast_mode:
+                status_seq = int(metrics.get("fast_status_seq") or 0) + 1
+                metrics["fast_status_seq"] = status_seq
+                wseq = dict(metrics.get("worker_status_seq") or {})
+                wseq[clean_worker] = status_seq
+                metrics["worker_status_seq"] = wseq
         metrics["status_message"] = turn_text if clean_worker else clean
-        if run.integration_branch == "fast" or self._is_fast_run(run):
+        if is_fast_mode:
             low_clean = clean.lower()
             if (
                 not clean_worker
@@ -1035,10 +1099,11 @@ class MachinaEngine:
                 if any(tok in low_w for tok in ("test", "holdout", "qa"))
                 else "executor"
             )
-            self._append_status_turn(
-                metrics, agent=fast_agent, task_id=None, text=turn_text
-            )
-            if clean_worker:
+            if orch_lane is None:
+                self._append_status_turn(
+                    metrics, agent=fast_agent, task_id=None, text=turn_text
+                )
+            if clean_worker and orch_lane is None:
                 m_tid = re.search(r"\b(T\d+)\b", clean_worker, flags=re.IGNORECASE)
                 if m_tid is not None:
                     inferred_tid = m_tid.group(1).upper()

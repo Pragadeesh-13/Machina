@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from rich.console import Console
+from rich.console import Console, Group
 
 from machina.engine import MachinaEngine
 from machina.models import (
@@ -308,3 +308,136 @@ async def test_producer_consumer_planning_and_exec_order(tmp_path: Path) -> None
     exec_engine = MachinaEngine(_FakeStore(exec_run, [unclaimed]))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="must be claimed"):
         await exec_engine.verify_task("run-orch1", "T1")
+
+
+@pytest.mark.asyncio
+async def test_fast_orchestrator_worker_updates_do_not_create_cards_or_tasks(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(RunStatus.RUNNING, metrics={"mode": "fast"}, repo=str(tmp_path))
+    store = _FakeStore(run, [])
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+
+    await engine.update_fast_status(
+        "run-orch1", "Orchestrating exec + tester lanes", worker="exec orchestrator"
+    )
+    metrics = store._run.baseline_metrics
+    assert metrics["orchestrator_status"] == {"exec": "Orchestrating exec + tester lanes"}
+    assert "exec orchestrator" not in (metrics.get("planning_workers") or {})
+    assert not (metrics.get("turns") or [])
+    assert not (metrics.get("planned_tasks") or [])
+
+    await engine.update_fast_status("run-orch1", "Exploring TUI sidebar", worker="exec T1")
+    metrics = store._run.baseline_metrics
+    assert metrics["planning_workers"] == {"exec T1": "Exploring TUI sidebar"}
+    assert metrics["planned_tasks"][0]["id"] == "T1"
+    assert metrics["turns"][-1]["text"] == "[exec T1] Exploring TUI sidebar"
+
+
+def test_fast_orchestrator_headers_update_dynamically_and_skip_orchestrator_cards(
+    tmp_path: Path,
+) -> None:
+    app = MachinaTUI(repo_path=tmp_path)
+    run = _make_run(
+        RunStatus.RUNNING,
+        metrics={
+            "mode": "fast",
+            "orchestrator_status": {"exec": "Orchestrating exec + tester lanes"},
+            "orchestrator_status_seq": {"exec": 1},
+        },
+        repo=str(tmp_path),
+    )
+    out = _render(app._build_orchestrator_grid(run, 120), width=120)
+    flat = " ".join(out.split())
+    assert "Exec Orchestrator · Orchestrating exec + tester lanes" in flat
+    assert "Exec orchestrator agent" not in out
+    assert "Tester Orchestrator" in flat
+    assert "Working" in flat
+
+    # A live agent update is shown dynamically in the Exec Orchestrator header.
+    live = run.model_copy(
+        update={
+            "baseline_metrics": {
+                "mode": "fast",
+                "orchestrator_status": {"exec": "Orchestrating exec + tester lanes"},
+                "orchestrator_status_seq": {"exec": 1},
+                "planning_workers": {"exec T1": "Exploring TUI sidebar"},
+                "worker_status_seq": {"exec T1": 2},
+                "planned_tasks": [
+                    {"id": "T1", "title": "Exploring TUI sidebar", "agent": "executor"}
+                ],
+            }
+        }
+    )
+    live_out = _render(app._build_orchestrator_grid(live, 120), width=120)
+    live_flat = " ".join(live_out.split())
+    assert "Exec Orchestrator · Exploring TUI sidebar" in live_flat
+    assert "Exec orchestrator agent" not in live_out
+
+    # Once the exec agent finishes, the header flips to Completed even if the
+    # orchestrator's own message was stale.
+    done_worker = live.model_copy(
+        update={
+            "baseline_metrics": {
+                **live.baseline_metrics,
+                "planning_workers": {"exec T1": "✓ Done — implemented"},
+                "worker_status_seq": {"exec T1": 3},
+            }
+        }
+    )
+    done_out = _render(app._build_orchestrator_grid(done_worker, 120), width=120)
+    done_flat = " ".join(done_out.split())
+    assert "Exec Orchestrator · Completed" in done_flat
+    assert "Orchestrating exec + tester lanes" not in done_out
+
+    # Legacy orchestrator worker entries never render as agent cards/tasks.
+    legacy = _make_run(
+        RunStatus.RUNNING,
+        metrics={
+            "mode": "fast",
+            "planning_workers": {
+                "exec T1": "Exploring TUI sidebar",
+                "exec orchestrator": "Orchestrating exec + tester lanes",
+            },
+            "planned_tasks": [
+                {"id": "T1", "title": "Exploring TUI sidebar", "agent": "executor"}
+            ],
+        },
+        repo=str(tmp_path),
+    )
+    overview = _render(app._build_overview_tab(legacy), width=120)
+    assert "Exec orchestrator agent" not in overview
+    assert "Orchestrating exec + tester lanes" not in overview
+    assert "Exploring TUI sidebar" in overview
+
+
+def test_fast_conversation_keeps_tester_working_until_tester_spawns_agent(
+    tmp_path: Path,
+) -> None:
+    app = MachinaTUI(repo_path=tmp_path)
+    run = _make_run(
+        RunStatus.RUNNING,
+        metrics={
+            "mode": "fast",
+            "turns": [
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "text": "[exec T1] Exploring TUI sidebar",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "text": "[exec orchestrator] Orchestrating exec + tester lanes",
+                },
+            ],
+        },
+        repo=str(tmp_path),
+    )
+    blocks = app._build_conversation_blocks(run)
+    out = _render(Group(*blocks), width=120)
+    assert "Exploring TUI sidebar" in out
+    assert "Tester Orchestrator" in out
+    assert "Working" in out
+    assert "Orchestrating exec + tester lanes" not in out
+    assert "[exec orchestrator]" not in out

@@ -49,7 +49,7 @@ from machina.attachments import (
 )
 from machina.config import DockerConfig, detect_repo_config, load_config, save_config
 from machina.db.store import MachinaStore, get_database_url
-from machina.engine import MachinaEngine
+from machina.engine import MachinaEngine, is_orchestrator_worker_label, worker_lane
 from machina.models import (
     CheckResult,
     EventRecord,
@@ -3515,6 +3515,30 @@ class MachinaTUI(App[None]):
             )
             if isinstance(active.baseline_metrics.get("planning_workers"), dict)
             else (),
+            tuple(
+                sorted(
+                    (str(k), str(v))
+                    for k, v in (active.baseline_metrics.get("orchestrator_status") or {}).items()
+                )
+            )
+            if isinstance(active.baseline_metrics.get("orchestrator_status"), dict)
+            else (),
+            tuple(
+                sorted(
+                    (str(k), int(v))
+                    for k, v in (active.baseline_metrics.get("orchestrator_status_seq") or {}).items()
+                )
+            )
+            if isinstance(active.baseline_metrics.get("orchestrator_status_seq"), dict)
+            else (),
+            tuple(
+                sorted(
+                    (str(k), int(v))
+                    for k, v in (active.baseline_metrics.get("worker_status_seq") or {}).items()
+                )
+            )
+            if isinstance(active.baseline_metrics.get("worker_status_seq"), dict)
+            else (),
             active.baseline_metrics.get("plan_thread_id"),
             active.baseline_metrics.get("exec_status"),
             active.baseline_metrics.get("exec_thread_id"),
@@ -4355,6 +4379,19 @@ class MachinaTUI(App[None]):
             return []
 
         turns = turns[: self._visible_turns_for(active)]
+        if self._is_fast_run(active):
+            filtered_turns: list[dict[str, Any]] = []
+            for turn in turns:
+                if str(turn.get("role") or "").lower() == "status":
+                    m_worker = re.match(
+                        r"^\[([^\]]+)\]\s*(.*)$", str(turn.get("text") or "").strip()
+                    )
+                    if m_worker and is_orchestrator_worker_label(m_worker.group(1)):
+                        continue
+                filtered_turns.append(turn)
+            turns = filtered_turns
+            if not turns:
+                return []
         blocks: list[RenderableType] = [Text("Conversation", style="bold #71717a")]
         run_live = (
             not self._is_completed_run(active)
@@ -4371,6 +4408,7 @@ class MachinaTUI(App[None]):
 
         section: str | None = None
         current_task_id: str | None = None
+        seen_status_lanes: set[str] = set()
         for idx, turn in enumerate(turns):
             role = str(turn.get("role") or "assistant").lower()
             text = str(turn.get("text") or "").strip()
@@ -4411,6 +4449,7 @@ class MachinaTUI(App[None]):
                     if agent_raw == "planner"
                     else ("tester" if agent_raw == "tester" else "executor")
                 )
+                seen_status_lanes.add(status_agent)
                 if section != status_agent:
                     if len(blocks) > 1:
                         blocks.append(Text(""))
@@ -4544,22 +4583,60 @@ class MachinaTUI(App[None]):
                     f_line.append("  Files: ", style="#71717a")
                     f_line.append(", ".join(str(f) for f in files_changed[:10]), style="#a1a1aa")
                     blocks.append(f_line)
-        if run_live and section is None:
-            if len(blocks) > 1:
-                blocks.append(Text(""))
-            hdr = Text()
-            if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING) and not self._is_fast_run(active):
-                hdr.append("✦ Plan Orchestrator", style="bold #c4b5fd")
-                pal = "purple"
-            else:
-                hdr.append("✦ Exec Orchestrator", style="bold #a6e3a1")
-                pal = "cyan"
-            blocks.append(hdr)
-            wait_line = Text("  ")
-            wait_line.append_text(
-                self._shimmer_text("Working", self._shimmer_frame, dots=True, palette=pal)
-            )
-            blocks.append(wait_line)
+        if run_live:
+            if self._is_fast_run(active):
+                for lane in ("tester", "executor"):
+                    if lane in seen_status_lanes:
+                        continue
+                    if len(blocks) > 1:
+                        blocks.append(Text(""))
+                    if lane == "tester":
+                        t_hdr = Text()
+                        t_hdr.append("✦ Tester Orchestrator", style="bold #22d3ee")
+                        blocks.append(t_hdr)
+                        t_wait = Text("  ")
+                        t_wait.append_text(
+                            self._shimmer_text(
+                                "Working", self._shimmer_frame, dots=True, palette="cyan"
+                            )
+                        )
+                        blocks.append(t_wait)
+                    else:
+                        e_hdr = Text()
+                        e_hdr.append("✦ Exec Orchestrator", style="bold #a6e3a1")
+                        blocks.append(e_hdr)
+                        e_wait = Text("  ")
+                        e_wait.append_text(
+                            self._shimmer_text(
+                                "Working", self._shimmer_frame, dots=True, palette="purple"
+                            )
+                        )
+                        blocks.append(e_wait)
+            elif section is None:
+                if len(blocks) > 1:
+                    blocks.append(Text(""))
+                if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING):
+                    hdr = Text()
+                    hdr.append("✦ Plan Orchestrator", style="bold #c4b5fd")
+                    blocks.append(hdr)
+                    wait_line = Text("  ")
+                    wait_line.append_text(
+                        self._shimmer_text(
+                            "Working", self._shimmer_frame, dots=True, palette="purple"
+                        )
+                    )
+                    blocks.append(wait_line)
+                else:
+                    e_hdr = Text()
+                    e_hdr.append("✦ Exec Orchestrator", style="bold #a6e3a1")
+                    blocks.append(e_hdr)
+                    e_wait = Text("  ")
+                    e_wait.append_text(
+                        self._shimmer_text(
+                            "Working", self._shimmer_frame, dots=True, palette="purple"
+                        )
+                    )
+                    blocks.append(e_wait)
         return blocks
 
     def _build_diff_tab(self, active: RunRecord) -> RenderableType:
@@ -4816,6 +4893,7 @@ class MachinaTUI(App[None]):
         if is_fast and not self.active_tasks:
             t_done = active.status == RunStatus.COMPLETED
             t_aborted = active.status in (RunStatus.ABORTED, RunStatus.FAILED)
+            post_phase = self._activity_indicator(active) is not None
             holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
             raw_hw = (
                 metrics.get("holdouts_workers")
@@ -4827,48 +4905,59 @@ class MachinaTUI(App[None]):
                 if isinstance(metrics.get("planning_workers"), dict)
                 else {}
             )
-            tester_items: list[tuple[str, str]] = [
-                (str(k), str(v))
-                for k, v in raw_hw.items()
-                if "title" not in str(k).lower()
-            ]
-            exec_items: list[tuple[str, str]] = []
-            for k, v in raw_pw.items():
-                low = str(k).lower()
-                if "title" in low:
-                    continue
-                if any(tok in low for tok in ("test", "holdout", "qa")):
-                    tester_items.append((str(k), str(v)))
+            orch_status: dict[str, str] = {}
+            raw_orch = metrics.get("orchestrator_status")
+            if isinstance(raw_orch, dict):
+                for k, v in raw_orch.items():
+                    lane = str(k).strip().lower()
+                    msg = str(v or "").strip()
+                    if lane in ("tester", "exec") and msg:
+                        orch_status[lane] = msg
+            orch_seq: dict[str, int] = {}
+            raw_orch_seq = metrics.get("orchestrator_status_seq")
+            if isinstance(raw_orch_seq, dict):
+                for k, v in raw_orch_seq.items():
+                    with contextlib.suppress(TypeError, ValueError):
+                        orch_seq[str(k).strip().lower()] = int(v)
+            worker_seq: dict[str, int] = {}
+            raw_wseq = metrics.get("worker_status_seq")
+            if isinstance(raw_wseq, dict):
+                for k, v in raw_wseq.items():
+                    with contextlib.suppress(TypeError, ValueError):
+                        worker_seq[str(k)] = int(v)
+
+            tester_map: dict[str, str] = {}
+            exec_map: dict[str, str] = {}
+
+            def _classify_worker(label: Any, value: Any) -> None:
+                key = str(label).strip()
+                low = key.lower()
+                msg = str(value or "").strip()
+                if not key or "title" in low or not msg:
+                    return
+                if is_orchestrator_worker_label(key):
+                    lane = worker_lane(key)
+                    orch_status.setdefault(lane, msg)
+                    if lane not in orch_seq and key in worker_seq:
+                        orch_seq[lane] = worker_seq[key]
+                    return
+                if worker_lane(key) == "tester":
+                    tester_map[key] = msg
                 else:
-                    exec_items.append((str(k), str(v)))
+                    exec_map[key] = msg
+
+            for k, v in raw_hw.items():
+                _classify_worker(k, v)
+            for k, v in raw_pw.items():
+                _classify_worker(k, v)
+            tester_items = list(tester_map.items())
+            exec_items = list(exec_map.items())
 
             drafts = [
                 d
                 for d in (metrics.get("planned_tasks") or [])
                 if isinstance(d, dict) and str(d.get("id") or "").strip()
             ]
-            ready_h = {
-                str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)
-            }
-            slot_count = max(len(drafts), len(tester_items), len(exec_items), 3)
-            slot_ids = [
-                str(d.get("id")) for d in drafts
-            ] + [f"T{i}" for i in range(1, slot_count + 1)]
-            seen_ids: list[str] = []
-            for sid in slot_ids:
-                if sid not in seen_ids:
-                    seen_ids.append(sid)
-            seen_ids = seen_ids[:6]
-
-            t_ready_count = sum(1 for sid in seen_ids if sid in ready_h)
-            t_glyph = "■" if t_aborted else ("✓" if t_done or holdouts_status == "ready" else "●")
-            t_col = (
-                "#f38ba8"
-                if t_aborted
-                else ("#a6e3a1" if t_done or holdouts_status == "ready" else "#22d3ee")
-            )
-            t_hdr = Text(justify="center")
-            post_phase = self._activity_indicator(active) is not None
 
             def _worker_is_done(msg: str) -> bool:
                 if t_done or post_phase:
@@ -4883,26 +4972,67 @@ class MachinaTUI(App[None]):
                     )
                 )
 
+            def _lane_status(
+                lane: str,
+                items: list[tuple[str, str]],
+                lane_color: str,
+                done_msg: str,
+                *,
+                allow_orch_when_empty: bool,
+            ) -> tuple[str, str, str, bool]:
+                """Derive lane header state dynamically from live worker/agent progress."""
+                if t_aborted:
+                    return "■", "#f38ba8", "Stopped", False
+                if t_done or post_phase:
+                    return "✓", "#a6e3a1", done_msg, False
+                if items:
+                    done_flags = [_worker_is_done(v) for _, v in items]
+                    if all(done_flags):
+                        return "✓", "#a6e3a1", done_msg, False
+                    active_pairs = [
+                        (k, v.strip(), worker_seq.get(k, 0))
+                        for (k, v), is_done in zip(items, done_flags)
+                        if not is_done and v.strip()
+                    ]
+                    latest_worker = (
+                        max(active_pairs, key=lambda item: item[2]) if active_pairs else None
+                    )
+                    orch_msg = orch_status.get(lane, "")
+                    orch_order = orch_seq.get(lane, 0)
+                    if orch_msg and (latest_worker is None or orch_order > latest_worker[2]):
+                        return "●", lane_color, orch_msg, True
+                    if latest_worker is not None:
+                        return "●", lane_color, latest_worker[1], True
+                    return "●", lane_color, "Working", True
+                if lane == "tester":
+                    # Shimmering fake Working state until the Tester Orchestrator spawns an agent.
+                    return "●", lane_color, "Working", True
+                orch_msg = orch_status.get(lane, "")
+                if allow_orch_when_empty and orch_msg:
+                    return "●", lane_color, orch_msg, True
+                return "●", lane_color, "Working", True
+
+            t_glyph, t_col, t_msg, t_shimmer = _lane_status(
+                "tester",
+                tester_items,
+                "#22d3ee",
+                "Tests passed",
+                allow_orch_when_empty=False,
+            )
+            if holdouts_status == "ready" and not tester_items and not t_aborted and not t_done:
+                t_glyph, t_col, t_msg, t_shimmer = "✓", "#a6e3a1", "Tests passed", False
+            t_hdr = Text(justify="center")
             t_hdr.append(f"{t_glyph} ", style=f"bold {t_col}")
             t_hdr.append("Tester Orchestrator", style="bold #22d3ee")
             t_hdr.append(" · ", style="#52525b")
-            latest_t_msg = str(tester_items[-1][1]).strip() if tester_items else ""
-            t_all_done = t_done or post_phase or (
-                bool(tester_items) and all(_worker_is_done(str(v)) for _, v in tester_items)
-            )
-            t_msg = (
-                "Stopped"
-                if t_aborted
-                else (
-                    "Tests passed"
-                    if t_all_done
-                    else (latest_t_msg.rstrip(".…") or "Writing & running tests")
+            if t_shimmer:
+                t_hdr.append_text(
+                    self._shimmer_text(
+                        t_msg.rstrip(".…"), self._shimmer_frame, dots=True, palette="cyan"
+                    )
                 )
-            )
-            if t_glyph == "●" and not t_all_done:
-                t_hdr.append_text(self._shimmer_text(t_msg, self._shimmer_frame, dots=True))
             else:
-                t_hdr.append(t_msg, style="#f38ba8" if t_aborted else "#a6e3a1")
+                t_hdr.append(t_msg, style=t_col)
             blocks.append(t_hdr)
             if tester_items:
                 t_cards = [
@@ -4919,33 +5049,25 @@ class MachinaTUI(App[None]):
                 blocks.append(self._orchestrator_row(t_cards, min(cols, max(1, len(t_cards)))))
 
             blocks.append(Rule(style="#3f3f46"))
-            e_glyph = "■" if t_aborted else ("✓" if t_done else "●")
-            e_col = "#f38ba8" if t_aborted else ("#a6e3a1" if t_done else "#c4b5fd")
+            e_glyph, e_col, e_msg, e_shimmer = _lane_status(
+                "exec",
+                exec_items,
+                "#c4b5fd",
+                "Completed",
+                allow_orch_when_empty=True,
+            )
             e_hdr = Text(justify="center")
             e_hdr.append(f"{e_glyph} ", style=f"bold {e_col}")
             e_hdr.append("Exec Orchestrator", style="bold #c4b5fd")
             e_hdr.append(" · ", style="#52525b")
-            raw_e_msg = str(metrics.get("status_message") or "").strip()
-            low_e_msg = raw_e_msg.lower()
-            if any(
-                tok in low_e_msg
-                for tok in ("[title]", "setting title", "[tester", "[holdout", "[qa")
-            ):
-                raw_e_msg = ""
-            latest_e_msg = str(exec_items[-1][1]).strip() if exec_items else ""
-            e_msg = raw_e_msg or latest_e_msg or (
-                "Completed"
-                if t_done
-                else (
-                    "User aborted"
-                    if t_aborted
-                    else "Implementing changes"
+            if e_shimmer:
+                e_hdr.append_text(
+                    self._shimmer_text(
+                        e_msg.rstrip(".…"), self._shimmer_frame, dots=True, palette="purple"
+                    )
                 )
-            )
-            if e_glyph == "●":
-                e_hdr.append_text(self._shimmer_text(e_msg.rstrip(".…"), self._shimmer_frame, dots=True))
             else:
-                e_hdr.append(e_msg, style="#f38ba8" if t_aborted else "#a6e3a1")
+                e_hdr.append(e_msg, style=e_col)
             blocks.append(e_hdr)
             if exec_items:
                 e_cards = [
@@ -4966,7 +5088,7 @@ class MachinaTUI(App[None]):
                         f"Task {d.get('id')} agent",
                         "✓" if t_done else ("■" if t_aborted else "●"),
                         "#a6e3a1" if t_done else ("#f38ba8" if t_aborted else "#c4b5fd"),
-                        str(d.get("title") or "Implementing"),
+                        str(d.get("title") or "Working"),
                         title_color="#c4b5fd",
                     )
                     for d in drafts[:6]
@@ -5621,6 +5743,8 @@ class MachinaTUI(App[None]):
                     wk_str = str(wk).strip()
                     if not wk_str:
                         continue
+                    if is_orchestrator_worker_label(wk_str):
+                        continue
                     grp = "tester" if _is_tester_key(wk_str) else "exec"
                     m_tid = re.search(r"\b(T\d+)\b", wk_str, flags=re.IGNORECASE)
                     row_id = m_tid.group(1).upper() if m_tid else self._format_worker_label(wk_str)
@@ -5684,7 +5808,7 @@ class MachinaTUI(App[None]):
                 ph.append("  ✦ ", style="#c4b5fd")
                 ph.append_text(
                     self._shimmer_text(
-                        "Exec Orchestrator is working on tasks",
+                        "Tester & Exec Orchestrators are working on tasks",
                         self._shimmer_frame,
                         dots=True,
                         palette="purple",

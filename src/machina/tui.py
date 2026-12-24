@@ -3703,10 +3703,28 @@ class MachinaTUI(App[None]):
     def _interruptible_thread_ids(self, run: RunRecord) -> list[str]:
         metrics = run.baseline_metrics or {}
         ids: list[str] = []
-        for key in ("plan_thread_id", "exec_thread_id", "t3_thread_id"):
+        for key in (
+            "plan_thread_id",
+            "exec_thread_id",
+            "t3_thread_id",
+            "tester_thread_id",
+        ):
             value = str(metrics.get(key) or "").strip()
             if value and value not in ids:
                 ids.append(value)
+        workers = metrics.get("orchestrator_workers")
+        if isinstance(workers, dict):
+            for worker in workers.values():
+                if not isinstance(worker, dict):
+                    continue
+                for key in ("thread_id",):
+                    value = str(worker.get(key) or "").strip()
+                    if value and value not in ids:
+                        ids.append(value)
+                for value in worker.get("thread_ids") or []:
+                    clean = str(value or "").strip()
+                    if clean and clean not in ids:
+                        ids.append(clean)
         if not ids:
             for value in (self._t3_plan_thread_id, self._t3_exec_thread_id):
                 clean = str(value or "").strip()

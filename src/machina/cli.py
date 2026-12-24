@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Annotated
 
@@ -33,6 +34,7 @@ from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
 from machina.tui import run_tui
 from machina.workers.autonomous import AutonomousWorker, run_autonomous_sprint
 from machina.workers.planner import LLMPlanner
+from machina.workers.t3_orchestrator import resume_t3_sprint, run_t3_sprint
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -348,33 +350,283 @@ def run_autonomous(
     run_id: Annotated[str, typer.Argument(help="Approved Run ID to execute.")],
     autonomous: Annotated[
         bool,
-        typer.Option("--autonomous", help="Execute unlocked tasks with the autonomous LLM worker."),
+        typer.Option("--autonomous", help="Execute unlocked tasks with the autonomous worker."),
     ] = True,
     model: Annotated[
         str,
-        typer.Option("--model", "-m", help="OpenAI-compatible model name."),
-    ] = "local-model",
+        typer.Option("--model", "-m", help="Model name (OpenAI-compatible model, or T3 model slug)."),
+    ] = "",
     base_url: Annotated[
         str | None,
         typer.Option("--base-url", help="OpenAI-compatible API base URL."),
     ] = None,
+    engine: Annotated[
+        str,
+        typer.Option(
+            "--engine",
+            help="Execution backend: openai (built-in LLM loop) or t3 (deterministic LangGraph-orchestrated T3 threads).",
+        ),
+    ] = "openai",
+    provider: Annotated[
+        str,
+        typer.Option("--provider", help="T3 provider instance id (engine=t3; defaults to repo config)."),
+    ] = "",
+    thought_level: Annotated[
+        str | None,
+        typer.Option("--thought-level", help="T3 thinking option value (engine=t3)."),
+    ] = None,
+    max_parallel: Annotated[
+        int | None,
+        typer.Option("--max-parallel", help="Max parallel T3 worker threads per wave (engine=t3)."),
+    ] = None,
+    timeout_seconds: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-worker T3 thread timeout in seconds (engine=t3)."),
+    ] = 600.0,
+    poll_interval: Annotated[
+        float,
+        typer.Option("--poll-interval", help="T3 thread status poll interval in seconds."),
+    ] = 0.5,
 ) -> None:
-    """Execute unlocked tasks unattended via the OpenAI-compatible autonomous worker loop."""
+    """Execute unlocked tasks unattended via the OpenAI-compatible loop or T3 LangGraph orchestrator."""
     if not autonomous:
         console.print("[yellow]Interactive mode runs via `machina mcp` inside T3 Code.[/yellow]")
         raise typer.Exit(code=0)
 
+    engine_name = engine.strip().lower()
+    if engine_name not in ("openai", "t3"):
+        console.print(f"[red]Unknown --engine {engine!r}; expected 'openai' or 't3'.[/red]")
+        raise typer.Exit(code=2)
+
     async def _run() -> dict[str, object]:
-        worker = AutonomousWorker(model=model, base_url=base_url)
         async with MachinaStore() as store:
-            engine = MachinaEngine(store)
-            return await run_autonomous_sprint(engine, run_id, worker)
+            engine_obj = MachinaEngine(store)
+            if engine_name == "t3":
+                return await run_t3_sprint(
+                    engine_obj,
+                    run_id,
+                    provider=provider,
+                    model=model,
+                    thought_level=thought_level,
+                    auto_approve=True,
+                    timeout_seconds=timeout_seconds,
+                    poll_interval=poll_interval,
+                    max_parallel=max_parallel,
+                )
+            worker = AutonomousWorker(model=model or "local-model", base_url=base_url)
+            return await run_autonomous_sprint(engine_obj, run_id, worker)
 
     res = asyncio.run(_run())
+    if engine_name == "t3":
+        console.print(
+            f"[green]T3 LangGraph sprint finished[/green] run={run_id} status={res.get('status')} "
+            f"workers={len(res.get('orchestrator_workers') or {})} "
+            f"tasks={res.get('task_results') or []} pr={res.get('pr_url') or '-'}"
+        )
+        if res.get("error"):
+            console.print(f"[red]{res['error']}[/red]")
+        return
     console.print(
         f"[green]Autonomous sprint finished[/green] run={run_id} status={res['status']} "
         f"pass@1={res['pass_at_1']:.2f} pass@k={res['pass_at_k']:.2f}"
     )
+
+
+@app.command("orchestrate")
+def orchestrate(
+    run_id: Annotated[
+        str | None,
+        typer.Argument(help="Run ID to plan/execute (created if omitted with --spec)."),
+    ] = None,
+    repo_path: Annotated[
+        Path,
+        typer.Option("--repo", "-r", help="Target Git repository path."),
+    ] = Path("."),
+    profile: Annotated[
+        RunProfile,
+        typer.Option("--type", "-t", help="Run profile: feature, bugfix, or optimize."),
+    ] = RunProfile.FEATURE,
+    spec: Annotated[
+        str,
+        typer.Option("--spec", "-s", help="Request text or path to a markdown/text spec file."),
+    ] = "",
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Optional short run title."),
+    ] = "",
+    provider: Annotated[
+        str,
+        typer.Option("--provider", help="T3 provider instance id (defaults to repo config)."),
+    ] = "",
+    model: Annotated[
+        str,
+        typer.Option("--model", "-m", help="T3 model slug (defaults to repo config)."),
+    ] = "",
+    thought_level: Annotated[
+        str | None,
+        typer.Option("--thought-level", help="T3 thinking option value."),
+    ] = None,
+    auto_approve: Annotated[
+        bool,
+        typer.Option("--auto-approve", help="Skip the human plan-approval interrupt."),
+    ] = False,
+    human_escalation: Annotated[
+        bool,
+        typer.Option("--human-escalation", help="Pause via interrupt when retries are exhausted."),
+    ] = False,
+    max_parallel: Annotated[
+        int | None,
+        typer.Option("--max-parallel", help="Max parallel T3 worker threads per wave."),
+    ] = None,
+    timeout_seconds: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-worker T3 thread timeout in seconds."),
+    ] = 600.0,
+    poll_interval: Annotated[
+        float,
+        typer.Option("--poll-interval", help="T3 thread status poll interval in seconds."),
+    ] = 0.5,
+    resume: Annotated[
+        str | None,
+        typer.Option(
+            "--resume",
+            help="Resume a paused sprint interrupt: approve | reject | retry | abort.",
+        ),
+    ] = None,
+) -> None:
+    """Deterministically orchestrate Plan / Tester / Exec T3 threads via LangGraph."""
+    rid = (run_id or "").strip() or f"run-{uuid.uuid4().hex[:8]}"
+    intent = spec
+    spec_path = Path(spec)
+    if spec and spec_path.is_file():
+        intent = spec_path.read_text(encoding="utf-8")
+
+    def _print_event(event_type: str, payload: dict[str, object], task_id: str | None) -> None:
+        label = f" {task_id}" if task_id else ""
+        detail = ""
+        if event_type in (
+            "orchestrator_plan_dispatched",
+            "orchestrator_plan_completed",
+            "orchestrator_plan_failed",
+            "orchestrator_tester_dispatched",
+            "orchestrator_tester_completed",
+            "orchestrator_tester_failed",
+            "orchestrator_tester_timeout",
+            "orchestrator_worker_dispatched",
+            "orchestrator_worker_finished",
+            "orchestrator_task_merged",
+            "orchestrator_verification_failed",
+            "orchestrator_task_escalated",
+            "orchestrator_task_failed",
+            "orchestrator_merge_failed",
+            "orchestrator_failed",
+            "orchestrator_completed",
+        ):
+            keys = (
+                "thread_id",
+                "attempt",
+                "worker_attempt",
+                "dod_attempt",
+                "status",
+                "merged_sha",
+                "unlocked_tasks",
+                "pr_url",
+                "error",
+                "reason",
+            )
+            detail = " ".join(
+                f"{key}={payload[key]}" for key in keys if payload.get(key) not in (None, "")
+            )
+        if detail:
+            console.print(
+                f"  - [{event_type}]{label} {detail}"[:240],
+                markup=False,
+                highlight=False,
+            )
+        elif event_type.startswith("orchestrator_"):
+            console.print(
+                f"  - [{event_type}]{label}"[:240],
+                markup=False,
+                highlight=False,
+            )
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            await store.setup()
+            engine_obj = MachinaEngine(store)
+            if resume is not None:
+                key = resume.strip().lower()
+                decisions: dict[str, dict[str, object]] = {
+                    "approve": {"approved": True},
+                    "confirm": {"approved": True},
+                    "reject": {"approved": False, "action": "abort"},
+                    "retry": {"action": "retry"},
+                    "abort": {"action": "abort"},
+                }
+                if key not in decisions:
+                    raise ValueError(
+                        f"Unknown --resume {resume!r}; expected approve, reject, retry, or abort."
+                    )
+                return await resume_t3_sprint(
+                    engine_obj,
+                    rid,
+                    decisions[key],
+                    event_callback=_print_event,
+                )
+            if not intent and run_id is None:
+                raise ValueError("Provide --spec text (or a file) when no run id is given.")
+            return await run_t3_sprint(
+                engine_obj,
+                rid,
+                repo_path=repo_path.resolve(),
+                profile=profile.value,
+                intent=intent,
+                title=title,
+                provider=provider,
+                model=model,
+                thought_level=thought_level,
+                auto_approve=auto_approve,
+                human_escalation=human_escalation,
+                timeout_seconds=timeout_seconds,
+                poll_interval=poll_interval,
+                max_parallel=max_parallel,
+                event_callback=_print_event,
+            )
+
+    try:
+        res = asyncio.run(_run())
+    except (ValueError, OSError, RuntimeError, psycopg.Error) as exc:
+        console.print(f"[red]Orchestration failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Orchestrator {res.get('status')}[/green] run={res.get('run_id')} "
+        f"wave={res.get('wave_index')} merged={res.get('merged_tasks')} "
+        f"escalated={res.get('escalated_tasks')} failed={res.get('failed_tasks')}"
+    )
+    threads = {
+        "plan": res.get("plan_thread_id"),
+        "tester": res.get("tester_thread_id"),
+        "workers": {
+            key: (value or {}).get("thread_id")
+            for key, value in (res.get("orchestrator_workers") or {}).items()
+            if isinstance(value, dict) and key not in ("planner", "tester")
+        },
+    }
+    console.print(f"  T3 threads: {threads}")
+    if res.get("pr_url"):
+        console.print(f"  PR: {res['pr_url']}")
+    if res.get("report_path"):
+        console.print(f"  Report: {res['report_path']}")
+    if res.get("interrupted"):
+        console.print(f"  [yellow]Paused at interrupt:[/yellow] {res.get('interrupt_payloads')}")
+        console.print(
+            f"  Resume with `machina orchestrate {res.get('run_id')} --resume approve|retry|abort`"
+        )
+    if res.get("error"):
+        console.print(f"  [red]{res['error']}[/red]")
+    if res.get("status") in ("failed", "aborted"):
+        raise typer.Exit(code=1)
 
 
 @app.command()

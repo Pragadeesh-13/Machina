@@ -150,7 +150,18 @@ machina dor RUN_ID             # run Definition of Ready checks
 machina report RUN_ID --write  # write AC traceability report
 machina plan --type feature --spec "..." --repo .
 machina run RUN_ID --autonomous --model ...
+machina run RUN_ID --engine t3 # LangGraph orchestrates T3 Plan/Tester/Exec threads
+machina orchestrate --repo . --type feature --spec "..." --auto-approve
 ```
+
+### T3-driven LangGraph orchestration
+
+`machina orchestrate` moves orchestration into code: Machina's LangGraph sprint graph
+spawns T3 Code threads for Plan / Tester / Exec, tracks each worker's thread id and
+state natively, bounds parallel waves, retries failed Docker DoD gates with the
+sanitized trace, propagates aborts/timeouts to T3 threads, and opens the PR. T3 Code
+remains the execution engine using your selected provider/model/auth. See
+[`docs/t3-langgraph-orchestration.md`](docs/t3-langgraph-orchestration.md).
 
 ## How It Works
 
@@ -168,8 +179,8 @@ Request
 | Layer | Modules |
 | :--- | :--- |
 | **Interface** | [`tui.py`](src/machina/tui.py) · [`cli.py`](src/machina/cli.py) · [`mcp_server.py`](src/machina/mcp_server.py) |
-| **Orchestration** | [`engine.py`](src/machina/engine.py) · [`graphs/`](src/machina/graphs/) · [`gates/`](src/machina/gates/) · [`planning_docs.py`](src/machina/planning_docs.py) |
-| **Execution** | [`sandbox/`](src/machina/sandbox/) (Docker runner + worktrees) · [`workers/`](src/machina/workers/) |
+| **Orchestration** | [`engine.py`](src/machina/engine.py) · [`graphs/sprint_graph.py`](src/machina/graphs/sprint_graph.py) · [`graphs/`](src/machina/graphs/) · [`gates/`](src/machina/gates/) · [`planning_docs.py`](src/machina/planning_docs.py) |
+| **Execution** | [`sandbox/`](src/machina/sandbox/) (Docker runner + worktrees) · [`workers/`](src/machina/workers/) · [`t3_runtime.py`](src/machina/t3_runtime.py) |
 | **State** | [`db/`](src/machina/db/) (PostgreSQL + LangGraph checkpointer) · [`models.py`](src/machina/models.py) |
 | **Delivery** | [`reports.py`](src/machina/reports.py) · [`demos.py`](src/machina/demos.py) |
 | **Setup & routing** | [`repo_setup.py`](src/machina/repo_setup.py) · [`postgres_bootstrap.py`](src/machina/postgres_bootstrap.py) · [`t3_catalog.py`](src/machina/t3_catalog.py) |
@@ -188,6 +199,7 @@ Request
 - [Architecture & state](system_artifacts/02-architecture-and-state.md)
 - [Interfaces & workflows](system_artifacts/03-interfaces-and-workflows.md)
 - [Roadmap & decisions](system_artifacts/04-roadmap-and-decisions.md)
+- [T3-driven LangGraph orchestration](docs/t3-langgraph-orchestration.md)
 - [Code quality benchmark (without vs with Machina)](docs/evidence/code-quality-benchmark.md)
 - [Thread-reuse token & cost evidence](docs/evidence/README.md)
 - [T3 Code / MCP playbook](skills/SKILL.md)

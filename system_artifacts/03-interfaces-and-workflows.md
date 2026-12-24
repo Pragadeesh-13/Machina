@@ -26,6 +26,12 @@ Machina uses the **exact same LangGraph + Postgres control plane** for both inte
 - Uses a provider-agnostic OpenAI-compatible HTTP client (local **LM Studio**, **Google AI Studio Gemini free tier**, **OpenRouter**, or **Groq**) to drive both the planner and the `implement` node in `task_graph`.
 - Enables reproducible **Pass@1 vs. Pass@K** and **retry-recovery** benchmarks across real repository tasks at $0 API cost.
 
+### Mode C: T3-Driven LangGraph Orchestration *(Deterministic Control Plane)*
+- Triggered via `machina orchestrate --spec "..." --repo .` (fresh plan) or `machina run <run-id> --engine t3` (approved run).
+- Machina's `graphs/sprint_graph.py` owns orchestration in code: it dispatches T3 Code threads for Planner, Tester, and each Exec task; waits/polls thread state; tracks per-worker thread ids/attempts in `orchestrator_workers`; bounds parallel waves; runs Docker DoD + integration gates; retries with sanitized traces; escalates exhausted tasks; and propagates aborts/timeouts via `interrupt_t3_threads`.
+- T3 Code remains the execution engine on the selected provider/model/auth; workers do not need to call `machina_claim_task`/`machina_verify_task`/`machina_merge_task` themselves.
+- See [`docs/t3-langgraph-orchestration.md`](../docs/t3-langgraph-orchestration.md).
+
 ---
 
 ## 2. CLI Surface (`machina`)
@@ -39,6 +45,8 @@ Machina uses the **exact same LangGraph + Postgres control plane** for both inte
 | `machina status [run-id]` | Rich terminal view of the Task DAG, active worktrees, attempts, gate results, and interrupts |
 | `machina resume <run-id> <task-id>` | Resolves a human-escalation `interrupt()` (grant retries, re-verify after manual fix, or abort) |
 | `machina run <run-id> --autonomous` | Executes unlocked tasks unattended via the built-in OpenAI-compatible worker loop |
+| `machina run <run-id> --engine t3` | Executes an approved run with Machina's LangGraph orchestrating T3 Code worker threads |
+| `machina orchestrate --spec "..."` | Plans/approves/tests/executes/merges/opens PR with deterministic T3-thread orchestration (`--resume approve\|retry\|abort`) |
 | `machina report <run-id>` | Prints/writes the AC Traceability & Telemetry Report (`report.md`) |
 | `machina mcp` | Starts the stdio **FastMCP** server for T3 Code |
 

@@ -4996,3 +4996,61 @@ async def test_sidebar_trash_click_deletes_run_and_row_body_click_selects(tmp_pa
         await pilot.click("#sidebar-content", offset=(col_start, line_idx))
         await pilot.pause()
         assert "r-b" in store.runs
+
+
+@pytest.mark.asyncio
+async def test_sidebar_trash_click_deletes_active_run_falls_back_and_collapse_blocks_stale_click(
+    tmp_path: Path,
+) -> None:
+    store = InMemoryStore()
+    first_done = _trash_test_run(
+        "r-first", "First done", RunProfile.BUGFIX, RunStatus.COMPLETED, tmp_path
+    )
+    ongoing = _trash_test_run(
+        "r-ongoing", "Ongoing run", RunProfile.FEATURE, RunStatus.RUNNING, tmp_path
+    )
+    second_done = _trash_test_run(
+        "r-second", "Second done", RunProfile.OPTIMIZE, RunStatus.FAILED, tmp_path
+    )
+    for run in (first_done, ongoing, second_done):
+        store.runs[run.id] = run
+    for rid in ("r-first", "r-ongoing", "r-second"):
+        marker = tmp_path / ".machina" / "runs" / rid / "marker.txt"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(rid, encoding="utf-8")
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = "r-first"
+        app._completed_expanded = True
+        await app._refresh_state(force=True)
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        first_zone = next(z for z in app._sidebar_delete_zones if z[3] == "r-first")
+        line_idx, col_start, _col_end, _rid = first_zone
+        await pilot.click("#sidebar-content", offset=(col_start, line_idx))
+        await pilot.pause()
+        assert "r-first" not in store.runs
+        assert not (tmp_path / ".machina" / "runs" / "r-first").exists()
+        assert store.runs.get("r-ongoing") is not None
+        assert app.active_run_id == "r-ongoing"
+        assert "✓ Deleted First done" in str(app.query_one("#command-log", Static).render())
+        assert "COMPLETED (1)" in str(app.query_one("#sidebar-content", Static).render())
+
+        second_zone = next(z for z in app._sidebar_delete_zones if z[3] == "r-second")
+        old_line, old_col, _old_end, _rid = second_zone
+        header_line = app._sidebar_completed_header_line
+        assert header_line is not None
+        await pilot.click("#sidebar-content", offset=(2, header_line))
+        await pilot.pause()
+        assert app._completed_expanded is False
+        assert app._sidebar_delete_zones == []
+        collapsed = str(app.query_one("#sidebar-content", Static).render())
+        assert "🗑" not in collapsed
+        await pilot.click("#sidebar-content", offset=(old_col, old_line))
+        await pilot.pause()
+        assert "r-second" in store.runs
+        assert (tmp_path / ".machina" / "runs" / "r-second" / "marker.txt").exists()

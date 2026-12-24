@@ -31,13 +31,17 @@ async def machina_submit_plan(
     stories: list[dict[str, Any]],
     contract: str,
     tasks: list[dict[str, Any]],
-    holdouts: dict[str, str],
+    holdouts: dict[str, str] | None = None,
+    title: str | None = None,
     definition_of_ready: list[str] | None = None,
     definition_of_done: list[str] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Create a Machina run, persist artifacts & hidden holdouts, and present the plan (stories, ACs, request-specific DoR/DoD, tasks) for user review without running any automated checks.
+    """Create a Machina run, persist artifacts (and optional holdouts), and present the plan (stories, ACs, request-specific DoR/DoD, tasks) for user review without running any automated checks.
 
+    `holdouts` may be omitted at plan time so the Tester agent can write them in parallel
+    with Exec after human approval via `machina_submit_holdouts`.
+    `title` should be a short, sweet 3–6 word summary of the request (max ~45 chars).
     `definition_of_ready` and `definition_of_done` must be tailored to this request
     (reference the actual stories, AC IDs, files, behaviors, and verification steps) —
     not a generic boilerplate checklist. Split work into as many DAG tasks as the
@@ -69,6 +73,7 @@ async def machina_submit_plan(
             tasks=parsed_tasks,
             holdouts=holdouts,
             run_id=run_id,
+            title=title,
             definition_of_ready=definition_of_ready,
             definition_of_done=definition_of_done,
         )
@@ -242,6 +247,23 @@ async def machina_log_output(
             model=model,
             agent=agent,
         )
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
+async def machina_submit_holdouts(
+    run_id: str,
+    holdouts: dict[str, str],
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist hidden holdout tests (optionally for one task) and mark them ready for Docker verification.
+
+    Called by the Tester agent on the warm Plan thread in parallel with Exec after approval.
+    """
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.submit_holdouts(run_id, holdouts, task_id=task_id)
 
     return await _with_engine(_run)
 

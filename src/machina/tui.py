@@ -22,6 +22,7 @@ from rich import box
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
+from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
@@ -1288,7 +1289,7 @@ class MachinaTUI(App[None]):
             if not self.pg_online:
                 await self._start_postgres(auto=True)
             self.set_interval(1.0, self._poll_live)
-            self.set_interval(0.12, self._tick_shimmer)
+            self.set_interval(0.25, self._tick_shimmer)
             self.set_interval(0.55, self._advance_turn_reveal)
         if os.environ.get("TERM_PROGRAM") == "t3code":
             self._reassert_t3_terminal_mouse_mode()
@@ -2049,14 +2050,17 @@ class MachinaTUI(App[None]):
 
     def on_resize(self, event: events.Resize) -> None:
         self._update_responsive_logo(total_width=event.size.width)
-        if self._active_run() is not None and self.active_tab == "overview":
+        self._update_sidebar()
+        if self._active_run() is not None:
             self._render_live_board(force=True)
 
     def _focus_prompt(self) -> None:
         prompt = self.query_one("#prompt-input", Input)
         self.screen.set_focus(prompt, scroll_visible=False)
-        prompt.cursor_blink = True
-        prompt._restart_blink()
+        # Keep cursor steady inside T3 Code's embedded terminal to prevent blink artifacts.
+        prompt.cursor_blink = os.environ.get("TERM_PROGRAM") != "t3code"
+        if prompt.cursor_blink:
+            prompt._restart_blink()
 
     async def _poll_live(self) -> None:
         await self._refresh_state()
@@ -2960,7 +2964,12 @@ class MachinaTUI(App[None]):
                 is_active = (not self._new_run_page) and active is not None and r.id == active.id
                 is_fast = self._is_fast_run(r)
                 label = r.title or r.id
-                max_len = 18 if is_fast else 20
+                try:
+                    sb_width = max(24, self.query_one("#sidebar").size.width)
+                except Exception:  # noqa: BLE001
+                    sb_width = 30
+                prefix_cols = 4 if is_fast else 2
+                max_len = max(18, sb_width - prefix_cols - 3)
                 short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
                 is_active_stage = r.status in (
                     RunStatus.RUNNING,
@@ -3302,20 +3311,81 @@ class MachinaTUI(App[None]):
 
         if active.status == RunStatus.COMPLETED:
             pct = 100
+        elif active.status in (RunStatus.FAILED, RunStatus.ABORTED) and total == 0:
+            pct = 0
         else:
-            score = 0.0
-            if active.status == RunStatus.AWAITING_APPROVAL:
-                score += 20.0
-            elif active.status == RunStatus.DOR_PENDING:
-                score += 10.0
-            if plan_st == "done":
-                score += 30.0
-            if exec_st == "done":
-                score += 10.0
+            # Purely dynamic progress derived from real live work signals:
+            # planner/worker turns, drafted tasks, active/verified/merged tasks,
+            # live gate checks, AC proofs, video recording, and PR creation.
+            turns = [
+                t
+                for t in (metrics.get("turns") or [])
+                if isinstance(t, dict) and str(t.get("role") or "").lower() == "status"
+            ]
+            workers = metrics.get("planning_workers")
+            worker_count = len(workers) if isinstance(workers, dict) else 0
+            planned_tasks = metrics.get("planned_tasks")
+            drafted_count = len(planned_tasks) if isinstance(planned_tasks, list) else 0
+
+            event_types = [str(getattr(ev, "event_type", "")) for ev in self.active_events]
+            checks_started = sum(1 for et in event_types if et == "gate_check_started")
+            checks_done = sum(1 for et in event_types if et == "gate_check_finished")
+            video_done = int(
+                bool(
+                    metrics.get("demo_recorded")
+                    or "demos_recorded" in event_types
+                    or "demo_recorded" in event_types
+                )
+            )
+            pr_done = int(
+                bool(
+                    active.pr_url
+                    or "pr_created" in event_types
+                    or "run_completed" in event_types
+                )
+            )
+
+            # Open-ended activity score grows smoothly with every live update (0..1)
+            activity_units = (
+                len(turns) * 1.0
+                + worker_count * 1.25
+                + drafted_count * 2.0
+                + checks_started * 0.5
+                + checks_done * 1.5
+            )
+            activity_ratio = 1.0 - (1.0 / (1.0 + activity_units * 0.08))
+
+            # Concrete work units once tasks/artifacts exist
+            done_units = 0.0
+            total_units = 0.0
             if total > 0:
-                score += 35.0 * (verified_or_merged / total)
-                score += 20.0 * (merged / total)
-            pct = min(99, int(score))
+                task_progress = 0.0
+                for t in self.active_tasks:
+                    if t.status == TaskStatus.MERGED:
+                        task_progress += 1.0
+                    elif t.status == TaskStatus.VERIFIED:
+                        task_progress += 0.85
+                    elif t.status == TaskStatus.IN_PROGRESS:
+                        task_progress += 0.45 if (t.status_message or "").strip() else 0.25
+                done_units += task_progress
+                total_units += float(total)
+            if checks_started > 0:
+                done_units += float(min(checks_done, checks_started))
+                total_units += float(checks_started)
+            if self._demo_video_enabled or video_done:
+                done_units += float(video_done)
+                total_units += 1.0
+            if total > 0 or pr_done:
+                done_units += float(pr_done)
+                total_units += 1.0
+
+            if total_units > 0:
+                concrete_ratio = done_units / total_units
+                # Blend live activity smoothly with concrete completion so every tick moves.
+                combined = min(0.99, concrete_ratio * 0.78 + activity_ratio * 0.22)
+            else:
+                combined = min(0.95, activity_ratio * 0.85)
+            pct = min(99, max(0, round(combined * 100.0)))
         return pct, stages
 
     def _board_render_key(self) -> tuple[Any, ...]:
@@ -4123,7 +4193,24 @@ class MachinaTUI(App[None]):
                     blocks.append(hdr)
                     section = status_agent
                     current_task_id = None
-                if status_agent == "executor" and task_id and task_id != current_task_id:
+                shown_text = text
+                planner_worker = ""
+                if status_agent == "planner":
+                    m_worker = re.match(r"^\[([^\]]+)\]\s*(.*)$", shown_text)
+                    if m_worker:
+                        planner_worker = self._format_worker_label(m_worker.group(1))
+                        shown_text = m_worker.group(2).strip() or shown_text
+                    if planner_worker and planner_worker != current_task_id:
+                        if current_task_id is not None:
+                            blocks.append(Text(""))
+                            blocks.append(Rule(style="#27272a"))
+                            blocks.append(Text(""))
+                        w_hdr = Text()
+                        w_hdr.append("  ▸ ", style="#52525b")
+                        w_hdr.append(planner_worker, style="bold #c4b5fd")
+                        blocks.append(w_hdr)
+                        current_task_id = planner_worker
+                elif task_id and task_id != current_task_id:
                     if current_task_id is not None:
                         blocks.append(Text(""))
                         blocks.append(Rule(style="#27272a"))
@@ -4136,7 +4223,6 @@ class MachinaTUI(App[None]):
                         task_line.append(f"  {task_title}", style="#e4e4e7")
                     blocks.append(task_line)
                     current_task_id = task_id
-                shown_text = text
                 if task_id:
                     shown_text = (
                         re.sub(
@@ -4172,7 +4258,9 @@ class MachinaTUI(App[None]):
                 else:
                     bullet_style = "#c4b5fd"
                 line = Text(no_wrap=False)
-                if status_agent == "executor" and task_id:
+                if (status_agent == "executor" and task_id) or (
+                    status_agent == "planner" and planner_worker
+                ):
                     line.append("      ● ", style=bullet_style)
                 else:
                     line.append("  ● ", style=bullet_style)
@@ -4390,6 +4478,311 @@ class MachinaTUI(App[None]):
             )
         return Group(*blocks)
 
+    def _orchestrator_card(
+        self,
+        title: str,
+        glyph: str,
+        color: str,
+        status_line: str,
+        *,
+        detail: str = "",
+        badge: str = "",
+        badge_color: str = "#71717a",
+        border_style: str = "#3f3f46",
+    ) -> RenderableType:
+        """Render a clean borderless Orchestrator agent column."""
+        _ = border_style
+        hdr = Text(no_wrap=True, overflow="ellipsis")
+        hdr.append(f"{glyph} ", style=f"bold {color}")
+        hdr.append(title, style=f"bold {color}")
+        body_lines: list[RenderableType] = [hdr]
+        raw_status = (status_line or "Idle").strip()
+        if glyph == "●":
+            st = self._shimmer_text(
+                raw_status.rstrip(".…"),
+                self._shimmer_frame,
+                dots=True,
+            )
+            st.no_wrap = False
+        else:
+            st = Text(
+                raw_status,
+                style="#e4e4e7" if glyph == "✓" else "#a1a1aa",
+                no_wrap=False,
+            )
+        body_lines.append(st)
+        if detail:
+            body_lines.append(Text(detail, style="#71717a", no_wrap=False))
+        if badge:
+            body_lines.append(Text(badge, style=f"bold {badge_color}", no_wrap=False))
+        return Padding(Group(*body_lines), (0, 1))
+
+    def _orchestrator_row(self, cards: list[RenderableType], cols: int) -> Table:
+        """Pack Orchestrator columns side-by-side separated by subtle vertical lines."""
+        grid = Table.grid(expand=True)
+        for c in range(cols):
+            if c > 0:
+                grid.add_column(width=1, no_wrap=True)
+            grid.add_column(ratio=1)
+        for i in range(0, len(cards), cols):
+            chunk: list[RenderableType] = list(cards[i : i + cols])
+            while len(chunk) < cols:
+                chunk.append(Text(""))
+            row_cells: list[RenderableType] = []
+            for c, cell in enumerate(chunk):
+                if c > 0:
+                    row_cells.append(Text("│\n│\n│", style="#3f3f46"))
+                row_cells.append(cell)
+            grid.add_row(*row_cells)
+        return grid
+
+    def _build_orchestrator_grid(
+        self,
+        active: RunRecord,
+        avail_w: int,
+    ) -> RenderableType | None:
+        """Build the 3-column parallel Orchestrator view for Planning and Exec ∥ Tester."""
+        metrics = active.baseline_metrics or {}
+        if self._is_fast_run(active) and not self.active_tasks:
+            return None
+        cols = 3 if avail_w >= 90 else (2 if avail_w >= 58 else 1)
+        blocks: list[RenderableType] = []
+
+        # --- Phase 1: Planning streaming pipeline (3 parallel lanes) ---
+        if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING):
+            raw_workers = metrics.get("planning_workers")
+            workers = raw_workers if isinstance(raw_workers, dict) else {}
+
+            def _find_worker(*needles: str) -> tuple[str, str]:
+                for k, v in workers.items():
+                    low = str(k).lower()
+                    if any(n in low for n in needles):
+                        return str(k), str(v).strip()
+                return "", ""
+
+            _, story_msg = _find_worker("story")
+            _, ac_msg = _find_worker("ac")
+            _, dor_msg = _find_worker("dor", "dod")
+            _, contract_msg = _find_worker("contract", "dag")
+            _, lead_msg = _find_worker("lead")
+
+            planned = [
+                d
+                for d in (metrics.get("planned_tasks") or [])
+                if isinstance(d, dict) and str(d.get("id") or "").strip()
+            ]
+            fallback_msg = str(metrics.get("status_message") or metrics.get("plan_status") or "").strip()
+
+            story_active = bool(story_msg) or (not workers and active.status == RunStatus.PLANNING)
+            ac_active = bool(ac_msg)
+            downstream_msg = dor_msg or contract_msg or (
+                f"{len(planned)} task(s) drafted" if planned else ""
+            )
+            downstream_active = bool(dor_msg or contract_msg or planned)
+
+            lead_active = active.status == RunStatus.PLANNING
+            lead_txt = lead_msg or (
+                "Coordinating stories, ACs & DAG" if lead_active else "Plan submitted"
+            )
+            parent_hdr = Text(justify="center")
+            parent_hdr.append("● " if lead_active else "✓ ", style="bold #c4b5fd" if lead_active else "bold #a6e3a1")
+            parent_hdr.append("Plan Orchestrator", style="bold #c4b5fd" if lead_active else "bold #a6e3a1")
+            parent_hdr.append(" · ", style="#52525b")
+            if lead_active:
+                parent_hdr.append_text(
+                    self._shimmer_text(lead_txt.rstrip(".…"), self._shimmer_frame, dots=True)
+                )
+            else:
+                parent_hdr.append(lead_txt, style="#a1a1aa")
+            blocks.append(Text(""))
+
+            cards = [
+                self._orchestrator_card(
+                    "Story agent",
+                    "●" if story_active else "◌",
+                    "#c4b5fd" if story_active else "#71717a",
+                    story_msg or (fallback_msg if story_active and fallback_msg else "Idle"),
+                    border_style="#7c3aed" if story_active else "#3f3f46",
+                ),
+                self._orchestrator_card(
+                    "AC agent",
+                    "●" if ac_active else "◌",
+                    "#22d3ee" if ac_active else "#71717a",
+                    ac_msg or "Waiting for story…",
+                    border_style="#0891b2" if ac_active else "#3f3f46",
+                ),
+                self._orchestrator_card(
+                    "DoR & DAG agent",
+                    "●" if downstream_active else "◌",
+                    "#fbbf24" if downstream_active else "#71717a",
+                    downstream_msg or "Waiting for ACs…",
+                    detail=(
+                        f"DAG: {', '.join(str(d.get('id')) for d in planned[:5])}"
+                        if planned
+                        else ""
+                    ),
+                    border_style="#d97706" if downstream_active else "#3f3f46",
+                ),
+            ]
+            blocks.append(self._orchestrator_row(cards, cols))
+            return Group(parent_hdr, *blocks)
+
+        # --- Phase 2: Post-approval parallel Exec ∥ Tester (up to 3 cards/row) ---
+        if not self.active_tasks:
+            return None
+
+        ready_holdouts = {
+            str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)
+        }
+        holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
+        holdouts_workers = (
+            metrics.get("holdouts_workers")
+            if isinstance(metrics.get("holdouts_workers"), dict)
+            else {}
+        )
+        total_tasks = len(self.active_tasks)
+        holdouts_ready_count = sum(1 for t in self.active_tasks if t.id in ready_holdouts)
+        show_tester_lane = (
+            holdouts_status in ("pending", "writing", "ready")
+            or bool(holdouts_workers)
+            or bool(ready_holdouts)
+        )
+
+        # Tester Orchestrator box (warm Plan thread)
+        if show_tester_lane:
+            tester_blocks: list[RenderableType] = []
+            t_all_done = holdouts_ready_count == total_tasks and total_tasks > 0
+            t_writing = holdouts_status in ("pending", "writing") and active.status in (
+                RunStatus.RUNNING,
+                RunStatus.INTEGRATING,
+            )
+            t_hdr = Text(justify="center")
+            t_glyph = "✓" if t_all_done else ("●" if t_writing else "◌")
+            t_col = "#a6e3a1" if t_all_done else ("#22d3ee" if t_writing else "#71717a")
+            t_hdr.append(f"{t_glyph} Tester Orchestrator", style=f"bold {t_col}")
+            t_hdr.append(" · ", style="#52525b")
+            t_summary = f"{holdouts_ready_count}/{total_tasks} holdouts ready"
+            if t_writing:
+                t_hdr.append_text(
+                    self._shimmer_text(t_summary, self._shimmer_frame, dots=True)
+                )
+            else:
+                t_hdr.append(t_summary, style="#a6e3a1" if t_all_done else "#a1a1aa")
+            tester_blocks.append(t_hdr)
+            tester_blocks.append(Text(""))
+
+            tester_cards: list[Panel] = []
+            for task in self.active_tasks[:9]:
+                w_key = f"holdouts {task.id}"
+                w_msg = str(holdouts_workers.get(w_key) or "").strip()
+                if task.id in ready_holdouts:
+                    glyph, color, border = "✓", "#a6e3a1", "#16a34a"
+                    st_line = w_msg or "Holdout tests ready"
+                    badge = "ready ✓"
+                    badge_col = "#a6e3a1"
+                elif t_writing:
+                    glyph, color, border = "●", "#22d3ee", "#0891b2"
+                    st_line = w_msg or f"Writing holdouts for {task.id}"
+                    badge = ""
+                    badge_col = "#22d3ee"
+                else:
+                    glyph, color, border = "◌", "#71717a", "#3f3f46"
+                    st_line = w_msg or "Starts after approval"
+                    badge = ""
+                    badge_col = "#52525b"
+                tester_cards.append(
+                    self._orchestrator_card(
+                        f"Holdouts {task.id} agent",
+                        glyph,
+                        color,
+                        st_line,
+                        badge=badge,
+                        badge_color=badge_col,
+                        border_style=border,
+                    )
+                )
+            tester_blocks.append(self._orchestrator_row(tester_cards, cols))
+            blocks.append(Group(*tester_blocks))
+
+        # Exec Orchestrator box (isolated Exec thread)
+        exec_blocks: list[RenderableType] = []
+        active_exec = sum(
+            1 for t in self.active_tasks if t.status == TaskStatus.IN_PROGRESS
+        )
+        merged_exec = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
+        e_all_done = merged_exec == total_tasks and total_tasks > 0
+        e_lead_msg = (
+            f"{merged_exec}/{total_tasks} tasks merged"
+            if e_all_done
+            else (
+                f"{active_exec} active · {merged_exec}/{total_tasks} merged"
+            )
+        )
+        e_hdr = Text(justify="center")
+        e_glyph = "✓" if e_all_done else ("●" if active_exec else "◌")
+        e_col = "#a6e3a1" if e_all_done else ("#c4b5fd" if active_exec else "#71717a")
+        e_hdr.append(f"{e_glyph} Exec Orchestrator", style=f"bold {e_col}")
+        e_hdr.append(" · ", style="#52525b")
+        if active_exec and not e_all_done:
+            e_hdr.append_text(
+                self._shimmer_text(e_lead_msg, self._shimmer_frame, dots=True)
+            )
+        else:
+            e_hdr.append(e_lead_msg, style="#a6e3a1" if e_all_done else "#a1a1aa")
+        exec_blocks.append(e_hdr)
+        exec_blocks.append(Text(""))
+
+        exec_cards: list[Panel] = []
+        for task in self.active_tasks[:9]:
+            msg = (task.status_message or "").strip()
+            waiting_h = "waiting for holdout" in msg.lower()
+            h_ready = task.id in ready_holdouts or not show_tester_lane
+            if task.status == TaskStatus.MERGED:
+                glyph, color, border = "✓", "#a6e3a1", "#16a34a"
+                st_line = msg or "Merged"
+                badge, badge_col = "merged ✓", "#a6e3a1"
+            elif task.status == TaskStatus.VERIFIED:
+                glyph, color, border = "✓", "#22d3ee", "#0891b2"
+                st_line = msg or "Verified — ready to merge"
+                badge, badge_col = "holdouts ✓", "#a6e3a1"
+            elif task.status == TaskStatus.ESCALATED:
+                glyph, color, border = "✗", "#f38ba8", "#dc2626"
+                st_line = msg or "Escalated for fix"
+                badge, badge_col = "needs fix", "#f38ba8"
+            elif waiting_h:
+                glyph, color, border = "◌", "#fbbf24", "#d97706"
+                st_line = msg
+                badge, badge_col = "waiting on holdouts", "#fbbf24"
+            elif task.status == TaskStatus.IN_PROGRESS:
+                glyph, color, border = "●", "#c4b5fd", "#7c3aed"
+                st_line = msg or (task.title or "Implementing")
+                badge = "holdouts ✓" if h_ready else ""
+                badge_col = "#a6e3a1" if h_ready else "#fbbf24"
+            elif task.status == TaskStatus.READY:
+                glyph, color, border = "◌", "#c4b5fd", "#3f3f46"
+                st_line = task.title or "Ready to claim"
+                badge, badge_col = "READY", "#c4b5fd"
+            else:
+                glyph, color, border = "·", "#52525b", "#3f3f46"
+                st_line = task.title or task.status.value
+                badge, badge_col = task.status.value, "#52525b"
+            exec_cards.append(
+                self._orchestrator_card(
+                    f"Task {task.id} agent",
+                    glyph,
+                    color,
+                    st_line,
+                    badge=badge,
+                    badge_color=badge_col,
+                    border_style=border,
+                )
+            )
+        exec_blocks.append(self._orchestrator_row(exec_cards, cols))
+        if blocks:
+            blocks.append(Rule(style="#3f3f46"))
+        blocks.append(Group(*exec_blocks))
+        return Group(*blocks)
+
     def _build_overview_tab(self, active: RunRecord) -> RenderableType:
         pct, stages = self._pipeline_stages(active)
         run_heading = active.title or active.id
@@ -4469,22 +4862,51 @@ class MachinaTUI(App[None]):
             current_stage_style = activity_indicator[1]
 
         is_fast = self._is_fast_run(active)
-        header_txt = Text()
+        bar_color = (
+            "#f38ba8"
+            if aborted_by_user or active.status == RunStatus.FAILED
+            else (
+                "#a6e3a1"
+                if active.status == RunStatus.COMPLETED
+                else ("#fbbf24" if is_fast else _BRAND_PURPLE)
+            )
+        )
+        title_line = Text(no_wrap=False)
         if is_fast:
-            header_txt.append("⚡ ", style="bold #fbbf24")
-        header_txt.append(run_heading, style="bold #f4f4f5")
+            title_line.append("⚡ ", style="bold #fbbf24")
+        title_line.append(run_heading, style="bold #f4f4f5")
         if is_fast:
-            header_txt.append("  ·  ", style="#52525b")
-            header_txt.append("FAST", style="bold #fbbf24")
-        header_txt.append("  ·  ", style="#52525b")
-        header_txt.append(f"{pct}%", style="bold #fbbf24" if is_fast else f"bold {_BRAND_PURPLE}")
-        header_txt.append("  ·  ", style="#52525b")
-        header_txt.append(current_stage_lbl, style=current_stage_style)
+            title_line.append("  ·  ", style="#52525b")
+            title_line.append("FAST", style="bold #fbbf24")
+        title_line.append("  ·  ", style="#52525b")
+        title_line.append(current_stage_lbl, style=current_stage_style)
 
+        try:
+            board_w = self.query_one("#live-board").size.width
+            avail_w = max(24, board_w - 4) if board_w > 0 else max(24, self.size.width - 28)
+        except Exception:  # noqa: BLE001
+            avail_w = 100
+        bar_w = max(16, min(40, avail_w - 16))
+        filled = max(0, min(bar_w, round(bar_w * (pct / 100.0))))
         run_elapsed = self._format_elapsed(
             active.created_at,
             active.updated_at if self._is_completed_run(active) else None,
         )
+        bar_line = Text(no_wrap=True)
+        if filled > 0:
+            bar_line.append("━" * filled, style=f"bold {bar_color}")
+        if bar_w - filled > 0:
+            bar_line.append("─" * (bar_w - filled), style="#3f3f46")
+        bar_line.append(f"  {pct}%", style=f"bold {bar_color}")
+        bar_line.append("  ·  ", style="#3f3f46")
+        bar_line.append(
+            run_elapsed,
+            style="#a1a1aa" if not self._is_completed_run(active) else "#52525b",
+        )
+        if aborted_by_user:
+            bar_line.append("  ·  ", style="#3f3f46")
+            bar_line.append("⏹ aborted", style="bold #f38ba8")
+        header_txt = Group(title_line, bar_line)
         activity_hdr = Text()
         activity_hdr.append("Activity", style="bold #71717a")
         activity_hdr.append("  ·  ", style="#3f3f46")
@@ -4602,7 +5024,10 @@ class MachinaTUI(App[None]):
                     for wlabel, wmsg in worker_items:
                         wline = Text(no_wrap=True, overflow="ellipsis")
                         wline.append("      ● ", style="#c4b5fd")
-                        wline.append(f"[{wlabel}] ", style="bold #c4b5fd")
+                        wline.append(
+                            f"[{self._format_worker_label(str(wlabel))}] ",
+                            style="bold #c4b5fd",
+                        )
                         wline.append(str(wmsg), style="#a1a1aa")
                         pipeline_lines.append(wline)
             elif key == "EXEC" and (st in ("active", "fail") or (st == "done" and active.status == RunStatus.RUNNING)):
@@ -4704,7 +5129,10 @@ class MachinaTUI(App[None]):
             else:
                 pipeline_lines.extend(pr_activity_lines)
 
-        rail_tbl = Group(*pipeline_lines)
+        orchestrator_view = self._build_orchestrator_grid(active, avail_w)
+        rail_tbl: RenderableType = (
+            orchestrator_view if orchestrator_view is not None else Group(*pipeline_lines)
+        )
 
         if is_fast and not self.active_tasks:
             metrics = active.baseline_metrics or {}
@@ -4723,7 +5151,7 @@ class MachinaTUI(App[None]):
             fast_blocks: list[RenderableType] = [
                 Text("Fast Burst", style="bold #fbbf24"),
                 Text(
-                    "  ⚡ Direct execution — skipped planning, DoR, approval & DoD gates.",
+                    "  ⚡ Skipped planning & approval — running Exec + Tester in parallel.",
                     style="#a1a1aa",
                 ),
             ]
@@ -4795,16 +5223,10 @@ class MachinaTUI(App[None]):
                 d_left.append("◐ ", style="#c4b5fd")
                 d_left.append(f"{draft_id} ", style="bold #e4e4e7")
                 d_left.append(draft_title, style="#f4f4f5")
-                d_right = Text()
-                d_right.append("      drafted", style="#c4b5fd")
+                d_right = Text(no_wrap=True, overflow="ellipsis")
+                d_right.append("drafted", style="#c4b5fd")
                 draft_row.add_row(d_left, d_right)
                 task_blocks.append(draft_row)
-                d_sub = Text(no_wrap=True, overflow="ellipsis")
-                d_sub.append("  ╰ ", style="#3f3f46")
-                d_sub.append("✦ planner", style="#c4b5fd")
-                d_sub.append(" · ", style="#52525b")
-                d_sub.append("added to task DAG — awaiting plan review", style="#a1a1aa")
-                task_blocks.append(d_sub)
                 if idx_d < len(planned_drafts) - 1:
                     task_blocks.append(Text(""))
         display_tasks = [] if show_planned_drafts else self.active_tasks
@@ -4839,59 +5261,39 @@ class MachinaTUI(App[None]):
             t_left.append(f"{task.id} ", style="bold #e4e4e7")
             t_left.append(task.title, style="#f4f4f5")
 
-            t_right = Text()
-            t_right.append(
-                f"{elapsed_str}   ",
-                style="bold #e4e4e7" if task.status == TaskStatus.IN_PROGRESS else "#71717a",
-            )
-            t_right.append(
-                state_label,
-                style=color if task.status != TaskStatus.PENDING else "#71717a",
-            )
-            row_tbl.add_row(t_left, t_right)
-            task_blocks.append(row_tbl)
-
-            agent_name = task.claimed_by
-            model_name = task.model_name
-            platform = task.platform
-            if agent_name and not model_name and ":" in agent_name:
-                agent_name, model_name = agent_name.split(":", 1)
-            if not platform and agent_name:
-                platform = "t3-code" if "t3" in agent_name.lower() else agent_name
-
-            sub = Text(no_wrap=True, overflow="ellipsis")
-            sub.append("  ╰ ", style="#3f3f46")
-            if model_name or agent_name:
-                icon = self._model_icon(model_name)
-                primary_label = model_name or f"@{agent_name}"
-                sub.append(f"{icon} {primary_label}", style=_BRAND_PURPLE)
-                if platform:
-                    sub.append(f" · {platform}", style="#71717a")
-            else:
-                sub.append("unassigned", style="#52525b")
-
             status_msg = task.status_message.strip()
             if not status_msg:
                 if task.status == TaskStatus.MERGED:
-                    status_msg = "Verified & merged into integration branch"
+                    status_msg = "Merged"
                 elif task.status == TaskStatus.VERIFIED:
-                    status_msg = "Passed DoD & holdout checks"
+                    status_msg = "Passed checks"
                 elif task.status == TaskStatus.IN_PROGRESS:
-                    status_msg = "Working in isolated git worktree..."
+                    status_msg = "Working…"
                 elif task.status == TaskStatus.READY:
-                    status_msg = "Waiting for agent to claim"
-            elif not pr_merged and status_msg.lower() == "completed & merged":
-                status_msg = "Verified & merged into integration branch"
-            if status_msg:
-                sub.append("   ", style="#52525b")
-                if task.status == TaskStatus.IN_PROGRESS:
-                    sub.append_text(
-                        self._shimmer_text(status_msg, self._shimmer_frame, dots=False)
-                    )
+                    status_msg = "Ready"
                 else:
-                    sub.append(status_msg, style="#a1a1aa")
+                    status_msg = state_label
+            elif not pr_merged and status_msg.lower() == "completed & merged":
+                status_msg = "Merged"
 
-            task_blocks.append(sub)
+            t_right = Text(no_wrap=True, overflow="ellipsis")
+            if task.status == TaskStatus.IN_PROGRESS:
+                t_right.append_text(
+                    self._shimmer_text(
+                        status_msg.rstrip(".…"),
+                        self._shimmer_frame,
+                        dots=True,
+                    )
+                )
+            else:
+                t_right.append(
+                    status_msg,
+                    style=color if task.status != TaskStatus.PENDING else "#71717a",
+                )
+            if elapsed_str and elapsed_str != "—":
+                t_right.append(f"  {elapsed_str}", style="#52525b")
+            row_tbl.add_row(t_left, t_right)
+            task_blocks.append(row_tbl)
             if task.depends_on:
                 dep_line = Text(no_wrap=True, overflow="ellipsis")
                 dep_line.append("  ↳ ", style="#3f3f46")
@@ -4907,12 +5309,22 @@ class MachinaTUI(App[None]):
             tail.extend([Rule(style="#3f3f46"), *convo_blocks])
         return Group(
             header_txt,
-            Rule(style="#8b5cf6"),
+            Text(""),
             rail_tbl,
             Rule(style="#8b5cf6"),
             *task_blocks,
             *tail,
         )
+
+    @staticmethod
+    def _format_worker_label(raw_label: str) -> str:
+        """Append 'agent' to planning worker labels (e.g. 'story S1' -> 'Story S1 agent')."""
+        label = " ".join(str(raw_label or "").strip().split())
+        if not label:
+            return ""
+        if label.lower().endswith("agent"):
+            return label[0].upper() + label[1:]
+        return f"{label[0].upper() + label[1:]} agent"
 
     @staticmethod
     def _humanize_text(text: str) -> str:
@@ -5039,6 +5451,16 @@ class MachinaTUI(App[None]):
         self, active: RunRecord | None = None
     ) -> dict[str, tuple[str, str]]:
         """Map each AC id to `(status, proof_text)` from live agent updates + DoD/holdout checks."""
+        if active is not None and active.status in (
+            RunStatus.PLANNING,
+            RunStatus.DOR_PENDING,
+            RunStatus.AWAITING_APPROVAL,
+        ):
+            return {
+                ac.id: ("pending", "Waiting for verification")
+                for story in self.active_stories
+                for ac in story.acceptance_criteria
+            }
         live_ac: dict[str, tuple[str, str]] = {}
         if active is not None:
             turns = [
@@ -5058,6 +5480,8 @@ class MachinaTUI(App[None]):
 
             for turn in turns:
                 if str(turn.get("role") or "").lower() != "status":
+                    continue
+                if str(turn.get("agent") or "").lower() == "planner":
                     continue
                 turn_text = str(turn.get("text") or "").strip()
                 if not turn_text:
@@ -6892,9 +7316,17 @@ class MachinaTUI(App[None]):
         return (
             f"FAST MODE ({profile.value}) in `{self.repo_path}`.\n\n"
             f"Request: {formatted_intent}\n\n"
-            "Skip Machina planning, DoR, approval, and DoD/holdout gates. "
-            "Implement the change directly on a branch, run quick targeted local "
-            f"checks if relevant, {demo_step} Report the PR URL back concisely."
+            "Skip Machina planning, DoR, and human approval — go straight into **Exec + Tester "
+            "in parallel**.\n"
+            "1. Under THIS thread, orchestrate two parallel lanes using child subagents "
+            "(fall back to sequential if unavailable):\n"
+            "   - **Exec Orchestrator**: implement the change on a branch, streaming live "
+            "milestones via `machina_fast_status`.\n"
+            "   - **Tester Orchestrator**: in parallel, write targeted tests / verification checks "
+            "for the requested behavior (do NOT wait for coding to finish before drafting tests).\n"
+            "2. Once implementation finishes, wait for tests to be ready (if still running), run "
+            "them, and fix any failures before proceeding.\n"
+            f"3. After tests pass, {demo_step} Report the PR URL back concisely."
         )
 
     async def _start_fast_run(
@@ -6922,7 +7354,7 @@ class MachinaTUI(App[None]):
             f"⚡ Continue {continue_run_id}" if continue_run_id else f"⚡ Fast {profile.value}"
         )
         self.query_one("#handoff-title", Static).update(
-            f"{title_prefix} · {self.repo_path.name} (skips planning/DoR/DoD)"
+            f"{title_prefix} · {self.repo_path.name} (Exec + Tester — skips planning)"
         )
         self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
         self.query_one("#handoff-box", Vertical).display = True
@@ -6987,8 +7419,9 @@ class MachinaTUI(App[None]):
                 'message="Planning T1: ...")` via the `machina` MCP server, one task at a time '
                 "before drafting the next, so Machina shows every task progressively.\n"
                 "Update the user stories, Given/When/Then Acceptance Criteria, contract, "
-                "request-specific Definition of Ready and Definition of Done items, task DAG, "
-                "and hidden holdout tests based on this feedback. Keep the DAG as wide as "
+                "request-specific Definition of Ready and Definition of Done items, and task DAG "
+                "based on this feedback (OMIT `holdouts` — the Tester agent writes them on this "
+                "warm Plan thread after the user approves). Keep the DAG as wide as "
                 "possible without shared-file conflicts: independent tasks with non-overlapping "
                 "allowed_files should have no depends_on so they run as parallel subagents; "
                 "add depends_on only for real ordering/shared-file constraints. Then call "
@@ -7011,19 +7444,18 @@ class MachinaTUI(App[None]):
                 '  6. "Submitting plan for review…"\n'
                 "Send a concise `machina_fast_status` update before every major step — never sit "
                 "silent for long stretches; these updates appear live in the Planner Conversation.\n"
-                "PLANNING FAN-OUT / FAN-IN: use child subagents under THIS SAME plan thread when "
-                "available (never separate top-level threads). As lead, first draft the high-level "
-                "story list + AC-ID boundaries; then FAN OUT independent planning jobs in parallel: "
-                "per-story subagents for story text + Given/When/Then ACs, a contract subagent for "
-                "interface contract sections, a DoR/DoD subagent for request-specific items, and "
-                "(only after ACs are finalized) holdout-test subagents per AC batch. Every subagent "
-                "streams progress with "
-                f'`machina_fast_status(run_id="{run.id}", message="...", worker="<label>")` '
-                "(e.g. worker='story S1', worker='contract', worker='holdouts AC-1..AC-3'); the "
-                "lead reports wave start/fan-in with worker='lead'. Then FAN IN: reconcile all "
-                "child outputs, verify every finalized AC has exactly one matching hidden holdout "
-                "test, resolve overlaps/contradictions, build the wide parallel task DAG, and "
-                "submit ONE plan. Fall back to sequential steps if child subagents are unavailable.\n"
+                "STREAMING PLANNING PIPELINE (Plan thread — do NOT write holdouts yet):\n"
+                "Run ONE focused agent per stage as a streaming assembly line under THIS SAME "
+                "plan thread (never launch separate top-level threads). As soon as the Story "
+                "agent finishes ONE story (e.g. Story A), immediately hand Story A to the single "
+                "AC agent while the Story agent continues writing Story B; as soon as ACs for A "
+                "are ready, hand them to the DoR/DoD agent, then to the Contract & DAG agent. "
+                "Do NOT wait for all stories to finish before starting ACs. Stream live progress "
+                f'with `machina_fast_status(run_id="{run.id}", message="...", worker="<role>")` '
+                "using worker='Story', worker='AC', worker='DoR/DoD', worker='Contract/DAG', and "
+                "worker='lead'. The AC agent MUST always name the exact AC ID and Story in its "
+                'status updates (e.g. "Writing AC-01 for Story A", "Writing AC-02 for Story B"). '
+                "Fall back to sequential steps if child subagents are unavailable.\n"
                 "As soon as each task is drafted, call "
                 f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
                 'description="...", depends_on=[...], allowed_files=[...], '
@@ -7041,12 +7473,15 @@ class MachinaTUI(App[None]):
                 "change, or a later integration step; if tasks must edit the same file, "
                 "serialize them explicitly in the dependency chain. Maximize independent "
                 "READY tasks in Wave 0 wherever the request can be split cleanly across files.\n"
-                "- Hidden holdout tests compiled from the ACs.\n"
                 "- Request-specific `definition_of_ready` and `definition_of_done` lists: each item "
                 "must name concrete behaviors, AC IDs, files, commands, or checks for THIS request "
                 "(no generic boilerplate). Pass both lists to `machina_submit_plan`.\n"
+                "- OMIT `holdouts` when calling `machina_submit_plan` — after the user approves "
+                "the plan, Machina will resume THIS SAME warm Plan thread as the Tester agent to "
+                "write hidden holdouts in parallel with Exec.\n"
                 "Then call "
-                f'`machina_submit_plan(run_id="{run.id}", ...)` via the `machina` MCP server.\n'
+                f'`machina_submit_plan(run_id="{run.id}", title="<short 3-6 word title>", ...)` '
+                "via the `machina` MCP server.\n"
                 "Stop after submitting the plan — do NOT run any automated checks or start "
                 "implementing code; Machina will show the plan for the user to review and Confirm."
             )
@@ -7136,7 +7571,7 @@ class MachinaTUI(App[None]):
             self._update_agent_thread_status()
 
     async def _confirm_plan_and_dispatch_exec(self, active: RunRecord) -> None:
-        """Approve the confirmed plan, unlock Wave 0, and hand off straight to the Exec thread."""
+        """Approve the confirmed plan, unlock Wave 0, and dispatch Exec ∥ Tester in parallel."""
         self._exec_dispatch_inflight.add(active.id)
         try:
             async def _approve(s: MachinaStore) -> dict[str, Any]:
@@ -7148,16 +7583,71 @@ class MachinaTUI(App[None]):
             run_label = active.title or active.id
             self._show(
                 Text(
-                    f"✓ Confirmed {run_label} — handing off to Executor thread…",
+                    f"✓ Confirmed {run_label} — launching Exec thread & Tester agent in parallel…",
                     style="#a6e3a1",
                 ),
                 ttl=4.5,
             )
-            await self._dispatch_exec_for_run(active, ready_ids)
+            await asyncio.gather(
+                self._dispatch_exec_for_run(active, ready_ids),
+                self._dispatch_tester_for_run(active),
+                return_exceptions=True,
+            )
         except Exception as exc:  # noqa: BLE001
             self._show(Text(f"Confirm failed: {exc}", style="#f38ba8"))
         finally:
             self._exec_dispatch_inflight.discard(active.id)
+
+    async def _dispatch_tester_for_run(self, active: RunRecord) -> None:
+        """Resume the warm Plan thread as the Tester agent to write holdouts in parallel with Exec."""
+        metrics = dict(active.baseline_metrics or {})
+        if str(metrics.get("holdouts_status") or "").strip().lower() == "ready":
+            return
+        repo = active.repo_path or str(self.repo_path)
+        run_label = active.title or active.id
+        task_ids = [t.id for t in self.active_tasks] or []
+        task_list = ", ".join(task_ids) if task_ids else "all tasks in `machina_status`"
+        plan_tid = str(metrics.get("plan_thread_id") or self._t3_plan_thread_id or "").strip() or None
+        title = f"[tester] {run_label[:46]}"
+        prompt_text = (
+            f"The user has APPROVED Machina run `{active.id}` ({run_label}) in `{repo}`.\n\n"
+            "You are continuing on the WARM Plan thread as the **Tester Agent**. "
+            "The Exec Agent is ALREADY coding in parallel on a separate thread — do NOT edit "
+            "application code and do NOT touch task worktrees.\n\n"
+            f"Write hidden holdout tests for: {task_list}\n\n"
+            "1. FAN OUT parallel child subagents under THIS SAME Plan thread (one per task "
+            "or AC batch) so holdout writing finishes as fast as possible.\n"
+            "2. As each task's holdout tests are finished, immediately call:\n"
+            f'   `machina_submit_holdouts(run_id="{active.id}", task_id="T…", holdouts={{...}})`\n'
+            "   so the Exec Agent's `machina_verify_task` gate unlocks for that task right away "
+            "without waiting for the remaining tasks.\n"
+            "3. Stream live updates via "
+            f'`machina_fast_status(run_id="{active.id}", message="...", worker="holdouts T…")`.\n'
+            "4. Stop once every task's holdout tests have been submitted."
+        )
+        try:
+            if self._injected_t3_launcher is not None:
+                await self._injected_t3_launcher(repo, title, prompt_text)
+            else:
+                think_option_id, think_value = self._thinking_dispatch_option(
+                    self._t3_provider.strip(), self._t3_model.strip()
+                )
+                await asyncio.to_thread(
+                    dispatch_t3_prompt,
+                    repo_path=repo,
+                    title=title,
+                    prompt_text=prompt_text,
+                    existing_thread_id=plan_tid,
+                    provider="" if (plan_tid and self._t3_selection_auto) else self._t3_provider.strip(),
+                    model="" if (plan_tid and self._t3_selection_auto) else self._t3_model.strip(),
+                    thought_option_id=think_option_id,
+                    thought_level=think_value,
+                    timeout=30,
+                    which_fn=shutil.which,
+                    run_fn=subprocess.run,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"⚠ Tester dispatch failed: {exc}", style="#fbbf24"), ttl=6.0)
 
     async def _dispatch_exec_for_run(
         self,
@@ -7222,7 +7712,11 @@ class MachinaTUI(App[None]):
             "under the task's section in Machina Conversation and on its task row/Activity.\n"
             "   d. Implement and commit ONLY inside its isolated git worktree, aligned with "
             "`allowed_files`.\n"
-            "   e. Verify in Docker via `machina_verify_task(run_id, task_id)` — if it fails, "
+            "   e. Verify in Docker via `machina_verify_task(run_id, task_id)` — if it returns "
+            "`waiting_for_holdouts: true`, the Tester agent is still finishing that task's "
+            "holdouts in parallel on the Plan thread: report `Waiting for holdout tests…`, "
+            "wait briefly, and call `machina_verify_task` again (do NOT treat that as a failure "
+            "or edit code). If verification fails with a real error, "
             "IMMEDIATELY report the failing check/AC, then report a fixing/retrying update such "
             'as "AC-9 failed — fixing issues & retrying attempt 2…"; after fixing report '
             '"Retrying verification (attempt 2)…" before calling verify again. Only report '

@@ -98,7 +98,7 @@ class MachinaEngine:
         stories: list[Story],
         contract: str,
         tasks: list[TaskSpec],
-        holdouts: dict[str, str],
+        holdouts: dict[str, str] | None = None,
         run_id: str | None = None,
         title: str | None = None,
         definition_of_ready: list[str] | None = None,
@@ -168,7 +168,8 @@ class MachinaEngine:
             yaml.safe_dump({"definition_of_done": dod_items}, sort_keys=False),
             encoding="utf-8",
         )
-        for filename, content in holdouts.items():
+        holdouts_map = dict(holdouts or {})
+        for filename, content in holdouts_map.items():
             # Prevent path traversal outside holdouts/
             clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
             target = (h_dir / clean_rel).resolve()
@@ -197,7 +198,12 @@ class MachinaEngine:
         await self.store.append_event(
             rid,
             "plan_submitted",
-            {"profile": profile.value, "task_count": len(tasks), "holdout_files": list(holdouts)},
+            {
+                "profile": profile.value,
+                "task_count": len(tasks),
+                "holdout_files": list(holdouts_map),
+                "holdouts_deferred": not bool(holdouts_map),
+            },
         )
 
         story_lbl = "story" if len(stories) == 1 else "stories"
@@ -213,6 +219,14 @@ class MachinaEngine:
             )
             upd_metrics["definition_of_ready"] = dor_items
             upd_metrics["definition_of_done"] = dod_items
+            if holdouts_map:
+                upd_metrics["holdouts_status"] = "ready"
+                upd_metrics["holdouts_ready_tasks"] = [t.id for t in tasks]
+                upd_metrics["holdout_files"] = sorted(holdouts_map.keys())
+            else:
+                upd_metrics["holdouts_status"] = "pending"
+                upd_metrics["holdouts_ready_tasks"] = []
+                upd_metrics["holdout_files"] = []
             upd_metrics.pop("planned_tasks", None)
             upd_metrics.pop("status_message", None)
             await self.store.update_run_metrics(rid, upd_metrics)
@@ -448,10 +462,96 @@ class MachinaEngine:
         )
         return {"run_id": run_id, "task_id": clean_task, "status_message": clean}
 
+    async def submit_holdouts(
+        self,
+        run_id: str,
+        holdouts: dict[str, str],
+        *,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist hidden holdout tests for a run (optionally scoped to one task) and mark ready.
+
+        Called by the Tester agent (running on the warm Plan thread in parallel with Exec).
+        Validates every path stays strictly inside `.machina/runs/<id>/holdouts/`.
+        """
+        run = await self.store.get_run(run_id)
+        self._ensure_run_not_aborted(run, run_id)
+        assert run is not None
+        h_dir = holdouts_dir(Path(run.repo_path), run_id)
+        h_dir.mkdir(parents=True, exist_ok=True)
+        written: list[str] = []
+        for filename, content in (holdouts or {}).items():
+            clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
+            target = (h_dir / clean_rel).resolve()
+            if not str(target).startswith(str(h_dir.resolve())):
+                raise ValueError(f"Holdout path escapes holdouts directory: {filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            written.append(clean_rel.as_posix())
+
+        tasks = await self.store.list_tasks(run_id)
+        all_task_ids = [t.id for t in tasks]
+        metrics = dict(run.baseline_metrics or {})
+        ready_set = {str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)}
+        if task_id and str(task_id).strip():
+            clean_tid = str(task_id).strip()
+            ready_set.add(clean_tid)
+        else:
+            ready_set.update(all_task_ids)
+        files_set = {str(f) for f in (metrics.get("holdout_files") or []) if str(f)}
+        files_set.update(written)
+
+        metrics["holdouts_ready_tasks"] = sorted(ready_set)
+        metrics["holdout_files"] = sorted(files_set)
+        all_ready = bool(all_task_ids) and all(tid in ready_set for tid in all_task_ids)
+        metrics["holdouts_status"] = "ready" if all_ready else "writing"
+        workers = dict(metrics.get("holdouts_workers") or {})
+        w_key = f"holdouts {task_id.strip()}" if task_id and task_id.strip() else "tester"
+        workers[w_key] = f"✓ {len(written)} holdout file(s) ready"
+        metrics["holdouts_workers"] = workers
+        await self.store.update_run_metrics(run_id, metrics)
+        await self.store.append_event(
+            run_id,
+            "holdouts_submitted",
+            {
+                "task_id": (task_id or "").strip(),
+                "files": written,
+                "ready_tasks": sorted(ready_set),
+                "all_ready": all_ready,
+            },
+            task_id=(task_id or "").strip() or None,
+        )
+        return {
+            "run_id": run_id,
+            "task_id": (task_id or "").strip() or None,
+            "files": written,
+            "ready_tasks": sorted(ready_set),
+            "all_ready": all_ready,
+            "holdouts_status": metrics["holdouts_status"],
+        }
+
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
         run = await self.store.get_run(run_id)
         self._ensure_run_not_aborted(run, run_id)
+        assert run is not None
+        metrics = dict(run.baseline_metrics or {})
+        holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
+        ready_tasks = {str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)}
+        if holdouts_status in ("pending", "writing") and task_id not in ready_tasks:
+            wait_msg = f"Waiting for holdout tests ({task_id})…"
+            await self.update_task_status(run_id, task_id, wait_msg)
+            return {
+                "run_id": run_id,
+                "task_id": task_id,
+                "passed": False,
+                "waiting_for_holdouts": True,
+                "status": "waiting_for_holdouts",
+                "message": (
+                    f"Holdout tests for {task_id} are not ready yet — wait for the Tester agent "
+                    "to submit holdouts and call machina_verify_task again."
+                ),
+            }
         task_before = await self.store.get_task(run_id, task_id)
         attempts_before = task_before.attempts if task_before is not None else 0
         max_retries = task_before.max_retries if task_before is not None else 3

@@ -4786,21 +4786,77 @@ async def test_tui_planning_subagent_progress_in_activity_and_conversation(tmp_p
     console.print(app._build_overview_tab(run))
     activity = console.export_text()
     assert "3 planning subagents active" in activity
-    assert "[story S1]" in activity
+    assert "%" in activity
+    assert "0%" not in activity
+    assert "[Story S1 agent]" in activity
     assert "Drafting story + ACs…" in activity
-    assert "[contract]" in activity
+    assert "[Contract agent]" in activity
     assert "Drafting interface contract…" in activity
-    assert "[holdouts AC-1..AC-2]" in activity
+    assert "[Holdouts AC-1..AC-2 agent]" in activity
     assert "Writing hidden tests…" in activity
 
     convo_console = Console(width=140, record=True)
     for block in app._build_conversation_blocks(run):
         convo_console.print(block)
     convo = convo_console.export_text()
-    assert "[lead] FAN OUT: story S1, contract, holdouts" in convo
-    assert "[story S1] Drafting story + ACs…" in convo
-    assert "[holdouts AC-1..AC-2] Writing hidden tests…" in convo
+    assert "▸ Lead agent" in convo
+    assert "FAN OUT: story S1, contract, holdouts" in convo
+    assert "▸ Story S1 agent" in convo
+    assert "Drafting story + ACs…" in convo
+    assert "▸ Holdouts AC-1..AC-2 agent" in convo
+    assert "Writing hidden tests…" in convo
     assert convo.count("Planner") == 1
+
+
+@pytest.mark.asyncio
+async def test_tui_planner_turns_never_mark_ac_proofs_verified(tmp_path: Path) -> None:
+    """Planner status updates mentioning AC IDs and 'complete' must stay pending."""
+    from machina.models import AcceptanceCriterion, Story
+
+    run = RunRecord(
+        id="run-ac-pending",
+        title="Trash icon",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="pending",
+        status=RunStatus.AWAITING_APPROVAL,
+        baseline_metrics={
+            "turns": [
+                {
+                    "role": "status",
+                    "agent": "planner",
+                    "text": "[story S1] Story S1 planning complete: drafted AC-01",
+                },
+                {
+                    "role": "status",
+                    "agent": "planner",
+                    "text": "[holdouts AC-01] Finished authoring holdout test for AC-01",
+                },
+            ],
+        },
+    )
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_stories = [
+        Story(
+            id="S1",
+            run_id=run.id,
+            title="Trash control",
+            story_text="As a user I want a trash icon.",
+            acceptance_criteria=[
+                AcceptanceCriterion(
+                    id="AC-01",
+                    given="a completed run",
+                    when="sidebar renders",
+                    then="trash icon appears",
+                )
+            ],
+        )
+    ]
+    app.active_gates = []
+    app.active_events = []
+    proofs = app._resolve_ac_proofs(run)
+    assert proofs["AC-01"] == ("pending", "Waiting for verification")
 
 
 @pytest.mark.asyncio

@@ -102,8 +102,12 @@ def _discover_descendant_threads(
     *,
     start_rpc_id: int,
     timeout: float,
-) -> tuple[list[tuple[str, str]], int]:
-    """Find active child/subagent threads under `root_ids` (deepest descendants first)."""
+) -> tuple[list[tuple[str, str, str]], dict[str, str], int]:
+    """Find active child/subagent threads under `root_ids` (deepest descendants first).
+
+    Returns `(descendants, run_ids_by_thread, next_rpc_id)` where each descendant
+    entry is `(thread_id, task_id, latest_run_id)`.
+    """
     rpc_id = start_rpc_id
     all_threads: list[dict[str, Any]] = []
     cursor: int | None = None
@@ -146,15 +150,19 @@ def _discover_descendant_threads(
             break
 
     children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    run_ids_by_thread: dict[str, str] = {}
     for thread in all_threads:
         parent_id = str(thread.get("parentThreadId") or "").strip()
         tid = str(thread.get("threadId") or thread.get("id") or "").strip()
+        latest_run_id = str(thread.get("latestRunId") or "").strip()
+        if tid and latest_run_id:
+            run_ids_by_thread[tid] = latest_run_id
         if parent_id and tid:
             children_by_parent.setdefault(parent_id, []).append(thread)
 
     seen: set[str] = set(root_ids)
     queue: list[str] = list(root_ids)
-    descendants: list[tuple[str, str]] = []
+    descendants: list[tuple[str, str, str]] = []
     while queue:
         parent = queue.pop(0)
         for child in children_by_parent.get(parent, ()):
@@ -167,12 +175,13 @@ def _discover_descendant_threads(
                 or child.get("delegatedTaskId")
                 or ""
             ).strip()
-            descendants.append((cid, task_id))
+            latest_run_id = str(child.get("latestRunId") or "").strip()
+            descendants.append((cid, task_id, latest_run_id))
             queue.append(cid)
 
     # Stop deepest subagents before their parent subagents / top-level threads.
     descendants.reverse()
-    return descendants, rpc_id
+    return descendants, run_ids_by_thread, rpc_id
 
 
 def interrupt_t3_threads(
@@ -276,7 +285,7 @@ def interrupt_t3_threads(
                 timeout=timeout,
             )
 
-        descendants, rpc_id = _discover_descendant_threads(
+        descendants, run_ids_by_thread, rpc_id = _discover_descendant_threads(
             requester,
             mcp_url,
             session_headers,
@@ -315,25 +324,35 @@ def interrupt_t3_threads(
             )
             return not is_error
 
+        def _stop_thread(thread_id: str, latest_run_id: str = "") -> bool:
+            interrupt_args: dict[str, Any] = {
+                "threadId": thread_id,
+                "reason": reason,
+                "stop": True,
+            }
+            if latest_run_id:
+                interrupt_args["runId"] = latest_run_id
+            stopped = _call_tool("t3_thread_interrupt", interrupt_args)
+            if not stopped:
+                force_args: dict[str, Any] = {"threadId": thread_id}
+                if latest_run_id:
+                    force_args["runId"] = latest_run_id
+                stopped = _call_tool("t3_thread_force_stop", force_args)
+            return stopped
+
         # Stop active subagents/delegates first so they cannot wake the parent thread.
-        for child_tid, task_id in descendants:
+        for child_tid, task_id, latest_run_id in descendants:
             stopped = False
             if task_id:
                 stopped = _call_tool(
                     "task_cancel", {"taskId": task_id, "reason": reason}
                 )
             if not stopped:
-                stopped = _call_tool(
-                    "t3_thread_interrupt",
-                    {"threadId": child_tid, "reason": reason, "stop": True},
-                )
+                stopped = _stop_thread(child_tid, latest_run_id)
             result[child_tid] = stopped
 
         for tid in ids:
-            result[tid] = _call_tool(
-                "t3_thread_interrupt",
-                {"threadId": tid, "reason": reason, "stop": True},
-            )
+            result[tid] = _stop_thread(tid, run_ids_by_thread.get(tid, ""))
     except Exception:  # noqa: BLE001, S110
         pass
     finally:

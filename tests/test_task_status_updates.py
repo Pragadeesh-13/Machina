@@ -310,3 +310,68 @@ def test_skill_md_documents_report_status_in_coder_session() -> None:
     assert "Implementing changes…" in coder_section
     assert "Running tests…" in coder_section
     assert "Committing changes…" in coder_section
+
+@pytest.mark.asyncio
+async def test_merge_task_holds_per_run_merge_lock(tmp_path: Path) -> None:
+    from contextlib import asynccontextmanager
+
+    run, task = _make_run_and_task(
+        tmp_path,
+        status=TaskStatus.VERIFIED,
+        branch_name="machina/run-test1234/task/T1",
+        worktree_path=str(tmp_path / "wt"),
+    )
+    lock_events: list[tuple[str, str]] = []
+
+    class _LockStore(_FakeStore):
+        @asynccontextmanager
+        async def run_merge_lock(self, run_id: str):
+            lock_events.append(("enter", run_id))
+            try:
+                yield
+            finally:
+                lock_events.append(("exit", run_id))
+
+    store = _LockStore(run, task)
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+    seen_during_merge: list[list[tuple[str, str]]] = []
+    fake_wm = MagicMock()
+
+    def _fake_merge_branch(*_args: object, **_kwargs: object) -> str:
+        seen_during_merge.append(list(lock_events))
+        return "deadbeef"
+
+    fake_wm.merge_task_branch.side_effect = _fake_merge_branch
+
+    class _FakeRunGraph:
+        async def ainvoke(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+    with (
+        patch("machina.engine.WorktreeManager", return_value=fake_wm),
+        patch.object(engine, "_run_graph", return_value=_FakeRunGraph()),
+    ):
+        await engine.merge_task(run.id, task.id, run_integration_check=False)
+
+    assert seen_during_merge == [[("enter", run.id)]]
+    assert lock_events == [("enter", run.id), ("exit", run.id)]
+
+
+@pytest.mark.asyncio
+async def test_update_task_status_empty_task_id_records_parent_wave_update(tmp_path: Path) -> None:
+    run, task = _make_run_and_task(tmp_path, status=TaskStatus.READY)
+    store = _FakeStore(run, task)
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+
+    res = await engine.update_task_status(
+        run.id,
+        "",
+        "Wave 0: starting parallel subagents T1, T2…",
+    )
+    assert res["task_id"] == ""
+    turns = store.run.baseline_metrics.get("turns") or []
+    assert turns[-1]["role"] == "status"
+    assert turns[-1]["task_id"] == ""
+    assert turns[-1]["text"].startswith("Wave 0: starting parallel subagents")
+    assert store.task.status_message == ""
+

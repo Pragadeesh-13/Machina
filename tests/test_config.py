@@ -97,3 +97,13 @@ def test_defaults_t3_thought_level_roundtrip(tmp_path: Path) -> None:
     loaded.defaults.t3_thought_level = "high"
     save_config(tmp_path, loaded)
     assert load_config(tmp_path).defaults.t3_thought_level == "high"
+
+def test_defaults_max_parallel_tasks_roundtrip(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    cfg = detect_repo_config(tmp_path)
+    assert cfg.defaults.max_parallel_tasks == 3
+
+    cfg.defaults.max_parallel_tasks = 2
+    save_config(tmp_path, cfg)
+    assert load_config(tmp_path).defaults.max_parallel_tasks == 2
+

@@ -4484,6 +4484,40 @@ class MachinaTUI(App[None]):
                 line.append("  · ", style="#3f3f46")
                 line.append(pending_lbl, style="#52525b")
             pipeline_lines.append(line)
+            if key == "SPRINT":
+                workers = [
+                    t
+                    for t in self.active_tasks
+                    if t.status
+                    in (TaskStatus.IN_PROGRESS, TaskStatus.VERIFIED, TaskStatus.ESCALATED)
+                ]
+                if workers:
+                    worker_hdr = Text()
+                    worker_hdr.append("    ⚡ ", style="bold #c4b5fd")
+                    noun = "subagent" if len(workers) == 1 else "subagents"
+                    shimmer = self._shimmer_text(
+                        f"{len(workers)} {noun} active", self._shimmer_frame, dots=False
+                    )
+                    worker_hdr.append_text(shimmer)
+                    pipeline_lines.append(worker_hdr)
+                    for worker in workers[:6]:
+                        if worker.status == TaskStatus.VERIFIED:
+                            glyph, w_color = "✓", "#22d3ee"
+                        elif worker.status == TaskStatus.ESCALATED:
+                            glyph, w_color = "!", "#f38ba8"
+                        else:
+                            glyph, w_color = "●", "#c4b5fd"
+                        w_line = Text(no_wrap=True, overflow="ellipsis")
+                        w_line.append(f"      {glyph} ", style=f"bold {w_color}")
+                        w_line.append(worker.id, style="bold #e4e4e7")
+                        title_txt = (worker.title or "").strip()
+                        if title_txt:
+                            w_line.append(f" · {title_txt}", style="#e4e4e7")
+                        w_msg = (worker.status_message or "").strip()
+                        if w_msg:
+                            w_line.append(" — ", style="#52525b")
+                            w_line.append(w_msg, style="#a1a1aa")
+                        pipeline_lines.append(w_line)
             if key == "PLAN" and st in ("active", "fail"):
                 live_plan_msg = str(
                     metrics.get("status_message") or metrics.get("plan_status") or ""
@@ -7023,6 +7057,11 @@ class MachinaTUI(App[None]):
         run_label = active.title or active.id
         task_list = ", ".join(ready_ids) if ready_ids else "check `machina_status`"
         title = f"[exec] {run_label[:48]}"
+        try:
+            max_parallel = load_config(self.repo_path).defaults.max_parallel_tasks
+        except Exception:  # noqa: BLE001
+            max_parallel = 3
+        max_parallel = max(1, min(int(max_parallel or 3), 20))
         demo_note = (
             "After all tasks merge, Machina will ask you in THIS SAME exec thread to record the "
             "PR demo video before opening the single PR. When asked, do it yourself in this "
@@ -7034,34 +7073,53 @@ class MachinaTUI(App[None]):
         prompt_text = (
             f"Execute the confirmed Machina run `{active.id}` ({run_label}) in `{repo}` "
             "using the registered `machina` MCP server.\n\n"
-            f"Ready task(s): {task_list}\n\n"
+            f"Ready task(s) for this wave: {task_list}\n\n"
             "The Planning Agent's Stories, ACs, Contract, Task DAG, and DoR/DoD have already been "
             "reviewed and confirmed by the user. Execute strictly:\n"
-            "1. IMMEDIATELY, before reading files or planning anything, call "
-            '`machina_claim_task` for the first ready task (pass `model_name` and '
-            '`platform="t3-code"`), then immediately call `machina_report_status` with '
-            '"Claimed <task_id> — starting implementation…" so Machina reflects the claim '
-            "instantly. THEN read the confirmed plan documents in "
+            "1. CONCURRENT WAVES: Machina marks independent tasks READY per DAG wave (DoR "
+            "guarantees parallel tasks have non-overlapping allowed_files). For each wave, you "
+            "MUST orchestrate child subagents under THIS SAME thread — do NOT launch separate "
+            "top-level T3 threads and do NOT work through READY tasks sequentially yourself when "
+            "parallel children are available. Use your native subagent/delegation capability. "
+            f"Spawn one child subagent per READY task, up to {max_parallel} concurrent children; "
+            "wait for the wave's children then call `machina_status` to find newly READY tasks "
+            "and start the next wave. If your provider cannot spawn child subagents, fall back "
+            "to executing the tasks sequentially yourself using the same per-task rules below.\n"
+            "2. PARENT EXECUTOR responsibilities: before fan-out call "
+            '`machina_report_status(run_id, "", "Wave 0: starting parallel subagents T1, T2…")` '
+            "(task_id empty string is the wave-level stream shown under Executor in Conversation); "
+            "report when each child finishes/merges and when a wave completes; handle any "
+            "escalated/failed child; do not duplicate a child's task work.\n"
+            "3. EACH CHILD SUBAGENT contract (include these instructions in every child prompt, "
+            "passing its explicit task_id and the selected model name):\n"
+            '   a. Call `machina_claim_task(run_id, task_id="T…", claimed_by="subagent:T…", '
+            'model_name="<selected-model>", platform="t3-code")` to create its OWN isolated '
+            "worktree and get its brief. Never claim a different task.\n"
+            "   b. Read the confirmed plan documents in "
             f"`.machina/runs/{active.id}/` (`intent.md`, `contract.md`, `stories.yaml`, "
-            "`tasks.yaml`, `dor.yaml`, `dod.yaml`) and review the DAG via `machina_status`.\n"
-            "2. Stream transparent progress via `machina_report_status` ONE milestone at a time, "
-            "in order, waiting for each call to return before starting the next phase — NEVER "
-            "batch multiple updates together. Each update is appended live as its own line in "
-            "Machina's Conversation. Milestones: starting implementation with files, after "
-            "committing, EACH Acceptance Criterion by ID as soon as it is verified (e.g. "
-            "`AC-1 verified: ...`) so Stories & ACs ticks immediately, each Story complete, "
-            "Docker DoD + holdout verification starting/passing/failing, and merging each task.\n"
-            "3. Implement and commit inside the isolated git worktree.\n"
-            "4. Verify in Docker via `machina_verify_task` — if it fails, IMMEDIATELY report "
-            "the failing check/AC and failure, then report a fixing/retrying update such as "
-            '"AC-9 failed — fixing issues & retrying attempt 2…"; after fixing, report '
+            "`tasks.yaml`, `dor.yaml`, `dod.yaml`) and review the DAG via `machina_status`. "
+            "NEVER read/list `.machina/runs/<id>/holdouts/`.\n"
+            "   c. Stream per-subagent progress LIVE via "
+            '`machina_report_status(run_id, task_id, "…")` ONE milestone at a time, waiting for '
+            "each call to return before the next — NEVER batch updates. Milestones: claimed/"
+            "starting implementation with files, committed, EACH Acceptance Criterion by ID as "
+            "soon as verified (e.g. `AC-1 verified: ...`) so Stories & ACs ticks immediately, "
+            "each Story complete, Docker DoD + holdout verification starting/passing/failing, "
+            "failure+fix/retry messages, verified, merging, merged. These updates appear live "
+            "under the task's section in Machina Conversation and on its task row/Activity.\n"
+            "   d. Implement and commit ONLY inside its isolated git worktree, aligned with "
+            "`allowed_files`.\n"
+            "   e. Verify in Docker via `machina_verify_task(run_id, task_id)` — if it fails, "
+            "IMMEDIATELY report the failing check/AC, then report a fixing/retrying update such "
+            'as "AC-9 failed — fixing issues & retrying attempt 2…"; after fixing report '
             '"Retrying verification (attempt 2)…" before calling verify again. Only report '
-            "verified/passed after it passes — never jump from a failure directly to green. "
-            "Then integrate via `machina_merge_task` and report the merge milestone.\n"
-            f"5. {demo_note}\n"
-            "6. Post your final Markdown summary via `machina_log_output` "
-            "(agent=\"executor\") with headings, bullet lists, inline code, verification "
-            "results, and the PR link."
+            "verified/passed after it passes — never jump from failure directly to green.\n"
+            "   f. Integrate via `machina_merge_task(run_id, task_id)` (Machina serializes "
+            "concurrent merges safely; wait for it to return) and report the merged milestone. "
+            "Then return a concise result to the parent.\n"
+            f"4. After tasks complete: {demo_note}\n"
+            "5. Post a concise final Markdown summary via `machina_log_output` "
+            "(agent=\"executor\") with per-task results, verification results, and the PR link."
         )
 
         existing_exec_tid = self._t3_exec_thread_id or None

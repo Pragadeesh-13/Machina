@@ -127,3 +127,35 @@ def test_sync_integration_branch_merges_cleanly_and_detects_conflicts(tmp_path: 
     with pytest.raises(MergeConflictError) as exc_info:
         mgr.sync_integration_branch("run-sync1", integration, "main", fetch=False)
     assert "app.py" in exc_info.value.conflicting_files
+
+def test_merge_task_branch_uses_unique_merge_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+    integration = mgr.ensure_integration_branch("run-u1", base_commit)
+    branch, wt = mgr.create_worktree("run-u1", "T1", integration)
+    (wt / "app.py").write_text("def greet():\n    return 'unique'\n", encoding="utf-8")
+    mgr.commit_all(wt, "feat: unique merge path")
+
+    added_paths: list[str] = []
+    original_git = WorktreeManager._git
+
+    def _spy_git(
+        self: WorktreeManager,
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        if len(args) >= 3 and args[0] == "worktree" and args[1] == "add":
+            added_paths.append(args[2])
+        return original_git(self, args, cwd=cwd, check=check)
+
+    monkeypatch.setattr(WorktreeManager, "_git", _spy_git)
+    mgr.merge_task_branch("run-u1", "T1", branch, integration)
+    assert added_paths
+    assert Path(added_paths[0]).name.startswith("_merge_T1_")
+    assert Path(added_paths[0]).name != "_integration"
+    assert not Path(added_paths[0]).exists()
+

@@ -30,3 +30,9 @@ Machina enforces deterministic software-engineering gates in code (LangGraph + P
    - Never claim completion until `machina_verify_task` returns `passed: true`.
 6. Call `machina_merge_task(run_id, task_id)` to land your verified branch into the topological merge queue and unlock downstream tasks.
 7. If blocked or handing off, call `machina_release_task(run_id, task_id, reason)`.
+
+## 3. Concurrent Waves (Executor Subagents)
+- The executor agent orchestrates parallel child subagents under its own T3 thread for independent `READY` tasks in the same DAG wave (DoR prevents overlapping `allowed_files`).
+- Each child gets an explicit `task_id`, calls `machina_claim_task(run_id, task_id=...)`, works only in its isolated worktree, and streams milestones with `machina_report_status(run_id, task_id, message)` as its own per-task progress stream.
+- The parent executor reports wave-level status with `machina_report_status(run_id, "", message)` and waits for the wave's children before checking `machina_status` for the next wave.
+- Concurrent `machina_merge_task` calls are serialized safely by Machina; keep merges as the last step after Docker verification passes.

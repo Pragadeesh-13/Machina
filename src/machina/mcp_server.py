@@ -151,7 +151,7 @@ async def machina_report_status(
     task_id: str,
     message: str,
 ) -> dict[str, Any]:
-    """Stream a concise milestone update for the active task (shown in Machina Activity and appended directly to Conversation, e.g. verifying each Acceptance Criterion, story completion, DoD checks, and merge)."""
+    """Stream a concise milestone update for a task/subagent (shown in Machina Activity and appended directly to Conversation). Pass the task's id so parallel subagent progress is tracked per task; pass `task_id=""` for parent/executor wave-level updates."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         return await engine.update_task_status(run_id, task_id, message)

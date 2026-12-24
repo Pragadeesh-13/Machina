@@ -6,6 +6,7 @@ import fnmatch
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 from machina.config import worktrees_dir
@@ -352,9 +353,11 @@ class WorktreeManager:
         This avoids touching the user's primary repository checkout.
         Returns the resulting commit SHA on `integration_branch`.
         """
-        merge_wt = worktrees_dir(self.repo_path, run_id) / "_integration"
-        if merge_wt.exists():
-            self.remove_worktree(merge_wt)
+        merge_root = worktrees_dir(self.repo_path, run_id)
+        legacy_merge_wt = merge_root / "_integration"
+        if legacy_merge_wt.exists():
+            self.remove_worktree(legacy_merge_wt)
+        merge_wt = merge_root / f"_merge_{task_id}_{uuid.uuid4().hex[:8]}"
 
         merge_wt.parent.mkdir(parents=True, exist_ok=True)
         self._git(["worktree", "add", str(merge_wt), integration_branch])

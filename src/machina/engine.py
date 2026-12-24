@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,19 @@ class MachinaEngine:
         self.store = store
         self.checkpointer = checkpointer or store.checkpointer()
         self.docker_runner = docker_runner
+        self._fallback_merge_locks: dict[str, asyncio.Lock] = {}
+
+    @asynccontextmanager
+    async def _merge_run_lock(self, run_id: str):
+        """Serialize merges for one run across engine instances/processes."""
+        lock_fn = getattr(self.store, "run_merge_lock", None)
+        if callable(lock_fn):
+            async with lock_fn(run_id):
+                yield
+            return
+        lock = self._fallback_merge_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
+            yield
 
     def _run_graph(self) -> Any:
         return build_run_graph(
@@ -379,23 +394,28 @@ class MachinaEngine:
         task_id: str,
         message: str,
     ) -> dict[str, Any]:
-        """Persist a live milestone update from the working agent (Activity + Conversation)."""
+        """Persist a live milestone update from the working agent (Activity + Conversation).
+
+        Pass `task_id=""` for parent/executor wave-level updates that are not tied to one task.
+        """
         clean = " ".join(message.strip().splitlines())[:260]
-        await self.store.update_task(run_id, task_id, status_message=clean)
+        clean_task = (task_id or "").strip()
+        if clean_task:
+            await self.store.update_task(run_id, clean_task, status_message=clean)
         run = await self.store.get_run(run_id)
         if run is not None:
             metrics = dict(run.baseline_metrics or {})
             self._append_status_turn(
-                metrics, agent="executor", task_id=task_id, text=clean
+                metrics, agent="executor", task_id=clean_task or None, text=clean
             )
             await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(
             run_id,
             "task_status",
             {"message": clean},
-            task_id=task_id,
+            task_id=clean_task or None,
         )
-        return {"run_id": run_id, "task_id": task_id, "status_message": clean}
+        return {"run_id": run_id, "task_id": clean_task, "status_message": clean}
 
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
@@ -561,83 +581,84 @@ class MachinaEngine:
         run_integration_check: bool = True,
     ) -> dict[str, Any]:
         """Merge a VERIFIED task into the integration branch, clean up worktree, and advance DAG."""
-        run = await self.store.get_run(run_id)
-        task = await self.store.get_task(run_id, task_id)
-        if run is None or task is None:
-            raise ValueError(f"Run {run_id} or task {task_id} not found.")
-        if task.status != TaskStatus.VERIFIED:
-            raise ValueError(
-                f"Task {task_id} must be VERIFIED before merging (currently {task.status.value})."
-            )
-        if not task.branch_name or not task.worktree_path:
-            raise ValueError(f"Task {task_id} is missing branch or worktree metadata.")
-
-        repo_path = Path(run.repo_path)
-        wm = WorktreeManager(repo_path)
-        wt_path = Path(task.worktree_path)
-
-        wm.commit_all(wt_path, f"machina({run_id}): complete task {task_id}")
-        await self.store.update_run_status(run_id, RunStatus.INTEGRATING)
-        await self.update_task_status(run_id, task_id, "Merging into integration branch…")
-        merged_sha = wm.merge_task_branch(
-            run_id, task_id, task.branch_name, run.integration_branch
-        )
-
-        if run_integration_check:
-            cfg = load_config(repo_path)
-            int_branch, int_wt = wm.create_worktree(
-                run_id, f"_int_{task_id}", run.integration_branch
-            )
-            try:
-                gate = evaluate_dod(
-                    run_id=run_id,
-                    repo_path=repo_path,
-                    profile=run.profile,
-                    base_ref=run.base_commit,
-                    task=task,
-                    worktree_path=int_wt,
-                    config=cfg,
-                    baseline_metrics=run.baseline_metrics,
-                    gate_type=GateType.INTEGRATION,
-                    docker_runner=self.docker_runner,
-                    worktree_manager=wm,
+        async with self._merge_run_lock(run_id):
+            run = await self.store.get_run(run_id)
+            task = await self.store.get_task(run_id, task_id)
+            if run is None or task is None:
+                raise ValueError(f"Run {run_id} or task {task_id} not found.")
+            if task.status != TaskStatus.VERIFIED:
+                raise ValueError(
+                    f"Task {task_id} must be VERIFIED before merging (currently {task.status.value})."
                 )
-                await self.store.record_gate_run(gate)
-                if not gate.passed:
-                    raise RuntimeError(
-                        f"Integration check failed after merging {task_id}:\n{gate.sanitized_trace}"
+            if not task.branch_name or not task.worktree_path:
+                raise ValueError(f"Task {task_id} is missing branch or worktree metadata.")
+
+            repo_path = Path(run.repo_path)
+            wm = WorktreeManager(repo_path)
+            wt_path = Path(task.worktree_path)
+
+            wm.commit_all(wt_path, f"machina({run_id}): complete task {task_id}")
+            await self.store.update_run_status(run_id, RunStatus.INTEGRATING)
+            await self.update_task_status(run_id, task_id, "Merging into integration branch…")
+            merged_sha = wm.merge_task_branch(
+                run_id, task_id, task.branch_name, run.integration_branch
+            )
+
+            if run_integration_check:
+                cfg = load_config(repo_path)
+                int_branch, int_wt = wm.create_worktree(
+                    run_id, f"_int_{task_id}", run.integration_branch
+                )
+                try:
+                    gate = evaluate_dod(
+                        run_id=run_id,
+                        repo_path=repo_path,
+                        profile=run.profile,
+                        base_ref=run.base_commit,
+                        task=task,
+                        worktree_path=int_wt,
+                        config=cfg,
+                        baseline_metrics=run.baseline_metrics,
+                        gate_type=GateType.INTEGRATION,
+                        docker_runner=self.docker_runner,
+                        worktree_manager=wm,
                     )
-            finally:
-                wm.remove_worktree(int_wt, branch_name=int_branch, delete_branch=True)
+                    await self.store.record_gate_run(gate)
+                    if not gate.passed:
+                        raise RuntimeError(
+                            f"Integration check failed after merging {task_id}:\n{gate.sanitized_trace}"
+                        )
+                finally:
+                    wm.remove_worktree(int_wt, branch_name=int_branch, delete_branch=True)
 
-        wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
-        await self.store.update_task(
-            run_id,
-            task_id,
-            status=TaskStatus.MERGED,
-            status_message="Verified & merged into integration branch",
-        )
-        await self.store.append_event(
-            run_id,
-            "task_merged",
-            {"merged_sha": merged_sha},
-            task_id=task_id,
-        )
+            wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
+            await self.store.update_task(
+                run_id,
+                task_id,
+                status=TaskStatus.MERGED,
+                status_message="Verified & merged into integration branch",
+            )
+            await self.store.append_event(
+                run_id,
+                "task_merged",
+                {"merged_sha": merged_sha},
+                task_id=task_id,
+            )
 
-        graph = self._run_graph()
-        config = {"configurable": {"thread_id": run_thread_id(run_id)}}
-        await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
+            graph = self._run_graph()
+            config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+            await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
 
-        refreshed_run = await self.store.get_run(run_id)
-        refreshed_tasks = await self.store.list_tasks(run_id)
-        return {
-            "run_id": run_id,
-            "task_id": task_id,
-            "merged_sha": merged_sha,
-            "run_status": refreshed_run.status.value if refreshed_run else "unknown",
-            "unlocked_tasks": [t.id for t in refreshed_tasks if t.status == TaskStatus.READY],
-            "pr_url": refreshed_run.pr_url if refreshed_run else None,
-        }
+            refreshed_run = await self.store.get_run(run_id)
+            refreshed_tasks = await self.store.list_tasks(run_id)
+            return {
+                "run_id": run_id,
+                "task_id": task_id,
+                "merged_sha": merged_sha,
+                "run_status": refreshed_run.status.value if refreshed_run else "unknown",
+                "unlocked_tasks": [t.id for t in refreshed_tasks if t.status == TaskStatus.READY],
+                "pr_url": refreshed_run.pr_url if refreshed_run else None,
+            }
 
     async def complete_fast_run(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -79,6 +80,22 @@ class MachinaStore:
     def checkpointer(self) -> AsyncPostgresSaver:
         """Return a LangGraph AsyncPostgresSaver backed by the shared pool."""
         return AsyncPostgresSaver(self.pool)
+
+    @asynccontextmanager
+    async def run_merge_lock(self, run_id: str):
+        """Serialize integration merges for one run across MCP tool calls/processes."""
+        lock_key = f"machina-merge:{run_id}"
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_key,)
+            )
+            try:
+                yield
+            finally:
+                with suppress(Exception):
+                    await conn.execute(
+                        "SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,)
+                    )
 
     async def setup(self) -> None:
         """Apply Machina relational schema and LangGraph checkpointer tables."""

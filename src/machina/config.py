@@ -35,6 +35,7 @@ class GateCommands(BaseModel):
 
 class DefaultsConfig(BaseModel):
     max_retries: int = Field(default=3, ge=1)
+    max_parallel_tasks: int = Field(default=3, ge=1, le=20)
     base_branch: str = "main"
     t3_provider: str | None = None
     t3_model: str | None = None

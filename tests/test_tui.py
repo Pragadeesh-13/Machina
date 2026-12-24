@@ -4593,3 +4593,128 @@ def test_t3_terminal_mouse_fix_keeps_sgr_cell_coordinates(monkeypatch: pytest.Mo
         textual_constants.SMOOTH_SCROLL = orig_smooth  # type: ignore[misc]
         ld.LinuxDriver._query_in_band_window_resize = orig_query  # type: ignore[method-assign]
         ld.LinuxDriver._enable_mouse_pixels = orig_pixels  # type: ignore[method-assign]
+
+@pytest.mark.asyncio
+async def test_tui_exec_prompt_parallel_subagents_and_activity_progress(tmp_path: Path) -> None:
+    """Exec prompt fans out ready tasks to child subagents and streams per-task progress."""
+    from rich.console import Console
+
+    from machina.config import detect_repo_config, save_config
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.max_parallel_tasks = 2
+    save_config(tmp_path, cfg)
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-par-1",
+        title="Parallel build",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-par-1/integration",
+        status=RunStatus.RUNNING,
+        baseline_metrics={
+            "exec_thread_id": "thread-exec-1",
+            "turns": [
+                {"role": "user", "text": "Build two independent pieces"},
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "",
+                    "text": "Wave 0: starting parallel subagents T1, T2…",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "T1",
+                    "text": "Claimed T1 — implementing parser",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "T2",
+                    "text": "Claimed T2 — writing tests",
+                },
+                {
+                    "role": "status",
+                    "agent": "executor",
+                    "task_id": "T1",
+                    "text": "AC-1 verified: parser handles input",
+                },
+            ],
+        },
+    )
+    store.runs[run.id] = run
+    store.tasks[run.id] = {
+        "T1": TaskRecord(
+            run_id=run.id,
+            id="T1",
+            title="Implement parser",
+            allowed_files=["src/parser.py"],
+            status=TaskStatus.VERIFIED,
+            status_message="AC-1 verified: parser handles input",
+            claimed_by="subagent:T1",
+            model_name="opencode-go/deepseek-v4.1-flash",
+        ),
+        "T2": TaskRecord(
+            run_id=run.id,
+            id="T2",
+            title="Add tests",
+            allowed_files=["tests/test_parser.py"],
+            status=TaskStatus.IN_PROGRESS,
+            status_message="Writing parser tests…",
+            claimed_by="subagent:T2",
+            model_name="opencode-go/deepseek-v4.1-flash",
+        ),
+    }
+    sent: list[tuple[str, str, str]] = []
+
+    async def _fake_t3(repo: str, title: str, prompt: str) -> str:
+        sent.append((repo, title, prompt))
+        return "thread-exec-1"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_t3,
+    )
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        await app._dispatch_exec_for_run(run, ["T1", "T2"])
+        await pilot.pause()
+        assert sent
+        prompt = sent[-1][2]
+        assert "CONCURRENT WAVES" in prompt
+        assert "up to 2 concurrent children" in prompt
+        assert 'machina_report_status(run_id, "",' in prompt
+        assert "EACH CHILD SUBAGENT contract" in prompt
+        assert 'machina_claim_task(run_id, task_id="T…"' in prompt
+        assert "machina_report_status(run_id, task_id" in prompt
+        assert "machina_merge_task(run_id, task_id)" in prompt
+
+        await app._refresh_state(force=True)
+        app.active_tasks = list(store.tasks[run.id].values())
+        await pilot.pause()
+        console = Console(width=140, record=True)
+        console.print(app._build_overview_tab(run))
+        activity = console.export_text()
+        assert "2 subagents active" in activity
+        assert "T1 · Implement parser" in activity
+        assert "T2 · Add tests" in activity
+        assert "AC-1 verified: parser handles input" in activity
+        assert "Writing parser tests…" in activity
+
+        convo_blocks = app._build_conversation_blocks(run)
+        convo_console = Console(width=140, record=True)
+        for block in convo_blocks:
+            convo_console.print(block)
+        convo = convo_console.export_text()
+        assert "Wave 0: starting parallel subagents T1, T2" in convo
+        assert "Claimed T1" in convo and "Claimed T2" in convo
+        assert "AC-1 verified: parser handles input" in convo
+        assert convo.count("Executor") == 1
+

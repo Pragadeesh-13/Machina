@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import selectors
+import shutil
 import subprocess
 import sys
 import time
@@ -29,6 +30,10 @@ RECORDINGS = ROOT / ".machina" / "recordings"
 ENV = os.environ.copy()
 ENV["PYTHONUTF8"] = "1"
 ENV["PYTHONIOENCODING"] = "utf-8"
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 def banner(title: str) -> None:
@@ -89,8 +94,9 @@ def query_run(run_id: str) -> dict[str, object]:
 def t3_thread_status(thread_id: str) -> str:
     if not thread_id:
         return "-"
+    t3_bin = shutil.which("t3") or str(Path.home() / ".t3" / "bin" / "t3.cmd")
     proc = subprocess.run(
-        ["t3", "thread", "show", thread_id, "--json", "--messages", "1"],
+        [t3_bin, "thread", "show", thread_id, "--json", "--messages", "1"],
         check=False,
         capture_output=True,
         text=True,

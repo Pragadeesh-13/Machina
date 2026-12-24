@@ -292,11 +292,12 @@ class MachinaTUI(App[None]):
     }
 
     #sidebar {
-        width: 32;
+        width: 34;
         height: 1fr;
         background: #08070c;
         border-left: solid #2e1065;
         padding: 1 1;
+        scrollbar-gutter: stable;
         layout: vertical;
     }
 

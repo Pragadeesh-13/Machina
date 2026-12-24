@@ -3694,10 +3694,20 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(
             status=RunStatus.RUNNING,
             baseline_metrics={
                 "mode": "fast",
+                "plan_thread_id": "thread-plan-1",
+                "exec_thread_id": "thread-exec-1",
                 "turns": [{"role": "user", "text": "bump x to 2"}],
             },
         )
     )
+    interrupted: list[tuple[list[str], str]] = []
+
+    def _fake_interrupt(thread_ids, *, reason="User aborted run", **_kwargs):
+        ids = list(thread_ids)
+        interrupted.append((ids, reason))
+        return {tid: True for tid in ids}
+
+    monkeypatch.setattr("machina.tui.interrupt_t3_threads", _fake_interrupt)
 
     app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(120, 38)) as pilot:
@@ -3739,14 +3749,28 @@ async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(
         await pilot.pause()
 
         assert len(app.runs) == 1
-        assert app.runs[0].status == RunStatus.COMPLETED
-        assert app.runs[0].baseline_metrics.get("status_message") == "Turn stopped — ready to steer"
-        assert len(app.runs[0].baseline_metrics.get("turns") or []) == 1
+        assert app.runs[0].status == RunStatus.ABORTED
+        assert app.runs[0].baseline_metrics.get("status_message") == "User aborted run"
+        assert app.runs[0].baseline_metrics.get("aborted_by_user") is True
+        assert interrupted == [(["thread-plan-1", "thread-exec-1"], "User aborted run")]
+        turns = app.runs[0].baseline_metrics.get("turns") or []
+        assert turns[-1] == {"role": "abort", "text": "User aborted run"}
+
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        overview_txt = Console(width=140, record=True)
+        overview_txt.print(app.query_one("#live-board", Static).content)
+        overview_out = overview_txt.export_text()
+        assert "User aborted run" in overview_out
+        assert "aborted" in str(app.query_one("#sidebar-content", Static).render()).lower()
+        assert "Completed" not in overview_out
+        assert "✓" not in overview_out
 
         assert not app.query("#act-create-pr")
         assert app.query_one("#act-merge-pr", Static).display is False
         assert app.query_one("#action-bar").display is False
 
+        await store.update_run_status(run.id, RunStatus.COMPLETED)
         await store.set_run_pr_url(run.id, "https://github.com/org/repo/pull/99")
         await app._refresh_state(force=True)
         await pilot.pause()
@@ -3789,10 +3813,12 @@ async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: P
         btn = app.query_one("#demo-video-btn", Static)
         assert app._demo_video_enabled is True
         assert "PR Video: ON" in str(btn.render())
-        assert "dedicated subagent" in app._build_fast_prompt(RunProfile.FEATURE, "demo change")
-        assert "actually launch and use" in app._build_fast_prompt(
-            RunProfile.FEATURE, "demo change"
-        )
+        fast_prompt = app._build_fast_prompt(RunProfile.FEATURE, "demo change")
+        assert "same thread" in fast_prompt
+        assert "do NOT spawn a separate/dedicated video-recording subagent" in fast_prompt
+        assert "Recording PR video" in fast_prompt
+        assert "Creating PR" in fast_prompt
+        assert "actually launch and use" in fast_prompt
 
         await pilot.click("#demo-video-btn")
         await pilot.pause()
@@ -3968,6 +3994,75 @@ async def test_tui_merged_tasks_never_show_ready_for_pr(tmp_path: Path) -> None:
     assert "ready for pr" not in out.lower()
     assert "merged into integration branch" in out
     assert "merged" in out
+
+
+@pytest.mark.asyncio
+async def test_tui_shows_recording_video_indicator(tmp_path: Path) -> None:
+    """While PR video recording / PR creation runs, Activity and sidebar show indicators."""
+    from rich.console import Console
+
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        for metrics, expected_activity, expected_sidebar in (
+            (
+                {"demo_recording": True, "demo_status": "Recording PR video…"},
+                "Recording video",
+                "recording video",
+            ),
+            (
+                {"pr_creating": True, "pr_status": "Creating PR…"},
+                "Creating PR",
+                "creating PR",
+            ),
+        ):
+            run = RunRecord(
+                id="run-rec-vid",
+                title="Record real feature video",
+                repo_path=str(tmp_path),
+                profile=RunProfile.FEATURE,
+                base_commit="abc1234",
+                integration_branch="machina/run-rec-vid/integration",
+                status=RunStatus.INTEGRATING,
+                baseline_metrics=metrics,
+            )
+            app.runs = [run]
+            app.active_run_id = run.id
+            app._update_sidebar(force=True)
+            console = Console(width=140, record=True)
+            console.print(app._build_overview_tab(run))
+            overview = console.export_text()
+            assert "Activity" in overview
+            assert expected_activity in overview
+            sidebar_text = str(app.query_one("#sidebar-content", Static).render())
+            assert expected_sidebar in sidebar_text
+
+        completed = RunRecord(
+            id="run-rec-vid-done",
+            title="Recorded feature video",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="machina/run-rec-vid/integration",
+            status=RunStatus.COMPLETED,
+            pr_url="https://github.com/org/repo/pull/1",
+        )
+        app.active_events = [
+            EventRecord(run_id=completed.id, event_type="demos_recorded", payload={}),
+            EventRecord(run_id=completed.id, event_type="run_completed", payload={}),
+        ]
+        console = Console(width=140, record=True)
+        console.print(app._build_overview_tab(completed))
+        done_overview = console.export_text()
+        assert "Recorded PR video" in done_overview
+        assert "Created PR" in done_overview
+        activity_part = done_overview[done_overview.index("Activity") :]
+        assert (
+            activity_part.index("Integrated")
+            < activity_part.index("Recorded PR video")
+            < activity_part.index("Created PR")
+            < activity_part.index("Completed")
+        )
 
 
 def test_tui_conversation_shows_planner_and_appended_executor_updates() -> None:

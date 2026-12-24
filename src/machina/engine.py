@@ -653,6 +653,15 @@ class MachinaEngine:
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
 
+        existing_metrics = dict(run.baseline_metrics or {})
+        if existing_metrics.get("aborted_by_user"):
+            return {
+                "run_id": run_id,
+                "status": RunStatus.ABORTED.value,
+                "summary": str(existing_metrics.get("summary") or ""),
+                "pr_url": run.pr_url,
+                "files_changed": existing_metrics.get("files_changed") or [],
+            }
         status_key = status.strip().lower()
         status_map = {
             "completed": RunStatus.COMPLETED,
@@ -723,6 +732,11 @@ class MachinaEngine:
             raise ValueError(f"Run not found: {run_id}")
         clean = " ".join(message.strip().splitlines())[:240]
         metrics = dict(run.baseline_metrics or {})
+        if metrics.get("aborted_by_user"):
+            return {
+                "run_id": run_id,
+                "status_message": str(metrics.get("status_message") or "User aborted run"),
+            }
         if run.integration_branch == "fast":
             metrics["mode"] = "fast"
         metrics["status_message"] = clean

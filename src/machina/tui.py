@@ -71,6 +71,7 @@ from machina.sandbox.docker_runner import (
     probe_postgres_ready,
 )
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
+from machina.t3_threads import interrupt_t3_threads
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 
 LOGO_FULL = [
@@ -2713,6 +2714,31 @@ class MachinaTUI(App[None]):
     def _is_fast_run(run: RunRecord) -> bool:
         return run.baseline_metrics.get("mode") == "fast" or run.integration_branch == "fast"
 
+    @staticmethod
+    def _is_recording_video(run: RunRecord) -> bool:
+        """Return True while the run's PR demo video is being recorded."""
+        return MachinaTUI._activity_indicator(run) == ("Recording PR video…", "#fbbf24")
+
+    @staticmethod
+    def _activity_indicator(run: RunRecord) -> tuple[str, str] | None:
+        """Return `(label, color)` for an in-progress PR recording / PR creation phase."""
+        if run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED):
+            return None
+        metrics = run.baseline_metrics or {}
+        status_msg = str(metrics.get("status_message") or "").strip()
+        demo_msg = str(
+            metrics.get("demo_status") or (status_msg if "recording" in status_msg.lower() else "")
+        ).strip()
+        combined_demo = demo_msg.lower()
+        if metrics.get("demo_recording") or ("recording" in combined_demo and "video" in combined_demo):
+            return ("Recording PR video…", "#fbbf24")
+        pr_msg = str(
+            metrics.get("pr_status") or (status_msg if "creating pr" in status_msg.lower() else "")
+        ).strip()
+        if metrics.get("pr_creating") or "creating pr" in pr_msg.lower():
+            return ("Creating PR…", "#c4b5fd")
+        return None
+
     def _partition_runs(self) -> tuple[list[RunRecord], list[RunRecord]]:
         ongoing = [r for r in self.runs if not self._is_completed_run(r)]
         completed = [r for r in self.runs if self._is_completed_run(r)]
@@ -2833,12 +2859,26 @@ class MachinaTUI(App[None]):
             active.id if active is not None else None,
             len(ongoing),
             tuple(
-                (r.id, r.title, r.profile.value, r.status.value, self._is_fast_run(r))
+                (
+                    r.id,
+                    r.title,
+                    r.profile.value,
+                    r.status.value,
+                    self._is_fast_run(r),
+                    self._activity_indicator(r),
+                )
                 for r in ongoing[:6]
             ),
             len(completed),
             tuple(
-                (r.id, r.title, r.profile.value, r.status.value, self._is_fast_run(r))
+                (
+                    r.id,
+                    r.title,
+                    r.profile.value,
+                    r.status.value,
+                    self._is_fast_run(r),
+                    self._activity_indicator(r),
+                )
                 for r in completed[:6]
             ),
             self._shimmer_frame if has_shimmering else None,
@@ -2940,12 +2980,20 @@ class MachinaTUI(App[None]):
                 if is_fast:
                     txt.append(" · ", style="#52525b")
                     txt.append("fast", style="#fbbf24")
-                if r.status != RunStatus.COMPLETED:
+                activity_indicator = self._activity_indicator(r)
+                if activity_indicator is not None:
+                    act_label, act_color = activity_indicator
+                    short_act = "recording video" if "Recording" in act_label else "creating PR"
+                    txt.append(" · ", style="#52525b")
+                    txt.append(f"● {short_act}", style=f"bold {act_color}")
+                elif r.status != RunStatus.COMPLETED:
                     txt.append(" · ", style="#52525b")
                     if is_active_stage:
                         txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
                     elif r.status == RunStatus.AWAITING_APPROVAL:
                         txt.append(r.status.value, style="#c4b5fd")
+                    elif (r.baseline_metrics or {}).get("aborted_by_user"):
+                        txt.append("aborted by user", style="#f38ba8")
                     elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
                         txt.append(r.status.value, style="#f38ba8")
                     else:
@@ -3141,8 +3189,10 @@ class MachinaTUI(App[None]):
         if self._is_fast_run(active):
             if active.status == RunStatus.COMPLETED:
                 return 100, [("BURST", "done"), ("DONE", "done")]
-            if active.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            if active.status == RunStatus.FAILED:
                 return 0, [("BURST", "fail"), ("DONE", "fail")]
+            if active.status == RunStatus.ABORTED:
+                return 0, [("BURST", "fail"), ("DONE", "pending")]
             return 50, [("BURST", "active"), ("DONE", "pending")]
 
         dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
@@ -3274,6 +3324,10 @@ class MachinaTUI(App[None]):
             active.baseline_metrics.get("t3_thread_id"),
             active.baseline_metrics.get("model"),
             active.baseline_metrics.get("status_message"),
+            bool(active.baseline_metrics.get("demo_recording")),
+            active.baseline_metrics.get("demo_status"),
+            bool(active.baseline_metrics.get("pr_creating")),
+            active.baseline_metrics.get("pr_status"),
             active.baseline_metrics.get("plan_status"),
             active.baseline_metrics.get("plan_thread_id"),
             active.baseline_metrics.get("exec_status"),
@@ -3435,6 +3489,20 @@ class MachinaTUI(App[None]):
 
         self._update_action_bar(active)
 
+    def _interruptible_thread_ids(self, run: RunRecord) -> list[str]:
+        metrics = run.baseline_metrics or {}
+        ids: list[str] = []
+        for key in ("plan_thread_id", "exec_thread_id", "t3_thread_id"):
+            value = str(metrics.get(key) or "").strip()
+            if value and value not in ids:
+                ids.append(value)
+        if not ids:
+            for value in (self._t3_plan_thread_id, self._t3_exec_thread_id):
+                clean = str(value or "").strip()
+                if clean and clean not in ids:
+                    ids.append(clean)
+        return ids
+
     async def _stop_and_clear_run(self, run: RunRecord) -> None:
         label = run.title or run.id
         repo = Path(run.repo_path) if run.repo_path else None
@@ -3483,12 +3551,22 @@ class MachinaTUI(App[None]):
                     )
 
         try:
+            thread_ids = self._interruptible_thread_ids(run)
+            interrupt_task = (
+                asyncio.to_thread(
+                    interrupt_t3_threads, thread_ids, reason="User aborted run"
+                )
+                if thread_ids
+                else None
+            )
             await asyncio.to_thread(_cleanup_git)
 
             async def _delete(s: MachinaStore) -> None:
                 await s.delete_run(run.id)
 
             await self._with_store(_delete)
+            if interrupt_task is not None:
+                await interrupt_task
             self.active_run_id = None
             await self._refresh_state()
             self._show(Text(f"✓ Stopped & cleared {label}", style="#a6e3a1"))
@@ -3508,32 +3586,62 @@ class MachinaTUI(App[None]):
             self._show(Text(f"Mark Run Done failed: {exc}", style="#f38ba8"))
 
     async def _stop_turn_only(self, run: RunRecord) -> None:
-        """Stop the active turn without deleting the run or its Conversation history."""
+        """Stop the active T3 thread immediately and permanently mark the run aborted."""
         label = run.title or run.id
         metrics = dict(run.baseline_metrics or {})
-        metrics["status_message"] = "Turn stopped — ready to steer"
-        try:
-            async def _pause(s: MachinaStore) -> None:
-                await s.update_run_metrics(run.id, metrics)
-                await s.update_run_status(run.id, RunStatus.COMPLETED)
-                await s.append_event(
-                    run.id,
-                    "turn_stopped",
-                    {"message": "User stopped active turn"},
-                )
+        metrics["status_message"] = "User aborted run"
+        metrics["aborted_by_user"] = True
+        metrics["abort_reason"] = "User aborted run"
+        metrics["demo_recording"] = False
+        metrics.pop("demo_status", None)
+        metrics["pr_creating"] = False
+        metrics.pop("pr_status", None)
+        turns = [
+            dict(turn)
+            for turn in (metrics.get("turns") or [])
+            if isinstance(turn, dict)
+        ]
+        if not any(
+            str(turn.get("role") or "") == "abort" for turn in turns
+        ):
+            turns.append({"role": "abort", "text": "User aborted run"})
+        metrics["turns"] = turns[-30:]
 
-            await self._with_store(_pause)
+        async def _abort(s: MachinaStore) -> None:
+            await s.update_run_metrics(run.id, metrics)
+            await s.update_run_status(run.id, RunStatus.ABORTED)
+            await s.append_event(
+                run.id,
+                "run_aborted_by_user",
+                {"message": "User aborted run"},
+            )
+
+        thread_ids = self._interruptible_thread_ids(run)
+        try:
+            coros: list[Any] = [self._with_store(_abort)]
+            if thread_ids:
+                coros.append(
+                    asyncio.to_thread(
+                        interrupt_t3_threads,
+                        thread_ids,
+                        reason="User aborted run",
+                    )
+                )
+            results = await asyncio.gather(*coros, return_exceptions=True)
+            store_result = results[0]
+            if isinstance(store_result, BaseException):
+                raise store_result
             await self._refresh_state()
             self._focus_prompt()
             self._show(
                 Text(
-                    f"⏹ Stopped active turn on {label} — history kept; type below to steer.",
-                    style="#fbbf24",
+                    f"⏹ User aborted run: {label} — T3 thread stopped; history kept.",
+                    style="#f38ba8",
                 ),
-                ttl=4.5,
+                ttl=6.0,
             )
         except Exception as exc:  # noqa: BLE001
-            self._show(Text(f"Stop Turn failed: {exc}", style="#f38ba8"))
+            self._show(Text(f"Abort failed: {exc}", style="#f38ba8"))
 
     async def _create_pr_for_run(self, run: RunRecord) -> None:
         """Create a GitHub Pull Request for the active run via `gh pr create`."""
@@ -3938,6 +4046,16 @@ class MachinaTUI(App[None]):
             agent_raw = str(turn.get("agent") or "").strip().lower()
             files_changed = turn.get("files_changed")
 
+            if role == "abort":
+                section = None
+                current_task_id = None
+                blocks.append(Text(""))
+                abort_txt = Text()
+                abort_txt.append("⏹ ", style="bold #f38ba8")
+                abort_txt.append(text or "User aborted run", style="bold #f38ba8")
+                blocks.append(abort_txt)
+                continue
+
             if role == "user":
                 section = None
                 current_task_id = None
@@ -4243,6 +4361,10 @@ class MachinaTUI(App[None]):
 
         metrics = active.baseline_metrics or {}
         pr_merged = bool(metrics.get("pr_merged"))
+        aborted_by_user = bool(
+            metrics.get("aborted_by_user") or active.status == RunStatus.ABORTED
+        )
+        activity_indicator = self._activity_indicator(active)
         if active.status == RunStatus.AWAITING_APPROVAL:
             plan_active_lbl = "Awaiting confirmation"
         elif active.status == RunStatus.DOR_PENDING:
@@ -4268,8 +4390,25 @@ class MachinaTUI(App[None]):
             "DONE": ("Complete", "Completing", "Completed", "Run failed"),
         }
 
-        current_stage_lbl = "Completed" if active.status == RunStatus.COMPLETED else "Pending"
-        current_stage_style = "#a6e3a1" if active.status == RunStatus.COMPLETED else "#71717a"
+        if aborted_by_user:
+            for stage_key, copy in list(stage_copy.items()):
+                pending_lbl, active_lbl, done_lbl, _fail_lbl = copy
+                stage_copy[stage_key] = (
+                    pending_lbl,
+                    active_lbl,
+                    done_lbl,
+                    "Aborted by user",
+                )
+        current_stage_lbl = (
+            "User aborted"
+            if aborted_by_user
+            else ("Completed" if active.status == RunStatus.COMPLETED else "Pending")
+        )
+        current_stage_style = (
+            "#f38ba8"
+            if aborted_by_user
+            else ("#a6e3a1" if active.status == RunStatus.COMPLETED else "#71717a")
+        )
         for key, st in stages:
             _, active_lbl, _, fail_lbl = stage_copy.get(key, (key, key, key, f"{key} failed"))
             if st == "fail":
@@ -4281,6 +4420,10 @@ class MachinaTUI(App[None]):
                 current_stage_lbl = f"{active_lbl}{dots}"
                 current_stage_style = "#c4b5fd"
                 break
+
+        if activity_indicator is not None and not aborted_by_user:
+            current_stage_lbl = activity_indicator[0]
+            current_stage_style = activity_indicator[1]
 
         is_fast = self._is_fast_run(active)
         header_txt = Text()
@@ -4307,6 +4450,11 @@ class MachinaTUI(App[None]):
             style="#a1a1aa" if not self._is_completed_run(active) else "#52525b",
         )
         pipeline_lines: list[RenderableType] = [activity_hdr]
+        if aborted_by_user:
+            abort_line = Text()
+            abort_line.append("  ⏹ ", style="bold #f38ba8")
+            abort_line.append("User aborted run", style="bold #f38ba8")
+            pipeline_lines.append(abort_line)
         col_w = 24
         for key, st in stages:
             pending_lbl, active_lbl, done_lbl, fail_lbl = stage_copy.get(
@@ -4380,12 +4528,93 @@ class MachinaTUI(App[None]):
                         sub.append(f"Exec thread {short_tid}", style="#71717a")
                     pipeline_lines.append(sub)
 
+        event_types = {str(getattr(ev, "event_type", "")) for ev in self.active_events}
+        recording_active = bool(
+            activity_indicator is not None and "Recording" in activity_indicator[0]
+        )
+        creating_pr_active = bool(
+            activity_indicator is not None and "Creating PR" in activity_indicator[0]
+        )
+        demo_recorded = bool(
+            metrics.get("demo_recorded")
+            or "demos_recorded" in event_types
+            or "demo_recorded" in event_types
+        )
+        pr_created = bool(
+            active.pr_url
+            or "run_completed" in event_types
+            or "pr_created" in event_types
+        )
+        show_video_activity = bool(
+            demo_recorded
+            or recording_active
+            or (
+                not aborted_by_user
+                and (
+                    self._demo_video_enabled
+                    or "pr_video_recording" in event_types
+                    or "demos_recorded" in event_types
+                )
+            )
+        )
+        show_pr_activity = bool(
+            pr_created
+            or creating_pr_active
+            or (
+                not aborted_by_user
+                and (
+                    "pr_creating" in event_types
+                    or active.status in (RunStatus.INTEGRATING, RunStatus.COMPLETED)
+                )
+            )
+        )
+        pr_activity_lines: list[Text] = []
+        if show_video_activity:
+            video_line = Text()
+            if recording_active:
+                video_line.append("  ● ", style="bold #fbbf24")
+                video_line.append("Recording video…", style="bold #fbbf24")
+            elif demo_recorded:
+                video_line.append("  ✓ ", style="#a6e3a1")
+                video_line.append("Recorded PR video".ljust(col_w), style="#d4d4d8")
+            elif active.status == RunStatus.COMPLETED:
+                video_line.append("  · ", style="#3f3f46")
+                video_line.append("No PR video", style="#52525b")
+            else:
+                video_line.append("  · ", style="#3f3f46")
+                video_line.append("Record PR video", style="#52525b")
+            pr_activity_lines.append(video_line)
+        if show_pr_activity:
+            pr_line = Text()
+            if creating_pr_active:
+                pr_line.append("  ● ", style="bold #c4b5fd")
+                pr_line.append("Creating PR…", style="bold #c4b5fd")
+            elif pr_created:
+                pr_line.append("  ✓ ", style="#a6e3a1")
+                pr_line.append("Created PR".ljust(col_w), style="#d4d4d8")
+            elif active.status == RunStatus.COMPLETED:
+                pr_line.append("  ✗ ", style="bold #f38ba8")
+                pr_line.append("PR not created", style="bold #f38ba8")
+            else:
+                pr_line.append("  · ", style="#3f3f46")
+                pr_line.append("Create PR", style="#52525b")
+            pr_activity_lines.append(pr_line)
+        if pr_activity_lines:
+            if len(pipeline_lines) > 1:
+                final_stage_line = pipeline_lines.pop()
+                pipeline_lines.extend(pr_activity_lines)
+                pipeline_lines.append(final_stage_line)
+            else:
+                pipeline_lines.extend(pr_activity_lines)
+
         rail_tbl = Group(*pipeline_lines)
 
         if is_fast and not self.active_tasks:
             metrics = active.baseline_metrics or {}
             t3_model = str(metrics.get("model") or self._t3_model or "").strip()
             status_msg = str(metrics.get("status_message") or "").strip()
+            if activity_indicator is not None:
+                status_msg = activity_indicator[0]
             if not status_msg:
                 if active.status == RunStatus.COMPLETED:
                     status_msg = "Completed · ready for follow-up"
@@ -6307,6 +6536,8 @@ class MachinaTUI(App[None]):
                 created_run_id = reuse_run_id
                 existing_run = next((r for r in self.runs if r.id == reuse_run_id), None)
                 updated_metrics = dict(existing_run.baseline_metrics or {}) if existing_run else {}
+                updated_metrics.pop("aborted_by_user", None)
+                updated_metrics.pop("abort_reason", None)
                 if is_fast:
                     updated_metrics["mode"] = "fast"
                     updated_metrics["status_message"] = "Running follow-up burst..."
@@ -6537,11 +6768,14 @@ class MachinaTUI(App[None]):
     def _build_fast_prompt(self, profile: RunProfile, intent: str) -> str:
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
         demo_step = (
-            "delegate PR video recording to a dedicated subagent using the currently selected "
-            "provider/model — it must actually launch and use the implemented feature end-to-end "
-            "(never a synthetic/canned demo tour), record a clean clip with no blank/black "
-            "lead-in frames, upload it to the `machina-demos` release, and open ONE GitHub PR "
-            "for this request with the summary and demo video embedded."
+            "record the PR demo video yourself in this same thread while opening the single "
+            "GitHub PR (do NOT spawn a separate/dedicated video-recording subagent). First call "
+            '`machina_fast_status` with "Recording PR video…", then actually launch and use the '
+            "implemented feature end-to-end (never a synthetic/canned demo tour), record a clean "
+            "clip on the currently selected model/thread with no blank/black lead-in frames "
+            "(trim with ffmpeg if needed), upload it to the `machina-demos` release, and embed "
+            "it in the ONE GitHub PR body with the summary. Before opening the PR, call "
+            '`machina_fast_status` with "Creating PR…".'
             if self._demo_video_enabled
             else "skip recording a PR demo video, then push and open ONE GitHub PR with the summary."
         )
@@ -6790,10 +7024,10 @@ class MachinaTUI(App[None]):
         task_list = ", ".join(ready_ids) if ready_ids else "check `machina_status`"
         title = f"[exec] {run_label[:48]}"
         demo_note = (
-            "PR demo video recording is handled automatically after integration by Machina's "
-            "dedicated PR-video subagent using the currently selected provider/model. Do NOT "
-            "create or run `.machina/demo.tape` and do not record a synthetic demo; focus on "
-            "implementing and verifying the feature."
+            "After all tasks merge, Machina will ask you in THIS SAME exec thread to record the "
+            "PR demo video before opening the single PR. When asked, do it yourself in this "
+            "thread (never spawn a separate/dedicated video subagent), actually launch and use "
+            "the feature, and do NOT create or run `.machina/demo.tape` synthetic demos."
             if self._demo_video_enabled
             else "Skip PR demo video recording."
         )
@@ -6915,6 +7149,8 @@ class MachinaTUI(App[None]):
             return
 
         metrics = dict(active.baseline_metrics or {})
+        metrics.pop("aborted_by_user", None)
+        metrics.pop("abort_reason", None)
         turns = list(metrics.get("turns") or [])
         turns.append({"role": "user", "text": follow_up})
         metrics["turns"] = turns[-30:]

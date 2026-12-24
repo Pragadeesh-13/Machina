@@ -115,18 +115,56 @@ def build_run_graph(
                 "status": RunStatus.FAILED.value,
             }
 
-        demos = record_run_demos(
-            repo_path=repo_path,
-            run=run,
-            config=cfg,
-            worktree_manager=wm,
-        )
+        async def _set_demo_recording(recording: bool) -> None:
+            latest = await store.get_run(run_id)
+            if latest is None:
+                return
+            updated_metrics = dict(latest.baseline_metrics or {})
+            if recording:
+                updated_metrics["demo_recording"] = True
+                updated_metrics["demo_status"] = "Recording PR video…"
+            else:
+                updated_metrics["demo_recording"] = False
+                updated_metrics.pop("demo_status", None)
+            await store.update_run_metrics(run_id, updated_metrics)
+
+        demos = []
+        if cfg.demo.enabled:
+            await _set_demo_recording(True)
+            await store.append_event(
+                run_id,
+                "pr_video_recording",
+                {"message": "Recording PR video…"},
+            )
+        try:
+            demos = record_run_demos(
+                repo_path=repo_path,
+                run=run,
+                config=cfg,
+                worktree_manager=wm,
+            )
+        finally:
+            if cfg.demo.enabled:
+                await _set_demo_recording(False)
         if demos:
             await store.append_event(
                 run_id,
                 "demos_recorded",
                 {"demos": [d.model_dump(mode="json") for d in demos]},
             )
+
+        async def _set_pr_creating(creating: bool) -> None:
+            latest = await store.get_run(run_id)
+            if latest is None:
+                return
+            updated_metrics = dict(latest.baseline_metrics or {})
+            if creating:
+                updated_metrics["pr_creating"] = True
+                updated_metrics["pr_status"] = "Creating PR…"
+            else:
+                updated_metrics["pr_creating"] = False
+                updated_metrics.pop("pr_status", None)
+            await store.update_run_metrics(run_id, updated_metrics)
 
         report_file = write_report(
             repo_path=repo_path,
@@ -136,13 +174,22 @@ def build_run_graph(
             gate_runs=gate_runs,
             demos=demos,
         )
-        pr_url = open_github_pr(
-            repo_path=repo_path,
-            integration_branch=run.integration_branch,
-            base_branch=cfg.defaults.base_branch,
-            title=build_pr_title(run, stories),
-            report_path=report_file,
+        await _set_pr_creating(True)
+        await store.append_event(
+            run_id,
+            "pr_creating",
+            {"message": "Creating PR…", "report_path": str(report_file)},
         )
+        try:
+            pr_url = open_github_pr(
+                repo_path=repo_path,
+                integration_branch=run.integration_branch,
+                base_branch=cfg.defaults.base_branch,
+                title=build_pr_title(run, stories),
+                report_path=report_file,
+            )
+        finally:
+            await _set_pr_creating(False)
         if pr_url:
             await store.set_run_pr_url(run_id, pr_url)
         await store.update_run_status(run_id, RunStatus.COMPLETED)

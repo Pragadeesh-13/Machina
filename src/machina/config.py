@@ -45,7 +45,7 @@ class DefaultsConfig(BaseModel):
 
 class DemoConfig(BaseModel):
     enabled: bool = True
-    mode: Literal["auto", "subagent", "command", "playwright", "vhs"] = "auto"
+    mode: Literal["auto", "command", "playwright", "vhs"] = "auto"
     command: str | None = None
     url: str | None = None
     start_server: str | None = None

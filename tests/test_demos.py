@@ -110,7 +110,7 @@ def test_vhs_recorder_falls_back_to_repo_tape_and_finds_winget_tools(
     assert demos.resolve_recorder(worktree, cfg, repo) == "vhs"
 
 
-def test_record_run_demos_uses_dedicated_subagent_with_selected_model(
+def test_record_run_demos_uses_exec_thread_with_selected_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from machina import demos
@@ -135,6 +135,7 @@ def test_record_run_demos_uses_dedicated_subagent_with_selected_model(
         base_commit=base_sha,
         integration_branch=integration,
         status=RunStatus.INTEGRATING,
+        baseline_metrics={"exec_thread_id": "thread-exec-1"},
     )
     cfg = MachinaConfig(
         defaults=DefaultsConfig(
@@ -164,12 +165,15 @@ def test_record_run_demos_uses_dedicated_subagent_with_selected_model(
         repo_path=tmp_path, run=run, config=cfg, worktree_manager=wm
     )
     assert len(results) == 1
-    assert results[0].recorder == "subagent"
+    assert results[0].recorder == "exec_thread"
     assert results[0].local_path and Path(results[0].local_path).exists()
-    assert calls, "dedicated PR video subagent was not launched"
+    assert calls, "exec thread was not asked to record the PR video"
+    assert calls[0]["existing_thread_id"] == "thread-exec-1"
     assert calls[0]["provider"] == "opencode"
     assert calls[0]["model"] == "opencode-go/deepseek-v4.1-flash"
     prompt = str(calls[0]["prompt_text"])
+    assert "Continue in this same execution thread" in prompt
+    assert "do NOT spawn a separate/dedicated video-recording subagent" in prompt
     assert "actually launch and USE the implemented feature end-to-end" in prompt
     assert "Do NOT record a generic Machina tour" in prompt
     assert "no initial blank" in prompt.lower()

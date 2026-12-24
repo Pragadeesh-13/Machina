@@ -95,16 +95,16 @@ def resolve_recorder(
     *,
     provider: str = "",
     model: str = "",
+    exec_thread_id: str = "",
 ) -> str | None:
     """Choose the best available recorder for `worktree_path` based on `demo_cfg`."""
     mode = demo_cfg.mode
-    has_subagent_target = bool(
+    has_exec_thread_target = bool(
         (provider or "").strip()
         and (model or "").strip()
+        and (exec_thread_id or "").strip()
         and shutil.which("t3")
     )
-    if mode == "subagent":
-        return "subagent" if has_subagent_target else None
     if mode == "command":
         return "command" if demo_cfg.command else None
     if mode == "playwright":
@@ -114,8 +114,8 @@ def resolve_recorder(
 
     if demo_cfg.command:
         return "command"
-    if has_subagent_target:
-        return "subagent"
+    if has_exec_thread_target:
+        return "exec_thread"
     if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
         return "playwright"
     if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path):
@@ -299,7 +299,7 @@ def _record_via_playwright(
                 server_proc.kill()
 
 
-def _build_pr_video_subagent_prompt(
+def _build_pr_video_thread_prompt(
     *,
     run: RunRecord,
     stage: str,
@@ -307,23 +307,22 @@ def _build_pr_video_subagent_prompt(
     worktree_path: Path,
     repo_path: Path,
     out_path: Path,
-    provider: str,
-    model: str,
 ) -> str:
     plan_dir = repo_path / ".machina" / "runs" / run.id
     return (
-        f"You are Machina's dedicated PR demo-video recorder subagent running on "
-        f"`{provider} / {model}`.\n\n"
-        f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — is "
-        f"complete. Record the `{stage}` PR video ({heading}).\n\n"
+        "Continue in this same execution thread — do NOT spawn a separate/dedicated "
+        "video-recording subagent.\n\n"
+        f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
+        f"merged all tasks and is now opening the PR. Before that single PR opens, record "
+        f"the `{stage}` PR demo video ({heading}) yourself in this thread.\n\n"
         f"The finished code is checked out in the detached worktree `{worktree_path}` "
         f"at `{run.integration_branch if stage == 'after' else run.base_commit}`. "
         f"Read the run plan in `{plan_dir}` (`contract.md`, `stories.yaml`, and "
         f"`tasks.yaml`) to understand the exact behavior added or fixed by this run. "
         f"Make sure the app/CLI you launch actually runs the code from `{worktree_path}` "
         f"(not the original checkout `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
-        "Your ONLY job is to actually launch and USE the implemented feature end-to-end "
-        "and record that real usage as a clean demo video:\n"
+        "Your ONLY job right now is to actually launch and USE the implemented feature "
+        "end-to-end and record that real usage as a clean demo video:\n"
         "- Exercise the feature's primary user flow and the concrete behavior changed by "
         "this run. Do NOT record a generic Machina tour, a canned `/threads` walkthrough, "
         "or a fake demo unrelated to the feature.\n"
@@ -337,10 +336,10 @@ def _build_pr_video_subagent_prompt(
         f"- Write the final MP4 (H.264/yuv420p preferred) to exactly: `{out_path}`. "
         "Ensure the file exists, is non-empty, and starts on visible feature content "
         "before you finish.\n"
-        "- Do not modify tracked source files in the worktree, and do not commit or push "
-        "anything. Temporary files outside the worktree are fine.\n\n"
-        "When finished, reply with the output path and one sentence describing what the "
-        "video shows."
+        "- Do not modify tracked source files in the worktree, do not commit or push "
+        "anything, and do not open/comment on a PR — Machina opens the single PR "
+        "immediately after you finish writing the video.\n\n"
+        "Reply with the output path and one sentence describing what the video shows."
     )
 
 
@@ -351,7 +350,7 @@ def _default_t3_dispatch(**kwargs: Any) -> Any:
     return dispatch_t3_prompt(**kwargs)
 
 
-def _record_via_subagent(
+def _record_via_exec_thread(
     *,
     worktree_path: Path,
     out_path: Path,
@@ -362,20 +361,19 @@ def _record_via_subagent(
     demo_cfg: DemoConfig,
     provider: str,
     model: str,
+    exec_thread_id: str,
     dispatch_fn: Any = None,
 ) -> tuple[Path | None, str]:
-    """Ask a dedicated T3 subagent using the selected provider/model to record real feature usage."""
+    """Ask the existing executor thread to actually use the feature and record the PR video."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.unlink(missing_ok=True)
-    prompt = _build_pr_video_subagent_prompt(
+    prompt = _build_pr_video_thread_prompt(
         run=run,
         stage=stage,
         heading=heading,
         worktree_path=worktree_path,
         repo_path=repo_path,
         out_path=out_path,
-        provider=provider,
-        model=model,
     )
     dispatcher = dispatch_fn or _default_t3_dispatch
     title = f"[pr-video:{stage}] {(run.title or run.id)[:36]}"
@@ -384,6 +382,7 @@ def _record_via_subagent(
             repo_path=worktree_path,
             title=title,
             prompt_text=prompt,
+            existing_thread_id=exec_thread_id,
             provider=provider,
             model=model,
             timeout=30,
@@ -391,9 +390,9 @@ def _record_via_subagent(
             run_fn=subprocess.run,
         )
     except Exception as exc:  # noqa: BLE001
-        return None, f"PR video subagent launch failed: {exc}"
+        return None, f"PR video request to exec thread failed: {exc}"
 
-    thread_id = str(getattr(result, "thread_id", "") or "")
+    thread_id = str(getattr(result, "thread_id", "") or exec_thread_id)
     deadline = time.monotonic() + max(1, demo_cfg.timeout_seconds)
     while time.monotonic() < deadline:
         if out_path.exists() and out_path.stat().st_size > 0:
@@ -403,8 +402,8 @@ def _record_via_subagent(
     return (
         None,
         (
-            f"PR video subagent {provider}/{model}{detail} did not produce "
-            f"{out_path.name} within {demo_cfg.timeout_seconds}s."
+            f"Exec agent{detail} did not produce the PR video {out_path.name} within "
+            f"{demo_cfg.timeout_seconds}s."
         ),
     )
 
@@ -707,6 +706,10 @@ def record_run_demos(
         metrics.get("provider") or ""
     ).strip()
     model = (config.defaults.t3_model or "").strip() or str(metrics.get("model") or "").strip()
+    exec_thread_id = (
+        str(metrics.get("exec_thread_id") or "").strip()
+        or str(metrics.get("t3_thread_id") or "").strip()
+    )
 
     artifacts: list[DemoArtifact] = []
     for stage, git_ref, heading in planned_demo_stages(run.profile, run):
@@ -718,6 +721,7 @@ def record_run_demos(
                 repo_path,
                 provider=provider,
                 model=model,
+                exec_thread_id=exec_thread_id,
             )
             if recorder is None:
                 artifacts.append(
@@ -728,8 +732,8 @@ def record_run_demos(
                         notes=(
                             "No video recorder configured or installed. "
                             "Set `demo.command` in `.machina/config.yaml` (writing to `$MACHINA_DEMO_OUT`), "
-                            "select a T3 provider/model for the PR video subagent, "
-                            "or install Playwright (web) / VHS (CLI/TUI)."
+                            "keep a selected T3 provider/model plus active exec thread for in-thread "
+                            "recording, or install Playwright (web) / VHS (CLI/TUI)."
                         ),
                     )
                 )
@@ -739,8 +743,8 @@ def record_run_demos(
             recorded: Path | None = None
             err = ""
             try:
-                if recorder == "subagent":
-                    recorded, err = _record_via_subagent(
+                if recorder == "exec_thread":
+                    recorded, err = _record_via_exec_thread(
                         worktree_path=wt_path,
                         out_path=out_path,
                         stage=stage,
@@ -750,6 +754,7 @@ def record_run_demos(
                         demo_cfg=config.demo,
                         provider=provider,
                         model=model,
+                        exec_thread_id=exec_thread_id,
                     )
                 elif recorder == "command":
                     recorded, err = _record_via_command(

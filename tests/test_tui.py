@@ -5077,3 +5077,92 @@ async def test_tui_abort_launches_fresh_t3_helper_thread_for_failed_interrupts(
     assert store.runs[run.id].status == RunStatus.ABORTED
 
 
+@pytest.mark.asyncio
+async def test_tui_completed_run_trash_icon_deletes_run(tmp_path: Path) -> None:
+    from rich.cells import cell_len
+    from rich.text import Text
+
+    store = InMemoryStore()
+    ongoing = RunRecord(
+        id="run-live",
+        title="Live run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-live/integration",
+        status=RunStatus.RUNNING,
+    )
+    done = RunRecord(
+        id="run-done",
+        title="Done run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.BUGFIX,
+        base_commit="abcdef1234567890",
+        integration_branch="machina/run-done/integration",
+        status=RunStatus.COMPLETED,
+    )
+    failed = RunRecord(
+        id="run-fail",
+        title="Failed run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.OPTIMIZE,
+        base_commit="abcdef1234567890",
+        integration_branch="machina/run-fail/integration",
+        status=RunStatus.FAILED,
+    )
+    for r in (ongoing, done, failed):
+        store.runs[r.id] = r
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        spans = {rid: (line, start, end) for line, start, end, rid in app._sidebar_trash_spans}
+        assert set(spans) == {"run-done", "run-fail"}
+        assert "run-live" not in spans
+        rendered = app.query_one("#sidebar-content", Static).content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+        content = app.query_one("#sidebar-content", Static)
+        left_pad = content.content_region.x - content.region.x
+        done_line = lines[spans["run-done"][0]]
+        assert "Done run" in done_line and done_line.rstrip().endswith("🗑")
+        icon_col = cell_len(done_line.split("🗑")[0])
+        assert spans["run-done"] == (
+            spans["run-done"][0],
+            icon_col,
+            icon_col + cell_len("🗑") - 1,
+        )
+
+        await pilot.click("#sidebar-content", offset=(2, spans["run-done"][0]))
+        await pilot.pause()
+        assert app.active_run_id == "run-done"
+
+        line, start, _end = spans["run-done"]
+        await pilot.click("#sidebar-content", offset=(start + left_pad, line))
+        await pilot.pause()
+        assert "run-done" not in store.runs
+        assert all(r.id != "run-done" for r in app.runs)
+        assert app.active_run_id != "run-done"
+        assert "run-done" not in {
+            rid for *_, rid in app._sidebar_trash_spans
+        }
+        assert "Deleted run: Done run" in str(app.query_one("#command-log", Static).render())
+
+        await app._delete_run("run-live")
+        assert "run-live" in store.runs
+        assert "run-fail" in store.runs
+        fail_line, fail_start, _ = next(
+            (line, start, end)
+            for line, start, end, rid in app._sidebar_trash_spans
+            if rid == "run-fail"
+        )
+        await pilot.click("#sidebar-content", offset=(fail_start + left_pad, fail_line))
+        await pilot.pause()
+        assert "run-fail" not in store.runs
+        assert "run-live" in store.runs
+
+

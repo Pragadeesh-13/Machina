@@ -19,6 +19,7 @@ Given a repository file list and a user intent, produce a strict JSON object wit
 - "stories": list of {id, title, story_text, acceptance_criteria: [{id, given, when, then}]}
 - "contract": markdown string specifying exact function signatures, types, APIs, and error shapes
 - "tasks": list of {id, title, description, depends_on: [task_ids], allowed_files: [paths], max_retries: 3}
+  Prefer parallelizable DAG waves: independent tasks that touch different files/modules should have no `depends_on` between them and non-overlapping `allowed_files`. Add `depends_on` only for genuine ordering/output or shared-file constraints; never serialize independent work needlessly.
 - "holdouts": object mapping holdout test filename (e.g. "test_ac_01.py") to complete test source code
 Return ONLY valid JSON with no markdown fences."""
 

@@ -408,6 +408,8 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Pat
         assert len(launched) == 1
         assert launched[0][1].startswith("[plan:feature]")
         assert "machina_submit_plan" in launched[0][2]
+        assert "Prefer WIDE PARALLEL WAVES" in launched[0][2]
+        assert "Maximize independent READY tasks in Wave 0" in launched[0][2]
         assert app._t3_plan_thread_id == "thread-plan-123"
 
         store.runs["run-b"].status = RunStatus.RUNNING
@@ -428,6 +430,8 @@ async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Pat
         assert len(launched) == 2
         assert launched[1][1].startswith("[exec]")
         assert "machina_claim_task" in launched[1][2]
+        assert "NESTED SUBAGENTS WITHIN A TASK" in launched[1][2]
+        assert "T1[parser]" in launched[1][2]
         assert "run-b" in launched[1][2]
         assert app.query_one("#action-bar").display is False
 
@@ -3986,7 +3990,16 @@ async def test_tui_merged_tasks_never_show_ready_for_pr(tmp_path: Path) -> None:
             allowed_files=["src/a.py"],
             status=TaskStatus.MERGED,
             status_message="Completed & merged",
-        )
+        ),
+        TaskRecord(
+            run_id=run.id,
+            id="T2",
+            title="Second task",
+            allowed_files=["src/b.py"],
+            depends_on=["T1"],
+            status=TaskStatus.READY,
+            status_message="Waiting for agent to claim",
+        ),
     ]
     console = Console(width=140, record=True)
     console.print(app._build_overview_tab(run))
@@ -3994,6 +4007,7 @@ async def test_tui_merged_tasks_never_show_ready_for_pr(tmp_path: Path) -> None:
     assert "ready for pr" not in out.lower()
     assert "merged into integration branch" in out
     assert "merged" in out
+    assert "↳ depends on T1" in out
 
 
 @pytest.mark.asyncio
@@ -4695,6 +4709,8 @@ async def test_tui_exec_prompt_parallel_subagents_and_activity_progress(tmp_path
         assert 'machina_claim_task(run_id, task_id="T…"' in prompt
         assert "machina_report_status(run_id, task_id" in prompt
         assert "machina_merge_task(run_id, task_id)" in prompt
+        assert "NESTED SUBAGENTS WITHIN A TASK" in prompt
+        assert "T1[parser]" in prompt
 
         await app._refresh_state(force=True)
         app.active_tasks = list(store.tasks[run.id].values())

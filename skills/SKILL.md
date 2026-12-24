@@ -36,3 +36,4 @@ Machina enforces deterministic software-engineering gates in code (LangGraph + P
 - Each child gets an explicit `task_id`, calls `machina_claim_task(run_id, task_id=...)`, works only in its isolated worktree, and streams milestones with `machina_report_status(run_id, task_id, message)` as its own per-task progress stream.
 - The parent executor reports wave-level status with `machina_report_status(run_id, "", message)` and waits for the wave's children before checking `machina_status` for the next wave.
 - Concurrent `machina_merge_task` calls are serialized safely by Machina; keep merges as the last step after Docker verification passes.
+- A task lead may optionally split a large task into nested helper subagents inside its own worktree/allowed_files; only the lead claims, verifies, commits, and merges, and helpers report progress through the lead under the same task id stream.

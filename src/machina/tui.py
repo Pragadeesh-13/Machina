@@ -4829,6 +4829,12 @@ class MachinaTUI(App[None]):
                     sub.append(status_msg, style="#a1a1aa")
 
             task_blocks.append(sub)
+            if task.depends_on:
+                dep_line = Text(no_wrap=True, overflow="ellipsis")
+                dep_line.append("  ↳ ", style="#3f3f46")
+                dep_line.append("depends on ", style="#71717a")
+                dep_line.append(", ".join(task.depends_on), style="#a1a1aa")
+                task_blocks.append(dep_line)
             if idx_t < len(display_tasks) - 1:
                 task_blocks.append(Text(""))
 
@@ -6899,7 +6905,10 @@ class MachinaTUI(App[None]):
                 "before drafting the next, so Machina shows every task progressively.\n"
                 "Update the user stories, Given/When/Then Acceptance Criteria, contract, "
                 "request-specific Definition of Ready and Definition of Done items, task DAG, "
-                "and hidden holdout tests based on this feedback, then call "
+                "and hidden holdout tests based on this feedback. Keep the DAG as wide as "
+                "possible without shared-file conflicts: independent tasks with non-overlapping "
+                "allowed_files should have no depends_on so they run as parallel subagents; "
+                "add depends_on only for real ordering/shared-file constraints. Then call "
                 f'`machina_submit_plan(run_id="{run.id}", ...)` via the `machina` MCP server.\n'
                 "Stop after submitting the updated plan — do NOT run any checks or implement "
                 "code; Machina will show the updated plan for the user to review and Confirm."
@@ -6928,6 +6937,14 @@ class MachinaTUI(App[None]):
                 "- User stories with Given/When/Then Acceptance Criteria.\n"
                 "- Interface contract and task DAG. Split the work into as many tasks as needed "
                 "(T1..Tn) — never collapse multi-area or multi-story work into one catch-all task.\n"
+                "- Prefer WIDE PARALLEL WAVES: when parts of the request touch different files "
+                "or modules and have no real ordering dependency, make them sibling tasks with "
+                "no `depends_on` between them and non-overlapping `allowed_files` so the "
+                "executor can run them simultaneously with parallel subagents. Only add "
+                "`depends_on` when a task truly needs another task's output, a shared-file "
+                "change, or a later integration step; if tasks must edit the same file, "
+                "serialize them explicitly in the dependency chain. Maximize independent "
+                "READY tasks in Wave 0 wherever the request can be split cleanly across files.\n"
                 "- Hidden holdout tests compiled from the ACs.\n"
                 "- Request-specific `definition_of_ready` and `definition_of_done` lists: each item "
                 "must name concrete behaviors, AC IDs, files, commands, or checks for THIS request "
@@ -7117,6 +7134,16 @@ class MachinaTUI(App[None]):
             "   f. Integrate via `machina_merge_task(run_id, task_id)` (Machina serializes "
             "concurrent merges safely; wait for it to return) and report the merged milestone. "
             "Then return a concise result to the parent.\n"
+            "   g. NESTED SUBAGENTS WITHIN A TASK: if a claimed task is large and its work can "
+            "be divided into independent pieces inside its allowed_files, the task's lead "
+            "subagent MAY spawn its own nested helper subagents under its own thread/worktree "
+            "to build those pieces in parallel. Only the lead calls claim/verify/merge/commit "
+            "for the task; helpers must never call machina_claim_task/release/verify/merge and "
+            "must work only inside the task worktree within allowed_files, avoiding simultaneous "
+            "edits to the same file. All helpers report milestones through the lead, which "
+            "reports them under the task's status stream with a helper label (e.g. "
+            '`T1[parser] implementing…`). If nested delegation is unavailable or the work is '
+            "tightly coupled, the lead implements it directly.\n"
             f"4. After tasks complete: {demo_note}\n"
             "5. Post a concise final Markdown summary via `machina_log_output` "
             "(agent=\"executor\") with per-task results, verification results, and the PR link."

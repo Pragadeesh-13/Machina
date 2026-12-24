@@ -98,6 +98,65 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
 
 
+def cleanup_run_artifacts(repo_path: Path | str | None, run_id: str) -> None:
+    """Best-effort removal of one run's local worktrees, run directory, and branches."""
+    if not repo_path:
+        return
+    try:
+        repo = Path(repo_path).expanduser()
+        if not repo.exists():
+            return
+        repo = repo.resolve()
+    except Exception:  # noqa: BLE001
+        return
+    runs_dir = repo / ".machina" / "runs" / run_id
+    wt_dir = runs_dir / "worktrees"
+    with contextlib.suppress(Exception):
+        if wt_dir.exists():
+            for child in wt_dir.iterdir():
+                if child.is_dir():
+                    with contextlib.suppress(Exception):
+                        subprocess.run(
+                            ["git", "worktree", "remove", "--force", str(child)],
+                            cwd=str(repo),
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            check=False,
+                        )
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["git", "worktree", "prune"],
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    with contextlib.suppress(Exception):
+        if runs_dir.exists():
+            shutil.rmtree(runs_dir, ignore_errors=True)
+    with contextlib.suppress(Exception):
+        prefix = f"refs/heads/machina/{run_id}/"
+        res = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)", prefix],
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for branch in res.stdout.splitlines():
+            branch = branch.strip()
+            if not branch:
+                continue
+            subprocess.run(
+                ["git", "branch", "-D", branch],
+                cwd=str(repo),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+            )
+
+
 def _render_logo(available_width: int = 80) -> Text:
     txt = Text(no_wrap=True, overflow="crop")
     ver = f"v{__version__}"
@@ -3439,51 +3498,8 @@ class MachinaTUI(App[None]):
         label = run.title or run.id
         repo = Path(run.repo_path) if run.repo_path else None
 
-        def _cleanup_git() -> None:
-            if repo is None or not repo.exists():
-                return
-            runs_dir = repo / ".machina" / "runs" / run.id
-            wt_dir = runs_dir / "worktrees"
-            if wt_dir.exists():
-                for child in wt_dir.iterdir():
-                    subprocess.run(
-                        ["git", "worktree", "remove", "--force", str(child)],
-                        cwd=str(repo),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        check=False,
-                    )
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=str(repo),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-            )
-            if runs_dir.exists():
-                shutil.rmtree(runs_dir, ignore_errors=True)
-            prefix = f"refs/heads/machina/{run.id}/"
-            res = subprocess.run(
-                ["git", "for-each-ref", "--format=%(refname:short)", prefix],
-                cwd=str(repo),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            for branch in res.stdout.splitlines():
-                branch = branch.strip()
-                if branch:
-                    subprocess.run(
-                        ["git", "branch", "-D", branch],
-                        cwd=str(repo),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        check=False,
-                    )
-
         try:
-            await asyncio.to_thread(_cleanup_git)
+            await asyncio.to_thread(cleanup_run_artifacts, repo, run.id)
 
             async def _delete(s: MachinaStore) -> None:
                 await s.delete_run(run.id)
@@ -3494,6 +3510,31 @@ class MachinaTUI(App[None]):
             self._show(Text(f"✓ Stopped & cleared {label}", style="#a6e3a1"))
         except Exception as exc:  # noqa: BLE001
             self._show(Text(f"Stop & Clear failed: {exc}", style="#f38ba8"))
+
+    async def _delete_completed_run(self, run: RunRecord) -> bool:
+        if not self._is_completed_run(run):
+            self._show(Text("Only completed runs can be deleted.", style="#f38ba8"))
+            return False
+        label = run.title or run.id
+        try:
+            await asyncio.to_thread(
+                cleanup_run_artifacts,
+                Path(run.repo_path) if run.repo_path else None,
+                run.id,
+            )
+
+            async def _delete(s: MachinaStore) -> None:
+                await s.delete_run(run.id)
+
+            await self._with_store(_delete)
+            if not self._new_run_page and self.active_run_id == run.id:
+                self.active_run_id = None
+            await self._refresh_state()
+            self._show(Text(f"✓ Deleted {label}", style="#a6e3a1"))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Delete failed: {exc}", style="#f38ba8"))
+            return False
 
     async def _complete_fast_run(self, run: RunRecord) -> None:
         label = run.title or run.id

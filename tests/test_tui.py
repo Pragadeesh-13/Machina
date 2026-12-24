@@ -20,7 +20,7 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
-from machina.tui import MachinaTUI
+from machina.tui import MachinaTUI, cleanup_run_artifacts
 from tests.test_mcp_and_workers import InMemoryStore
 
 
@@ -4462,3 +4462,298 @@ def test_t3_terminal_mouse_fix_keeps_sgr_cell_coordinates(monkeypatch: pytest.Mo
         textual_constants.SMOOTH_SCROLL = orig_smooth  # type: ignore[misc]
         ld.LinuxDriver._query_in_band_window_resize = orig_query  # type: ignore[method-assign]
         ld.LinuxDriver._enable_mouse_pixels = orig_pixels  # type: ignore[method-assign]
+
+
+def test_cleanup_run_artifacts_removes_only_target_run(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.dev"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    for branch in (
+        "machina/run-del/T1",
+        "machina/run-del/integration",
+        "machina/run-keep/T1",
+        "feature/unrelated",
+    ):
+        subprocess.run(["git", "branch", branch], cwd=repo, check=True, capture_output=True)
+
+    target_wt = repo / ".machina" / "runs" / "run-del" / "worktrees" / "T1"
+    target_wt.mkdir(parents=True)
+    (target_wt / "partial.txt").write_text("working", encoding="utf-8")
+    sibling_run = repo / ".machina" / "runs" / "run-keep" / "worktrees" / "T1"
+    sibling_run.mkdir(parents=True)
+    (sibling_run / "keep.txt").write_text("keep", encoding="utf-8")
+
+    cleanup_run_artifacts(str(repo), "run-del")
+
+    assert not (repo / ".machina" / "runs" / "run-del").exists()
+    assert (sibling_run / "keep.txt").read_text(encoding="utf-8") == "keep"
+    branches = set(
+        subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+    )
+    assert "machina/run-del/T1" not in branches
+    assert "machina/run-del/integration" not in branches
+    assert "machina/run-keep/T1" in branches
+    assert "feature/unrelated" in branches
+
+    # Repeat, missing repo, None, and non-git paths are best-effort no-ops.
+    cleanup_run_artifacts(repo, "run-del")
+    cleanup_run_artifacts(repo / "missing-repo", "run-del")
+    cleanup_run_artifacts(None, "run-del")
+    non_git = tmp_path / "non-git"
+    non_git.mkdir()
+    cleanup_run_artifacts(non_git, "run-del")
+
+
+@pytest.mark.asyncio
+async def test_delete_completed_run_cleans_artifacts_and_falls_back(tmp_path: Path) -> None:
+    store = InMemoryStore()
+    runs = [
+        RunRecord(
+            id="run-active",
+            title="Active planning",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="machina/run-active/integration",
+            status=RunStatus.AWAITING_APPROVAL,
+        ),
+        RunRecord(
+            id="run-done",
+            title="Done run",
+            repo_path=str(tmp_path),
+            profile=RunProfile.BUGFIX,
+            base_commit="abc1234",
+            integration_branch="machina/run-done/integration",
+            status=RunStatus.COMPLETED,
+        ),
+        RunRecord(
+            id="run-fail",
+            title="Failed run",
+            repo_path=str(tmp_path),
+            profile=RunProfile.OPTIMIZE,
+            base_commit="abc1234",
+            integration_branch="machina/run-fail/integration",
+            status=RunStatus.FAILED,
+        ),
+        RunRecord(
+            id="run-abort",
+            title="Aborted run",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="machina/run-abort/integration",
+            status=RunStatus.ABORTED,
+        ),
+    ]
+    for run in runs:
+        store.runs[run.id] = run
+    store.stories["run-done"] = []
+    store.tasks["run-done"] = {}
+    store.gates["run-done"] = []
+    store.events["run-done"] = []
+    for run in runs:
+        marker = tmp_path / ".machina" / "runs" / run.id / "marker.txt"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(run.id, encoding="utf-8")
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = "run-active"
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        done = next(r for r in app.runs if r.id == "run-done")
+        assert await app._delete_completed_run(done) is True
+        assert "run-done" not in store.runs
+        assert "run-done" not in store.stories
+        assert "run-done" not in store.tasks
+        assert "run-done" not in store.gates
+        assert "run-done" not in store.events
+        assert not (tmp_path / ".machina" / "runs" / "run-done").exists()
+        assert (tmp_path / ".machina" / "runs" / "run-active" / "marker.txt").exists()
+        assert app.active_run_id == "run-active"
+        log = str(app.query_one("#command-log", Static).render())
+        assert "✓ Deleted Done run" in log
+
+        app.active_run_id = "run-fail"
+        await app._refresh_state()
+        await pilot.pause()
+        failed = next(r for r in app.runs if r.id == "run-fail")
+        assert await app._delete_completed_run(failed) is True
+        assert "run-fail" not in store.runs
+        assert not (tmp_path / ".machina" / "runs" / "run-fail").exists()
+        assert app.active_run_id == "run-active"
+        log = str(app.query_one("#command-log", Static).render())
+        assert "✓ Deleted Failed run" in log
+
+        aborted = next(r for r in app.runs if r.id == "run-abort")
+        assert await app._delete_completed_run(aborted) is True
+        assert "run-abort" not in store.runs
+        assert not (tmp_path / ".machina" / "runs" / "run-abort").exists()
+        assert app.active_run_id == "run-active"
+        log = str(app.query_one("#command-log", Static).render())
+        assert "✓ Deleted Aborted run" in log
+
+        app.active_run_id = "run-active"
+        await app._refresh_state()
+        await pilot.pause()
+        assert app.active_run_id == "run-active"
+        assert len(app.runs) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_completed_run_clears_active_when_last_run_removed(tmp_path: Path) -> None:
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-only",
+        title="Only run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-only/integration",
+        status=RunStatus.COMPLETED,
+    )
+    store.runs[run.id] = run
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        rec = app.runs[0]
+        assert await app._delete_completed_run(rec) is True
+        assert app.runs == []
+        assert app.active_run_id is None
+        log = str(app.query_one("#command-log", Static).render())
+        assert "✓ Deleted Only run" in log
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        RunStatus.PLANNING,
+        RunStatus.DOR_PENDING,
+        RunStatus.DOR_FAILED,
+        RunStatus.AWAITING_APPROVAL,
+        RunStatus.RUNNING,
+        RunStatus.INTEGRATING,
+    ],
+)
+@pytest.mark.asyncio
+async def test_delete_completed_run_rejects_non_terminal_statuses(
+    tmp_path: Path, status: RunStatus
+) -> None:
+    store = InMemoryStore()
+    run = RunRecord(
+        id=f"run-{status.value}",
+        title="Ongoing run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch=f"machina/run-{status.value}/integration",
+        status=status,
+    )
+    store.runs[run.id] = run
+    marker = tmp_path / ".machina" / "runs" / run.id / "marker.txt"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("keep", encoding="utf-8")
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        rec = next(r for r in app.runs if r.id == run.id)
+        assert await app._delete_completed_run(rec) is False
+        await pilot.pause()
+        assert run.id in store.runs
+        assert marker.exists()
+        assert app.active_run_id == run.id
+        log = str(app.query_one("#command-log", Static).render())
+        assert "Only completed runs can be deleted." in log
+
+
+@pytest.mark.asyncio
+async def test_stop_and_clear_run_uses_shared_cleanup(tmp_path: Path) -> None:
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-ongoing",
+        title="Ongoing run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-ongoing/integration",
+        status=RunStatus.RUNNING,
+    )
+    store.runs[run.id] = run
+    marker = tmp_path / ".machina" / "runs" / run.id / "marker.txt"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("remove", encoding="utf-8")
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        rec = next(r for r in app.runs if r.id == run.id)
+        await app._stop_and_clear_run(rec)
+        await pilot.pause()
+        assert run.id not in store.runs
+        assert not (tmp_path / ".machina" / "runs" / run.id).exists()
+        assert app.active_run_id is None
+        log = str(app.query_one("#command-log", Static).render())
+        assert "✓ Stopped & cleared Ongoing run" in log
+
+
+@pytest.mark.asyncio
+async def test_delete_completed_run_reports_store_failure_and_preserves_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-fail-db",
+        title="Delete failure run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-fail-db/integration",
+        status=RunStatus.COMPLETED,
+    )
+    store.runs[run.id] = run
+
+    async def _boom(_run_id: str) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(store, "delete_run", _boom)
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        rec = app.runs[0]
+        assert await app._delete_completed_run(rec) is False
+        await pilot.pause()
+        assert run.id in store.runs
+        assert app.active_run_id == run.id
+        log = str(app.query_one("#command-log", Static).render())
+        assert "Delete failed: db down" in log

@@ -227,6 +227,8 @@ class MachinaEngine:
                 upd_metrics["holdouts_status"] = "pending"
                 upd_metrics["holdouts_ready_tasks"] = []
                 upd_metrics["holdout_files"] = []
+            if title and str(title).strip():
+                upd_metrics["title_generated"] = True
             upd_metrics.pop("planned_tasks", None)
             upd_metrics.pop("status_message", None)
             await self.store.update_run_metrics(rid, upd_metrics)
@@ -461,6 +463,23 @@ class MachinaEngine:
             task_id=clean_task or None,
         )
         return {"run_id": run_id, "task_id": clean_task, "status_message": clean}
+
+    async def set_run_title(self, run_id: str, title: str) -> dict[str, Any]:
+        """Set a short AI-generated title for a run and mark `title_generated` immediately."""
+        run = await self.store.get_run(run_id)
+        self._ensure_run_not_aborted(run, run_id)
+        assert run is not None
+        clean = " ".join(str(title or "").split())
+        if not clean:
+            raise ValueError("title must not be empty")
+        if len(clean) > 60:
+            clean = clean[:57].rstrip() + "..."
+        await self.store.update_run_title(run_id, clean)
+        metrics = dict(run.baseline_metrics or {})
+        metrics["title_generated"] = True
+        await self.store.update_run_metrics(run_id, metrics)
+        await self.store.append_event(run_id, "title_updated", {"title": clean})
+        return {"run_id": run_id, "title": clean, "title_generated": True}
 
     async def submit_holdouts(
         self,

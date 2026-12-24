@@ -188,7 +188,7 @@ def interrupt_t3_threads(
     thread_ids: Iterable[str],
     *,
     reason: str = "User aborted run",
-    timeout: float = 5.0,
+    timeout: float = 10.0,
     which_fn: Callable[[str], str | None] = shutil.which,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     request_fn: Callable[..., tuple[int, dict[str, str], str]] | None = None,
@@ -314,13 +314,17 @@ def interrupt_t3_threads(
             except Exception:  # noqa: BLE001
                 return False
             payload = _parse_json_object(body)
+            res_obj = payload.get("result")
+            meta_err = (
+                isinstance(res_obj, dict)
+                and isinstance(res_obj.get("_meta"), dict)
+                and bool(res_obj["_meta"].get("website.effect/toolError"))
+            )
             is_error = bool(
                 resp_status >= 400
                 or payload.get("error")
-                or (
-                    isinstance(payload.get("result"), dict)
-                    and payload["result"].get("isError")
-                )
+                or meta_err
+                or (isinstance(res_obj, dict) and res_obj.get("isError"))
             )
             return not is_error
 
@@ -333,11 +337,19 @@ def interrupt_t3_threads(
             if latest_run_id:
                 interrupt_args["runId"] = latest_run_id
             stopped = _call_tool("t3_thread_interrupt", interrupt_args)
-            if not stopped:
-                force_args: dict[str, Any] = {"threadId": thread_id}
-                if latest_run_id:
-                    force_args["runId"] = latest_run_id
-                stopped = _call_tool("t3_thread_force_stop", force_args)
+            if not stopped and latest_run_id:
+                # Retry without runId in case latestRunId raced with a new turn.
+                stopped = _call_tool(
+                    "t3_thread_interrupt",
+                    {"threadId": thread_id, "reason": reason, "stop": True},
+                )
+            if not stopped and latest_run_id:
+                stopped = _call_tool(
+                    "t3_thread_force_stop",
+                    {"threadId": thread_id, "runId": latest_run_id},
+                )
+            elif not stopped:
+                stopped = _call_tool("t3_thread_force_stop", {"threadId": thread_id})
             return stopped
 
         # Stop active subagents/delegates first so they cannot wake the parent thread.

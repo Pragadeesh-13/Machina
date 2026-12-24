@@ -167,6 +167,13 @@ class MachinaStore:
                 (json.dumps(metrics), run_id),
             )
 
+    async def update_run_title(self, run_id: str, title: str) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "UPDATE runs SET title = %s, updated_at = NOW() WHERE id = %s",
+                (title, run_id),
+            )
+
     async def set_run_pr_url(self, run_id: str, pr_url: str) -> None:
         async with self.pool.connection() as conn:
             await conn.execute(

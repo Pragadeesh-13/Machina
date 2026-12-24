@@ -44,6 +44,9 @@ class _FakeStore:
     async def update_run_metrics(self, run_id: str, metrics: dict) -> None:
         self._run = self._run.model_copy(update={"baseline_metrics": dict(metrics)})
 
+    async def update_run_title(self, run_id: str, title: str) -> None:
+        self._run = self._run.model_copy(update={"title": title})
+
     async def update_task_status(self, run_id: str, task_id: str, *args, **kwargs) -> None:
         msg = kwargs.get("status_message")
         if msg is not None:
@@ -222,3 +225,27 @@ def test_submit_plan_signature_allows_optional_holdouts() -> None:
     sig = inspect.signature(MachinaEngine.submit_plan)
     assert sig.parameters["holdouts"].default is None
     _ = (AcceptanceCriterion, Story, TaskSpec)
+
+
+@pytest.mark.asyncio
+async def test_set_run_title_and_placeholder_behavior(tmp_path: Path) -> None:
+    raw_prompt = "add a very long raw user prompt that should stay hidden until planner names it"
+    run = _make_run(RunStatus.PLANNING, metrics={}, repo=str(tmp_path)).model_copy(
+        update={"title": raw_prompt}
+    )
+    app = MachinaTUI(repo_path=tmp_path)
+    app.active_tasks = []
+    app.active_events = []
+    pending_out = _render(app._build_overview_tab(run), width=120)
+    assert "Generating title" in pending_out
+    assert raw_prompt not in pending_out
+
+    store = _FakeStore(run, [])
+    engine = MachinaEngine(store)  # type: ignore[arg-type]
+    res = await engine.set_run_title("run-orch1", "Sidebar Trash Icon")
+    assert res["title"] == "Sidebar Trash Icon"
+    assert res["title_generated"] is True
+
+    ready_out = _render(app._build_overview_tab(store._run), width=120)
+    assert "Sidebar Trash Icon" in ready_out
+    assert "Generating title" not in ready_out

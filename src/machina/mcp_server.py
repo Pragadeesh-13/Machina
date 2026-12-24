@@ -252,6 +252,19 @@ async def machina_log_output(
 
 
 @mcp.tool()
+async def machina_set_title(run_id: str, title: str) -> dict[str, Any]:
+    """Set the short, sweet 3–6 word title for a run immediately at the start of planning.
+
+    Call this FIRST before drafting stories so Machina replaces its loading placeholder right away.
+    """
+
+    async def _run(engine: MachinaEngine) -> dict[str, Any]:
+        return await engine.set_run_title(run_id, title)
+
+    return await _with_engine(_run)
+
+
+@mcp.tool()
 async def machina_submit_holdouts(
     run_id: str,
     holdouts: dict[str, str],

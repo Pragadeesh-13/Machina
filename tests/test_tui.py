@@ -4785,21 +4785,19 @@ async def test_tui_planning_subagent_progress_in_activity_and_conversation(tmp_p
     console = Console(width=140, record=True)
     console.print(app._build_overview_tab(run))
     activity = console.export_text()
-    assert "3 planning subagents active" in activity
+    assert "Plan Orchestrator" in activity
     assert "%" in activity
     assert "0%" not in activity
-    assert "[Story S1 agent]" in activity
-    assert "Drafting story + ACs…" in activity
-    assert "[Contract agent]" in activity
-    assert "Drafting interface contract…" in activity
-    assert "[Holdouts AC-1..AC-2 agent]" in activity
+    assert "Story agent" in activity
+    assert "Drafting story + ACs" in activity
+    assert "Drafting interface contract" in activity
     assert "Writing hidden tests…" in activity
 
     convo_console = Console(width=140, record=True)
     for block in app._build_conversation_blocks(run):
         convo_console.print(block)
     convo = convo_console.export_text()
-    assert "▸ Lead agent" in convo
+    assert "▸ Plan Orchestrator" in convo
     assert "FAN OUT: story S1, contract, holdouts" in convo
     assert "▸ Story S1 agent" in convo
     assert "Drafting story + ACs…" in convo

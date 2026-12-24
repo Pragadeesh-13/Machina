@@ -3054,6 +3054,9 @@ class MachinaTUI(App[None]):
                 content_width = max(
                     10, int(self.query_one("#sidebar-content", Static).content_region.width)
                 )
+            icon = "🗑"
+            icon_cells = cell_len(icon)
+            avail_width = max(10, content_width - 4)
             for r in items[:limit]:
                 start_line = txt.plain.count("\n")
                 is_active = (not self._new_run_page) and active is not None and r.id == active.id
@@ -3071,7 +3074,7 @@ class MachinaTUI(App[None]):
                     sb_width = 30
                 prefix_cols = 4 if is_fast else 2
                 if is_completed:
-                    max_len = max(1, content_width - prefix_cols - 3)
+                    max_len = max(1, avail_width - prefix_cols - icon_cells - 1)
                     short_label = self._truncate_cells(label, max_len)
                 else:
                     max_len = max(18, sb_width - prefix_cols - 3)
@@ -3100,13 +3103,12 @@ class MachinaTUI(App[None]):
                     txt.append("⚡ ", style="bold #fbbf24")
                 title_style = "bold #f4f4f5" if is_active else "#a1a1aa"
                 if is_completed:
-                    icon_cells = cell_len("🗑")
                     line_cells = prefix_cols + cell_len(short_label)
-                    gap = max(1, content_width - line_cells - icon_cells)
+                    gap = max(1, avail_width - line_cells - icon_cells)
                     txt.append(short_label, style=title_style)
                     txt.append(" " * gap)
                     icon_start = line_cells + gap
-                    txt.append("🗑", style="#f87171")
+                    txt.append(icon, style="#f87171")
                     self._sidebar_trash_spans.append(
                         (start_line, icon_start, icon_start + icon_cells - 1, r.id)
                     )

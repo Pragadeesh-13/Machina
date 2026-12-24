@@ -3890,6 +3890,50 @@ async def test_tui_dynamic_provider_and_model_picker_from_catalog(tmp_path: Path
         assert app.query_one("#thought-opt-2", Static).display is False
 
 
+@pytest.mark.asyncio
+async def test_tui_long_model_names_truncate_instead_of_blank_rows(tmp_path: Path) -> None:
+    """Long model slugs must stay visible in the narrow sidebar picker (clipped, not wrapped away)."""
+    from textual.geometry import Region
+
+    from machina.t3_catalog import T3ModelOption, T3ProviderOption
+
+    catalog = [
+        T3ProviderOption(
+            instance_id="opencode",
+            driver="opencode",
+            display_name="OpenCode",
+            models=(
+                T3ModelOption(slug="openai/chat-latest", label="openai/chat-latest"),
+                T3ModelOption(
+                    slug="openai/gpt-5-search-api",
+                    label="openai/gpt-5-search-api",
+                ),
+                T3ModelOption(slug="openai/gpt-5.2", label="openai/gpt-5.2"),
+            ),
+        )
+    ]
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        t3_catalog=catalog,
+    )
+    async with app.run_test(size=(111, 42)) as pilot:
+        await pilot.pause()
+        await pilot.click("#model-picker-btn")
+        await pilot.pause()
+        for idx, expected in (
+            (0, "openai/chat"),
+            (1, "openai/gpt-5"),
+            (2, "openai/gpt-5.2"),
+        ):
+            opt = app.query_one(f"#model-opt-{idx}", Static)
+            strips = opt.render_lines(Region(0, 0, opt.region.width, opt.region.height))
+            rendered = strips[0].text
+            assert expected in rendered, rendered
+            if idx < 2:
+                assert "…" in rendered, rendered
+
+
 def test_tui_conversation_shows_planner_and_appended_executor_updates() -> None:
     """Conversation separates Planner from Executor and appends every milestone line."""
     from rich.console import Console

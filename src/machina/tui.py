@@ -827,6 +827,8 @@ class MachinaTUI(App[None]):
         padding: 0 1;
         color: #a1a1aa;
         background: #0e0b18;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     .model-opt:hover {
@@ -1282,6 +1284,22 @@ class MachinaTUI(App[None]):
             self.set_interval(1.0, self._poll_live)
             self.set_interval(0.12, self._tick_shimmer)
             self.set_interval(0.55, self._advance_turn_reveal)
+        if os.environ.get("TERM_PROGRAM") == "t3code":
+            self._reassert_t3_terminal_mouse_mode()
+            self.set_interval(4.0, self._reassert_t3_terminal_mouse_mode)
+
+    def _reassert_t3_terminal_mouse_mode(self) -> None:
+        """Keep Textual's mouse-tracking escape modes in T3 Code's replay buffer.
+
+        T3 Code retains only the tail of a terminal session's output. If its
+        terminal view remounts after the startup modes are evicted, ghostty
+        treats clicks as text selection instead of forwarding them to the TUI.
+        Re-emitting the idempotent enable sequences keeps mouse clicks working.
+        """
+        if os.environ.get("TERM_PROGRAM") != "t3code":
+            return
+        with contextlib.suppress(Exception):
+            self._driver.write("\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
 
     async def on_unmount(self) -> None:
         await self._close_managed_store()

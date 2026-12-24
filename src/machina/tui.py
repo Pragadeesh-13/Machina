@@ -19,6 +19,7 @@ from typing import Any, ClassVar
 
 import psycopg
 from rich import box
+from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
@@ -97,6 +98,27 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 def _strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences and carriage returns from terminal output."""
     return _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+
+
+def _truncate_to_cells(text: str, max_cells: int) -> str:
+    """Truncate text so its rendered terminal cell width fits within ``max_cells``."""
+    if max_cells <= 0:
+        return ""
+    if cell_len(text) <= max_cells:
+        return text
+    if max_cells == 1:
+        return "…"
+    out: list[str] = []
+    used = 0
+    budget = max_cells - 1
+    for ch in text:
+        w = cell_len(ch)
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    out.append("…")
+    return "".join(out)
 
 
 def _render_logo(available_width: int = 80) -> Text:
@@ -1056,6 +1078,8 @@ class MachinaTUI(App[None]):
         self._last_board_key: tuple[Any, ...] | None = None
         self._refresh_gen: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
+        self._sidebar_delete_targets: list[tuple[int, int, int, str]] = []
+        self._deleting_run_ids: set[str] = set()
         self._sidebar_start_pg_line: int | None = None
         self._sidebar_ongoing_header_line: int | None = None
         self._sidebar_completed_header_line: int | None = None
@@ -2172,6 +2196,82 @@ class MachinaTUI(App[None]):
                 return name
         return None
 
+    def _click_hits_sidebar_delete(self, event: events.MouseEvent) -> str | None:
+        sidebar_content = self.query_one("#sidebar-content", Static)
+        if not sidebar_content.display:
+            return None
+        sidebar = self.query_one("#sidebar")
+        if not sidebar.display:
+            return None
+        content_region = sidebar_content.content_region
+        sx = int(event.screen_x)
+        sy = int(event.screen_y)
+        if not content_region.contains(sx, sy):
+            return None
+        line_idx = sy - content_region.y
+        col_idx = sx - content_region.x
+        for target_line, start_col, end_col, run_id in self._sidebar_delete_targets:
+            if line_idx == target_line and start_col <= col_idx < end_col:
+                return run_id
+        return None
+
+    async def _delete_completed_run(self, run_id: str) -> None:
+        if run_id in self._deleting_run_ids:
+            return
+        target = next((r for r in self.runs if r.id == run_id), None)
+        if target is None or not self._is_completed_run(target):
+            return
+        self._deleting_run_ids.add(run_id)
+        try:
+            label = target.title or target.id
+            if self._injected_store is not None or self.pg_online:
+                try:
+                    await self._with_store(lambda s: s.delete_run(run_id))
+                except Exception as exc:  # noqa: BLE001
+                    self._show(
+                        Text(f"✗ Failed to delete {label}: {exc}", style="#f38ba8")
+                    )
+                    return
+
+            if (
+                run_id
+                and run_id not in (".", "..")
+                and "/" not in run_id
+                and "\\" not in run_id
+                and Path(run_id).name == run_id
+            ):
+                runs_root = (self.repo_path / ".machina" / "runs").resolve()
+                run_dir = (runs_root / run_id).resolve()
+                if run_dir.parent == runs_root and run_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
+
+            self.runs = [r for r in self.runs if r.id != run_id]
+            was_active = self.active_run_id == run_id
+            if was_active:
+                ongoing, completed = self._partition_runs()
+                replacement = (
+                    ongoing[0] if ongoing else (completed[0] if completed else None)
+                )
+                self.active_run_id = (
+                    replacement.id if replacement is not None else None
+                )
+                if self.active_run_id is None:
+                    self.active_stories = []
+                    self.active_tasks = []
+                    self.active_gates = []
+                    self.active_events = []
+                    self._new_run_page = True
+                self._last_detail_key = None
+                self._sync_guided_bar()
+                self._update_action_bar(replacement)
+                self._render_live_board(force=True)
+            self._update_sidebar(force=True)
+            if was_active and self.active_run_id is not None:
+                await self._refresh_state(force=True)
+            self._show(Text(f"🗑 Deleted {label}", style="#a6e3a1"))
+        finally:
+            self._deleting_run_ids.discard(run_id)
+
     def _click_hits_sidebar_run(self, event: events.MouseEvent) -> str | None:
         sidebar_content = self.query_one("#sidebar-content", Static)
         if not sidebar_content.display:
@@ -2381,6 +2481,11 @@ class MachinaTUI(App[None]):
         if group_hit == "completed":
             self._completed_expanded = not self._completed_expanded
             self._update_sidebar(force=True)
+            return
+        delete_run_id = self._click_hits_sidebar_delete(event)
+        if delete_run_id is not None:
+            self.screen.set_focus(None)
+            await self._delete_completed_run(delete_run_id)
             return
         run_id = self._click_hits_sidebar_run(event)
         if run_id is not None:
@@ -2950,6 +3055,7 @@ class MachinaTUI(App[None]):
         ongoing, completed = self._partition_runs()
         active = self._active_run()
         self._sidebar_run_lines = []
+        self._sidebar_delete_targets = []
         self._sidebar_ongoing_header_line = None
         self._sidebar_completed_header_line = None
 
@@ -2984,12 +3090,19 @@ class MachinaTUI(App[None]):
                 )
                 label = "Generating title…" if title_pending else (r.title or r.id)
                 try:
-                    sb_width = max(24, self.query_one("#sidebar").size.width)
+                    sb_content = self.query_one("#sidebar-content", Static)
+                    content_width = sb_content.content_region.width
+                    if content_width <= 0:
+                        sb_w = self.query_one("#sidebar").size.width
+                        content_width = max(18, sb_w - 6) if sb_w > 0 else 26
                 except Exception:  # noqa: BLE001
-                    sb_width = 30
-                prefix_cols = 4 if is_fast else 2
-                max_len = max(18, sb_width - prefix_cols - 3)
-                short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
+                    content_width = 26
+                prefix_cols = 2 + (cell_len("⚡ ") if is_fast else 0)
+                show_delete = group_key == "completed"
+                trash_glyph = "🗑"
+                trash_suffix_cells = (1 + cell_len(trash_glyph)) if show_delete else 0
+                label_budget = max(4, content_width - prefix_cols - trash_suffix_cells)
+                short_label = _truncate_to_cells(label, label_budget)
                 is_active_stage = r.status in (
                     RunStatus.RUNNING,
                     RunStatus.INTEGRATING,
@@ -3012,17 +3125,35 @@ class MachinaTUI(App[None]):
 
                 if is_fast:
                     txt.append("⚡ ", style="bold #fbbf24")
-                txt.append(
-                    f"{short_label}\n",
-                    style="bold #f4f4f5" if is_active else "#a1a1aa",
-                )
+                if show_delete:
+                    txt.append(
+                        short_label,
+                        style="bold #f4f4f5" if is_active else "#a1a1aa",
+                    )
+                    left_cells = prefix_cols + cell_len(short_label)
+                    gap_cells = max(
+                        1, content_width - left_cells - cell_len(trash_glyph)
+                    )
+                    txt.append(" " * gap_cells)
+                    delete_start_col = left_cells + gap_cells
+                    delete_end_col = delete_start_col + cell_len(trash_glyph)
+                    txt.append(trash_glyph, style="#71717a")
+                    txt.append("\n")
+                    self._sidebar_delete_targets.append(
+                        (start_line, delete_start_col, delete_end_col, r.id)
+                    )
+                else:
+                    txt.append(
+                        f"{short_label}\n",
+                        style="bold #f4f4f5" if is_active else "#a1a1aa",
+                    )
                 txt.append("  ", style="#52525b")
                 txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
                 if is_fast:
                     txt.append(" · ", style="#52525b")
                     txt.append("fast", style="#fbbf24")
                 activity_indicator = self._activity_indicator(r)
-                narrow_sb = sb_width < 34
+                narrow_sb = content_width < 29
                 if activity_indicator is not None:
                     act_label, act_color = activity_indicator
                     short_act = "video" if "Recording" in act_label else "PR"

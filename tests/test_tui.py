@@ -5124,3 +5124,40 @@ async def test_completed_sidebar_trash_fits_fast_title_within_width(tmp_path: Pa
         assert cell_len(line) <= widget.content_region.width
         assert 0 < col_start < col_end <= widget.region.width
         assert line.rstrip().endswith("🗑")
+
+
+@pytest.mark.asyncio
+async def test_sidebar_delete_hit_helper_requires_zone_and_visibility(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    store = InMemoryStore()
+    run = _trash_test_run(
+        "r-hit", "Hit test run", RunProfile.FEATURE, RunStatus.COMPLETED, tmp_path
+    )
+    store.runs[run.id] = run
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        widget = app.query_one("#sidebar-content", Static)
+        sidebar = app.query_one("#sidebar")
+        region = widget.region
+        line_idx, col_start, col_end, rid = app._sidebar_delete_zones[0]
+
+        def _event(x: int, y: int) -> SimpleNamespace:
+            return SimpleNamespace(screen_x=x, screen_y=y)
+
+        inside_x = region.x + col_start
+        inside_y = region.y + line_idx
+        assert app._click_hits_sidebar_delete(_event(inside_x, inside_y)) == rid
+        assert app._click_hits_sidebar_delete(_event(region.x + col_end, inside_y)) is None
+        assert app._click_hits_sidebar_delete(_event(inside_x - 1, inside_y)) is None
+        assert app._click_hits_sidebar_delete(_event(inside_x, region.y - 1)) is None
+
+        sidebar.display = False
+        assert app._click_hits_sidebar_delete(_event(inside_x, inside_y)) is None
+        sidebar.display = True
+        widget.display = False
+        assert app._click_hits_sidebar_delete(_event(inside_x, inside_y)) is None

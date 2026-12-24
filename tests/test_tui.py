@@ -4853,6 +4853,61 @@ async def test_completed_sidebar_rows_render_one_trash_icon_with_hit_zone(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_sidebar_trash_zone_bounds_align_with_rendered_glyph(tmp_path: Path) -> None:
+    from rich.cells import cell_len
+    from rich.text import Text
+
+    store = InMemoryStore()
+    runs = [
+        _trash_test_run(
+            "r-complete", "Short title", RunProfile.BUGFIX, RunStatus.COMPLETED, tmp_path
+        ),
+        _trash_test_run(
+            "r-failed",
+            "A very long failed run title that must fit inside the sidebar",
+            RunProfile.OPTIMIZE,
+            RunStatus.FAILED,
+            tmp_path,
+        ),
+        _trash_test_run(
+            "r-aborted", "Abort title", RunProfile.FEATURE, RunStatus.ABORTED, tmp_path
+        ),
+    ]
+    for run in runs:
+        store.runs[run.id] = run
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        widget = app.query_one("#sidebar-content", Static)
+        rendered = widget.content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+        left_pad = widget.content_region.x - widget.region.x
+        assert len(app._sidebar_delete_zones) == 3
+        for zone_line, col_start, col_end, rid in app._sidebar_delete_zones:
+            line = lines[zone_line]
+            assert line.count("🗑") == 1
+            glyph_idx = line.index("🗑")
+            expected_start = left_pad + cell_len(line[:glyph_idx])
+            assert col_start == expected_start
+            assert col_start < col_end
+            assert col_end == expected_start + cell_len("🗑")
+            assert cell_len(line) <= widget.content_region.width
+            assert rid in ("r-complete", "r-failed", "r-aborted")
+
+        app._completed_expanded = False
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        collapsed = app.query_one("#sidebar-content", Static).content
+        assert isinstance(collapsed, Text)
+        assert "🗑" not in collapsed.plain
+        assert app._sidebar_delete_zones == []
+
+
+@pytest.mark.asyncio
 async def test_completed_sidebar_trash_respects_six_item_limit_and_width(tmp_path: Path) -> None:
     from rich.cells import cell_len
     from rich.text import Text

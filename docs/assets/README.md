@@ -14,3 +14,13 @@ recorded 2026-12-24). Raw recording is gitignored at
 
 Real TUI footage, resized and palette-optimized with FFmpeg (`setpts=PTS/<speed>`,
 `fps=12`, `palettegen/paletteuse`); no mocked UI.
+
+## T3-driven LangGraph orchestration demo (2026-12-25)
+
+Real end-to-end recording of `run-t3-demo-041727` (`mask_email` on `Test_Projects/greeting-kit`):
+[`t3-langgraph-orchestration-demo.mp4`](./t3-langgraph-orchestration-demo.mp4) (3m 10s, 1440x900,
+15 fps). Shows the branch/commit, all 10 offline orchestration tests passing, a live
+`machina orchestrate` run with Plan / Tester / Exec T3 Code threads (`opencode` /
+`opencode-go/deepseek-v4.1-flash`), Docker DoD + holdout verification, merge, the persistent
+worker registry, event timeline, live T3 thread states, implemented code, and AC report.
+Reproduce with `.\\.venv\\Scripts\\python.exe docs\\demo_t3_orchestration.py`.

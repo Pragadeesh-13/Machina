@@ -64,10 +64,16 @@ machina run <run-id> --engine openai --model local-model
 Useful options: `--provider`, `--model`, `--thought-level`, `--max-parallel`,
 `--timeout`, `--poll-interval`, `--auto-approve`, `--human-escalation`.
 
-## Tests
+## Tests and demo recording
 
 `tests/test_t3_orchestration.py` exercises the runtime polling/timeout/cancel logic and
 the full LangGraph graph offline using a scripted `ScriptedT3Runtime` + fake Docker
 runner: plan submission, approval interrupt/resume, Tester holdout scan/submit, parallel
 waves with `max_parallel`, a failing DoD retry that succeeds on a reused T3 thread,
 retry exhaustion escalation, and aborted-run short-circuiting.
+
+A live end-to-end recording (tests + real T3-orchestrated `mask_email` run + worker
+registry/events/report) is at
+[`docs/assets/t3-langgraph-orchestration-demo.mp4`](../assets/t3-langgraph-orchestration-demo.mp4)
+(also `.machina/recordings/t3-langgraph-orchestration-demo-2026-12-25.mp4`). The
+reproducible demo driver is `docs/demo_t3_orchestration.py`.

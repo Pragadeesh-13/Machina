@@ -10,8 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -88,10 +89,22 @@ def _find_vhs() -> str | None:
 
 
 def resolve_recorder(
-    worktree_path: Path, demo_cfg: DemoConfig, repo_path: Path | None = None
+    worktree_path: Path,
+    demo_cfg: DemoConfig,
+    repo_path: Path | None = None,
+    *,
+    provider: str = "",
+    model: str = "",
 ) -> str | None:
     """Choose the best available recorder for `worktree_path` based on `demo_cfg`."""
     mode = demo_cfg.mode
+    has_subagent_target = bool(
+        (provider or "").strip()
+        and (model or "").strip()
+        and shutil.which("t3")
+    )
+    if mode == "subagent":
+        return "subagent" if has_subagent_target else None
     if mode == "command":
         return "command" if demo_cfg.command else None
     if mode == "playwright":
@@ -101,6 +114,8 @@ def resolve_recorder(
 
     if demo_cfg.command:
         return "command"
+    if has_subagent_target:
+        return "subagent"
     if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
         return "playwright"
     if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path):
@@ -284,6 +299,265 @@ def _record_via_playwright(
                 server_proc.kill()
 
 
+def _build_pr_video_subagent_prompt(
+    *,
+    run: RunRecord,
+    stage: str,
+    heading: str,
+    worktree_path: Path,
+    repo_path: Path,
+    out_path: Path,
+    provider: str,
+    model: str,
+) -> str:
+    plan_dir = repo_path / ".machina" / "runs" / run.id
+    return (
+        f"You are Machina's dedicated PR demo-video recorder subagent running on "
+        f"`{provider} / {model}`.\n\n"
+        f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — is "
+        f"complete. Record the `{stage}` PR video ({heading}).\n\n"
+        f"The finished code is checked out in the detached worktree `{worktree_path}` "
+        f"at `{run.integration_branch if stage == 'after' else run.base_commit}`. "
+        f"Read the run plan in `{plan_dir}` (`contract.md`, `stories.yaml`, and "
+        f"`tasks.yaml`) to understand the exact behavior added or fixed by this run. "
+        f"Make sure the app/CLI you launch actually runs the code from `{worktree_path}` "
+        f"(not the original checkout `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
+        "Your ONLY job is to actually launch and USE the implemented feature end-to-end "
+        "and record that real usage as a clean demo video:\n"
+        "- Exercise the feature's primary user flow and the concrete behavior changed by "
+        "this run. Do NOT record a generic Machina tour, a canned `/threads` walkthrough, "
+        "or a fake demo unrelated to the feature.\n"
+        "- If this is a web app, start its server and drive the real UI with browser "
+        "automation (Playwright if available) or another reliable screen capture. If it is "
+        "a CLI/TUI/desktop app, script real commands/interactions and capture the terminal "
+        "with VHS/ffmpeg or equivalent.\n"
+        "- Keep the final clip concise (roughly 10–30 seconds) and clean: no initial blank "
+        "or black frames, no idle shell/startup delay; wait for the app/feature to appear "
+        "before recording and trim any leading blank frames with `ffmpeg`.\n"
+        f"- Write the final MP4 (H.264/yuv420p preferred) to exactly: `{out_path}`. "
+        "Ensure the file exists, is non-empty, and starts on visible feature content "
+        "before you finish.\n"
+        "- Do not modify tracked source files in the worktree, and do not commit or push "
+        "anything. Temporary files outside the worktree are fine.\n\n"
+        "When finished, reply with the output path and one sentence describing what the "
+        "video shows."
+    )
+
+
+def _default_t3_dispatch(**kwargs: Any) -> Any:
+    # Imported lazily to avoid the workers -> engine -> graphs -> demos import cycle.
+    from machina.workers.planner import dispatch_t3_prompt
+
+    return dispatch_t3_prompt(**kwargs)
+
+
+def _record_via_subagent(
+    *,
+    worktree_path: Path,
+    out_path: Path,
+    stage: str,
+    heading: str,
+    run: RunRecord,
+    repo_path: Path,
+    demo_cfg: DemoConfig,
+    provider: str,
+    model: str,
+    dispatch_fn: Any = None,
+) -> tuple[Path | None, str]:
+    """Ask a dedicated T3 subagent using the selected provider/model to record real feature usage."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.unlink(missing_ok=True)
+    prompt = _build_pr_video_subagent_prompt(
+        run=run,
+        stage=stage,
+        heading=heading,
+        worktree_path=worktree_path,
+        repo_path=repo_path,
+        out_path=out_path,
+        provider=provider,
+        model=model,
+    )
+    dispatcher = dispatch_fn or _default_t3_dispatch
+    title = f"[pr-video:{stage}] {(run.title or run.id)[:36]}"
+    try:
+        result = dispatcher(
+            repo_path=worktree_path,
+            title=title,
+            prompt_text=prompt,
+            provider=provider,
+            model=model,
+            timeout=30,
+            which_fn=shutil.which,
+            run_fn=subprocess.run,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, f"PR video subagent launch failed: {exc}"
+
+    thread_id = str(getattr(result, "thread_id", "") or "")
+    deadline = time.monotonic() + max(1, demo_cfg.timeout_seconds)
+    while time.monotonic() < deadline:
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return out_path, ""
+        time.sleep(0.5)
+    detail = f" (thread {thread_id})" if thread_id else ""
+    return (
+        None,
+        (
+            f"PR video subagent {provider}/{model}{detail} did not produce "
+            f"{out_path.name} within {demo_cfg.timeout_seconds}s."
+        ),
+    )
+
+
+def _looks_like_video_file(video_path: Path) -> bool:
+    try:
+        with video_path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    if len(head) < 8:
+        return False
+    return (
+        b"ftyp" in head
+        or head.startswith(b"\x1a\x45\xdf\xa3")  # WebM/Matroska
+        or (head[:4] == b"RIFF" and head[8:12] == b"AVI ")
+    )
+
+
+def _frame_has_content(frame: bytes, width: int, height: int) -> bool:
+    """Return True when a low-res RGB frame has more than a blank/flat background."""
+    total = width * height
+    if total <= 0 or len(frame) < total * 3:
+        return False
+    # Estimate the dominant background from the frame's average colour.
+    red = green = blue = 0
+    for idx in range(0, total * 3, 3):
+        red += frame[idx]
+        green += frame[idx + 1]
+        blue += frame[idx + 2]
+    avg_r = red / total
+    avg_g = green / total
+    avg_b = blue / total
+    changed = 0
+    for idx in range(0, total * 3, 3):
+        diff = (
+            abs(frame[idx] - avg_r)
+            + abs(frame[idx + 1] - avg_g)
+            + abs(frame[idx + 2] - avg_b)
+        )
+        if diff > 55:
+            changed += 1
+    # A blank terminal/demo intro is flat background; real UI/text has many contrasting pixels.
+    return changed >= max(12, int(total * 0.004))
+
+
+def _find_first_content_time(video_path: Path, ffmpeg: str) -> float:
+    """Scan low-res frames from ffmpeg and return when visible content first appears."""
+    scan_fps = 10
+    width, height = 96, 54
+    frame_bytes = width * height * 3
+    proc = subprocess.Popen(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            str(video_path),
+            "-vf",
+            f"fps={scan_fps},scale={width}:{height}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert proc.stdout is not None
+        index = 0
+        while True:
+            frame = proc.stdout.read(frame_bytes)
+            if len(frame) < frame_bytes:
+                break
+            if _frame_has_content(frame, width, height):
+                return index / scan_fps
+            index += 1
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        with suppress(Exception):
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+    return 0.0
+
+
+def _trim_leading_blank(video_path: Path) -> Path:
+    """Trim leading blank/uniform frames so PR demo videos start on visible content."""
+    if video_path.suffix.lower() not in {".mp4", ".webm", ".mov", ".m4v", ".mkv"}:
+        return video_path
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not video_path.exists() or not _looks_like_video_file(video_path):
+        return video_path
+
+    try:
+        content_time = _find_first_content_time(video_path, ffmpeg)
+    except (OSError, subprocess.SubprocessError):
+        return video_path
+    if content_time <= 0.15:
+        return video_path
+
+    suffix = video_path.suffix.lower()
+    if suffix == ".webm":
+        codec_args = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "34"]
+    else:
+        codec_args = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ]
+    trimmed = video_path.with_name(f".{video_path.stem}.trimmed{video_path.suffix}")
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{max(0.0, content_time - 0.05):.3f}",
+                "-i",
+                str(video_path),
+                "-an",
+                *codec_args,
+                str(trimmed),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode == 0 and trimmed.exists() and trimmed.stat().st_size > 0:
+            os.replace(trimmed, video_path)
+        else:
+            trimmed.unlink(missing_ok=True)
+    except (OSError, subprocess.SubprocessError):
+        trimmed.unlink(missing_ok=True)
+    return video_path
+
+
 def _parse_github_repo(repo_path: Path) -> str | None:
     """Return `owner/repo` from `origin` remote URL, or `None`."""
     proc = subprocess.run(
@@ -428,11 +702,23 @@ def record_run_demos(
     out_dir = demos_dir(repo_path, run.id)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    metrics = run.baseline_metrics or {}
+    provider = (config.defaults.t3_provider or "").strip() or str(
+        metrics.get("provider") or ""
+    ).strip()
+    model = (config.defaults.t3_model or "").strip() or str(metrics.get("model") or "").strip()
+
     artifacts: list[DemoArtifact] = []
     for stage, git_ref, heading in planned_demo_stages(run.profile, run):
         wt_path = wm.create_detached_worktree(run.id, f"_demo_{stage}", git_ref)
         try:
-            recorder = resolve_recorder(wt_path, config.demo, repo_path)
+            recorder = resolve_recorder(
+                wt_path,
+                config.demo,
+                repo_path,
+                provider=provider,
+                model=model,
+            )
             if recorder is None:
                 artifacts.append(
                     DemoArtifact(
@@ -442,6 +728,7 @@ def record_run_demos(
                         notes=(
                             "No video recorder configured or installed. "
                             "Set `demo.command` in `.machina/config.yaml` (writing to `$MACHINA_DEMO_OUT`), "
+                            "select a T3 provider/model for the PR video subagent, "
                             "or install Playwright (web) / VHS (CLI/TUI)."
                         ),
                     )
@@ -452,7 +739,19 @@ def record_run_demos(
             recorded: Path | None = None
             err = ""
             try:
-                if recorder == "command":
+                if recorder == "subagent":
+                    recorded, err = _record_via_subagent(
+                        worktree_path=wt_path,
+                        out_path=out_path,
+                        stage=stage,
+                        heading=heading,
+                        run=run,
+                        repo_path=repo_path,
+                        demo_cfg=config.demo,
+                        provider=provider,
+                        model=model,
+                    )
+                elif recorder == "command":
                     recorded, err = _record_via_command(
                         worktree_path=wt_path,
                         out_path=out_path,
@@ -478,6 +777,7 @@ def record_run_demos(
 
             remote_url: str | None = None
             if recorded is not None and recorded.exists():
+                recorded = _trim_leading_blank(recorded)
                 remote_url = upload_demo_asset(
                     repo_path=repo_path,
                     run=run,

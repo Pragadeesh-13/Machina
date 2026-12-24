@@ -45,7 +45,7 @@ class DefaultsConfig(BaseModel):
 
 class DemoConfig(BaseModel):
     enabled: bool = True
-    mode: Literal["auto", "command", "playwright", "vhs"] = "auto"
+    mode: Literal["auto", "subagent", "command", "playwright", "vhs"] = "auto"
     command: str | None = None
     url: str | None = None
     start_server: str | None = None
@@ -53,7 +53,7 @@ class DemoConfig(BaseModel):
     upload_strategy: Literal["release", "media_branch", "none"] = "release"
     release_tag: str = "machina-demos"
     media_branch: str = "machina-media"
-    timeout_seconds: int = Field(default=120, gt=0)
+    timeout_seconds: int = Field(default=300, gt=0)
 
 
 class MachinaConfig(BaseModel):

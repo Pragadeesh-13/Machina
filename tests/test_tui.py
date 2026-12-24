@@ -3789,7 +3789,10 @@ async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: P
         btn = app.query_one("#demo-video-btn", Static)
         assert app._demo_video_enabled is True
         assert "PR Video: ON" in str(btn.render())
-        assert "VHS demo" in app._build_fast_prompt(RunProfile.FEATURE, "demo change")
+        assert "dedicated subagent" in app._build_fast_prompt(RunProfile.FEATURE, "demo change")
+        assert "actually launch and use" in app._build_fast_prompt(
+            RunProfile.FEATURE, "demo change"
+        )
 
         await pilot.click("#demo-video-btn")
         await pilot.pause()
@@ -3932,6 +3935,39 @@ async def test_tui_long_model_names_truncate_instead_of_blank_rows(tmp_path: Pat
             assert expected in rendered, rendered
             if idx < 2:
                 assert "…" in rendered, rendered
+
+
+@pytest.mark.asyncio
+async def test_tui_merged_tasks_never_show_ready_for_pr(tmp_path: Path) -> None:
+    """Tasks merge into the single run integration branch/PR; they should just show merged."""
+    from rich.console import Console
+
+    run = RunRecord(
+        id="run-pr-label",
+        title="Single PR per request",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-pr-label/integration",
+        status=RunStatus.INTEGRATING,
+    )
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    app.active_tasks = [
+        TaskRecord(
+            run_id=run.id,
+            id="T1",
+            title="First task",
+            allowed_files=["src/a.py"],
+            status=TaskStatus.MERGED,
+            status_message="Completed & merged",
+        )
+    ]
+    console = Console(width=140, record=True)
+    console.print(app._build_overview_tab(run))
+    out = console.export_text()
+    assert "ready for pr" not in out.lower()
+    assert "merged into integration branch" in out
+    assert "merged" in out
 
 
 def test_tui_conversation_shows_planner_and_appended_executor_updates() -> None:

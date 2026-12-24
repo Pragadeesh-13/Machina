@@ -110,6 +110,134 @@ def test_vhs_recorder_falls_back_to_repo_tape_and_finds_winget_tools(
     assert demos.resolve_recorder(worktree, cfg, repo) == "vhs"
 
 
+def test_record_run_demos_uses_dedicated_subagent_with_selected_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from machina import demos
+    from machina.config import DefaultsConfig, demos_dir
+
+    base_sha = _init_repo(tmp_path)
+    wm = WorktreeManager(tmp_path)
+    integration = wm.ensure_integration_branch(
+        "run-vid1", base_sha, title="Add widget", profile="feature"
+    )
+    branch, wt = wm.create_worktree("run-vid1", "T1", integration)
+    (wt / "app.py").write_text("STATE = 'feature'\n", encoding="utf-8")
+    wm.commit_all(wt, "feat: add widget")
+    wm.merge_task_branch("run-vid1", "T1", branch, integration)
+    wm.remove_worktree(wt, branch_name=branch, delete_branch=True)
+
+    run = RunRecord(
+        id="run-vid1",
+        title="Add widget",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit=base_sha,
+        integration_branch=integration,
+        status=RunStatus.INTEGRATING,
+    )
+    cfg = MachinaConfig(
+        defaults=DefaultsConfig(
+            t3_provider="opencode",
+            t3_model="opencode-go/deepseek-v4.1-flash",
+        ),
+        demo=DemoConfig(enabled=True, mode="auto", upload_strategy="none", timeout_seconds=5),
+    )
+    calls: list[dict[str, object]] = []
+    real_which = demos.shutil.which
+
+    def _fake_dispatch(**kwargs: object) -> object:
+        calls.append(kwargs)
+        out_path = demos_dir(tmp_path, run.id) / "after.mp4"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"fake-video")
+        return type("Result", (), {"thread_id": "thread-video-1"})()
+
+    monkeypatch.setattr(demos, "_default_t3_dispatch", _fake_dispatch)
+    monkeypatch.setattr(
+        demos.shutil,
+        "which",
+        lambda name: "/usr/bin/t3" if name == "t3" else real_which(name),
+    )
+
+    results = record_run_demos(
+        repo_path=tmp_path, run=run, config=cfg, worktree_manager=wm
+    )
+    assert len(results) == 1
+    assert results[0].recorder == "subagent"
+    assert results[0].local_path and Path(results[0].local_path).exists()
+    assert calls, "dedicated PR video subagent was not launched"
+    assert calls[0]["provider"] == "opencode"
+    assert calls[0]["model"] == "opencode-go/deepseek-v4.1-flash"
+    prompt = str(calls[0]["prompt_text"])
+    assert "actually launch and USE the implemented feature end-to-end" in prompt
+    assert "Do NOT record a generic Machina tour" in prompt
+    assert "no initial blank" in prompt.lower()
+    assert str(demos_dir(tmp_path, run.id) / "after.mp4") in prompt
+
+
+@pytest.mark.skipif(
+    __import__("shutil").which("ffmpeg") is None,
+    reason="ffmpeg is required to build and trim a video fixture",
+)
+def test_trim_leading_blank_removes_blank_intro(tmp_path: Path) -> None:
+    from machina import demos
+
+    video = tmp_path / "demo.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d1d2d:s=64x64:d=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=10:duration=1.0",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    def _duration() -> float:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                str(video),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return float(proc.stdout.strip())
+
+    before = _duration()
+    demos._trim_leading_blank(video)
+    after = _duration()
+    assert after < before - 0.5
+    assert after >= 0.5
+
+
 def test_render_report_embeds_video_walkthrough_urls() -> None:
     run = RunRecord(
         id="run-demo1",

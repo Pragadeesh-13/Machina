@@ -4484,11 +4484,7 @@ class MachinaTUI(App[None]):
         display_tasks = [] if show_planned_drafts else self.active_tasks
         for idx_t, task in enumerate(display_tasks):
             if task.status == TaskStatus.MERGED:
-                glyph, color, state_label = (
-                    ("✓", "#a6e3a1", "merged")
-                    if pr_merged
-                    else ("✓", "#a6e3a1", "ready for PR")
-                )
+                glyph, color, state_label = "✓", "#a6e3a1", "merged"
             elif task.status == TaskStatus.VERIFIED:
                 glyph, color, state_label = "✓", _BRAND_PURPLE, "verified"
             elif task.status == TaskStatus.IN_PROGRESS:
@@ -4551,11 +4547,7 @@ class MachinaTUI(App[None]):
             status_msg = task.status_message.strip()
             if not status_msg:
                 if task.status == TaskStatus.MERGED:
-                    status_msg = (
-                        "Verified & PR merged"
-                        if pr_merged
-                        else "Verified & ready for PR (not merged yet)"
-                    )
+                    status_msg = "Verified & merged into integration branch"
                 elif task.status == TaskStatus.VERIFIED:
                     status_msg = "Passed DoD & holdout checks"
                 elif task.status == TaskStatus.IN_PROGRESS:
@@ -4563,7 +4555,7 @@ class MachinaTUI(App[None]):
                 elif task.status == TaskStatus.READY:
                     status_msg = "Waiting for agent to claim"
             elif not pr_merged and status_msg.lower() == "completed & merged":
-                status_msg = "Verified & ready for PR"
+                status_msg = "Verified & merged into integration branch"
             if status_msg:
                 sub.append("   ", style="#52525b")
                 if task.status == TaskStatus.IN_PROGRESS:
@@ -6545,12 +6537,13 @@ class MachinaTUI(App[None]):
     def _build_fast_prompt(self, profile: RunProfile, intent: str) -> str:
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
         demo_step = (
-            "record a brief VHS demo navigating the change "
-            "(if `.machina/demo.tape` exists and `vhs` is available) and upload it "
-            "to the `machina-demos` release, then push and open a GitHub PR with "
-            "the summary and demo video embedded."
+            "delegate PR video recording to a dedicated subagent using the currently selected "
+            "provider/model — it must actually launch and use the implemented feature end-to-end "
+            "(never a synthetic/canned demo tour), record a clean clip with no blank/black "
+            "lead-in frames, upload it to the `machina-demos` release, and open ONE GitHub PR "
+            "for this request with the summary and demo video embedded."
             if self._demo_video_enabled
-            else "skip recording a PR demo video, then push and open a GitHub PR with the summary."
+            else "skip recording a PR demo video, then push and open ONE GitHub PR with the summary."
         )
         return (
             f"FAST MODE ({profile.value}) in `{self.repo_path}`.\n\n"
@@ -6797,7 +6790,10 @@ class MachinaTUI(App[None]):
         task_list = ", ".join(ready_ids) if ready_ids else "check `machina_status`"
         title = f"[exec] {run_label[:48]}"
         demo_note = (
-            "If `.machina/demo.tape` exists, ensure the demo video is recorded and embedded."
+            "PR demo video recording is handled automatically after integration by Machina's "
+            "dedicated PR-video subagent using the currently selected provider/model. Do NOT "
+            "create or run `.machina/demo.tape` and do not record a synthetic demo; focus on "
+            "implementing and verifying the feature."
             if self._demo_video_enabled
             else "Skip PR demo video recording."
         )

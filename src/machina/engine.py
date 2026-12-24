@@ -615,7 +615,7 @@ class MachinaEngine:
             run_id,
             task_id,
             status=TaskStatus.MERGED,
-            status_message="Verified & ready for PR",
+            status_message="Verified & merged into integration branch",
         )
         await self.store.append_event(
             run_id,

@@ -524,6 +524,14 @@ def complete_fast(
 def fast_status(
     run_id: Annotated[str, typer.Argument(help="Run ID to update.")],
     message: Annotated[str, typer.Argument(help="Concise live status message.")],
+    worker: Annotated[
+        str,
+        typer.Option(
+            "--worker",
+            "-w",
+            help="Optional worker/subagent label (e.g. 'holdouts T1', 'task T1', 'tester', 'exec').",
+        ),
+    ] = "",
 ) -> None:
     """Update the live status line for an active planning run or Fast Mode burst."""
 
@@ -531,7 +539,7 @@ def fast_status(
         async with MachinaStore() as store:
             await store.setup()
             engine = MachinaEngine(store)
-            return await engine.update_fast_status(run_id, message)
+            return await engine.update_fast_status(run_id, message, worker=worker)
 
     try:
         res = asyncio.run(_run())
@@ -539,7 +547,8 @@ def fast_status(
         console.print(f"[red]Could not update fast status for {run_id}:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    console.print(f"[green]{res['run_id']}[/green] -> {res['status_message']}")
+    label = f"[{worker}] " if worker.strip() else ""
+    console.print(f"[green]{res['run_id']}[/green] -> {label}{res['status_message']}")
 
 
 @app.command("log-output")

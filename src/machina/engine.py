@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -74,6 +75,30 @@ class MachinaEngine:
                 f"Run {run_id} was aborted and cannot be modified or resumed."
             )
 
+    @staticmethod
+    def _is_fast_run(run: RunRecord | None) -> bool:
+        if run is None:
+            return False
+        metrics = run.baseline_metrics or {}
+        return str(metrics.get("mode") or "").strip().lower() == "fast"
+
+    @classmethod
+    def _ensure_not_fast_mode(cls, run: RunRecord | None, run_id: str, action: str) -> None:
+        if cls._is_fast_run(run):
+            raise ValueError(
+                f"{action} is disabled for Fast Mode run {run_id} (mode='fast')."
+            )
+
+    @classmethod
+    def _ensure_execution_allowed(cls, run: RunRecord | None, run_id: str, action: str) -> None:
+        if run is None or cls._is_fast_run(run):
+            return
+        if run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING, RunStatus.AWAITING_APPROVAL):
+            raise ValueError(
+                f"{action} is blocked while run {run_id} is in {run.status.value!r} "
+                "— approve the plan first."
+            )
+
     def _run_graph(self) -> Any:
         return build_run_graph(
             self.store,
@@ -116,6 +141,7 @@ class MachinaEngine:
         if run_id:
             existing_before = await self.store.get_run(rid)
             self._ensure_run_not_aborted(existing_before, rid)
+            self._ensure_not_fast_mode(existing_before, rid, "submit_plan")
         dor_items = [str(item).strip() for item in (definition_of_ready or []) if str(item).strip()]
         dod_items = [str(item).strip() for item in (definition_of_done or []) if str(item).strip()]
 
@@ -290,6 +316,7 @@ class MachinaEngine:
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
+        self._ensure_not_fast_mode(run, run_id, "approve_run")
         if not approved:
             await self.store.update_run_status(run_id, RunStatus.ABORTED)
             await self.store.append_event(run_id, "plan_rejected", {})
@@ -323,6 +350,7 @@ class MachinaEngine:
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
+        self._ensure_execution_allowed(run, run_id, "claim_task")
 
         tasks = await self.store.list_tasks(run_id)
         target: TaskRecord | None = None
@@ -495,6 +523,7 @@ class MachinaEngine:
         """
         run = await self.store.get_run(run_id)
         self._ensure_run_not_aborted(run, run_id)
+        self._ensure_execution_allowed(run, run_id, "submit_holdouts")
         assert run is not None
         h_dir = holdouts_dir(Path(run.repo_path), run_id)
         h_dir.mkdir(parents=True, exist_ok=True)
@@ -553,6 +582,7 @@ class MachinaEngine:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
         run = await self.store.get_run(run_id)
         self._ensure_run_not_aborted(run, run_id)
+        self._ensure_execution_allowed(run, run_id, "verify_task")
         assert run is not None
         metrics = dict(run.baseline_metrics or {})
         holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
@@ -572,6 +602,14 @@ class MachinaEngine:
                 ),
             }
         task_before = await self.store.get_task(run_id, task_id)
+        if task_before is not None and task_before.status not in (
+            TaskStatus.IN_PROGRESS,
+            TaskStatus.VERIFIED,
+        ):
+            raise ValueError(
+                f"Task {task_id} must be claimed (IN_PROGRESS) before verify_task "
+                f"(currently {task_before.status.value})."
+            )
         attempts_before = task_before.attempts if task_before is not None else 0
         max_retries = task_before.max_retries if task_before is not None else 3
         attempt_num = attempts_before + 1
@@ -637,6 +675,7 @@ class MachinaEngine:
                 "title": clean_title,
                 "aborted": True,
             }
+        self._ensure_not_fast_mode(run, run_id, "report_plan_task")
         if not clean_id or not clean_title:
             raise ValueError("task_id and title are required.")
         item = {
@@ -750,6 +789,7 @@ class MachinaEngine:
             if run is None or task is None:
                 raise ValueError(f"Run {run_id} or task {task_id} not found.")
             self._ensure_run_not_aborted(run, run_id)
+            self._ensure_execution_allowed(run, run_id, "merge_task")
             if task.status != TaskStatus.VERIFIED:
                 raise ValueError(
                     f"Task {task_id} must be VERIFIED before merging (currently {task.status.value})."
@@ -935,14 +975,91 @@ class MachinaEngine:
         if run.integration_branch == "fast":
             metrics["mode"] = "fast"
         turn_text = f"[{clean_worker}] {clean}" if clean_worker else clean
+        is_title_worker = clean_worker.lower() in ("title", "title agent", "title subagent")
+        if is_title_worker:
+            # Title subagent runs silently in the background; never clutter UI cards or exec status.
+            return {"run_id": run_id, "status_message": str(metrics.get("status_message") or "")}
         if clean_worker:
+            # Lightweight producer -> consumer order enforcement for streaming planning.
+            if (
+                run.status == RunStatus.PLANNING
+                and not self._is_fast_run(run)
+                and run.integration_branch != "fast"
+            ):
+                tokens = set(re.findall(r"[a-z]+", clean_worker.lower()))
+                pipeline = dict(metrics.get("plan_pipeline") or {})
+                stories_n = int(pipeline.get("stories") or 0)
+                acs_n = int(pipeline.get("acs") or 0)
+                if "story" in tokens or "stories" in tokens:
+                    pipeline["stories"] = stories_n + 1
+                elif "ac" in tokens or "acs" in tokens:
+                    if stories_n < 1:
+                        raise ValueError(
+                            "Producer-consumer order: emit at least one Story "
+                            "before starting the AC agent."
+                        )
+                    pipeline["acs"] = acs_n + 1
+                elif any(k in tokens for k in ("dor", "dod", "contract", "dag")):
+                    if acs_n < 1:
+                        raise ValueError(
+                            "Producer-consumer order: emit at least one AC "
+                            "before starting DoR/DoD or Contract/DAG."
+                        )
+                    if "dor" in tokens or "dod" in tokens:
+                        pipeline["dor_dod"] = int(pipeline.get("dor_dod") or 0) + 1
+                    else:
+                        pipeline["contract_dag"] = int(pipeline.get("contract_dag") or 0) + 1
+                metrics["plan_pipeline"] = pipeline
             workers = dict(metrics.get("planning_workers") or {})
             workers[clean_worker] = clean[:160]
             if len(workers) > 12:
                 workers = dict(list(workers.items())[-12:])
             metrics["planning_workers"] = workers
         metrics["status_message"] = turn_text if clean_worker else clean
-        if run.integration_branch != "fast":
+        if run.integration_branch == "fast" or self._is_fast_run(run):
+            low_clean = clean.lower()
+            if (
+                not clean_worker
+                and (("recording" in low_clean and "video" in low_clean) or "creating pr" in low_clean)
+            ):
+                workers = dict(metrics.get("planning_workers") or {})
+                for wk, wv in list(workers.items()):
+                    text_v = str(wv or "").strip()
+                    if text_v and "✓" not in text_v and "✗" not in text_v:
+                        workers[wk] = f"✓ {text_v}"[:160]
+                if workers:
+                    metrics["planning_workers"] = workers
+            low_w = clean_worker.lower()
+            fast_agent = (
+                "tester"
+                if any(tok in low_w for tok in ("test", "holdout", "qa"))
+                else "executor"
+            )
+            self._append_status_turn(
+                metrics, agent=fast_agent, task_id=None, text=turn_text
+            )
+            if fast_agent == "executor" and clean_worker:
+                m_tid = re.search(r"\b(T\d+)\b", clean_worker, flags=re.IGNORECASE)
+                if m_tid is not None:
+                    inferred_tid = m_tid.group(1).upper()
+                    drafts = list(metrics.get("planned_tasks") or [])
+                    existing_ids = {
+                        str(d.get("id") or "").strip().upper()
+                        for d in drafts
+                        if isinstance(d, dict)
+                    }
+                    if inferred_tid not in existing_ids:
+                        drafts.append(
+                            {
+                                "id": inferred_tid,
+                                "title": clean[:90],
+                                "description": "",
+                                "depends_on": [],
+                                "allowed_files": [],
+                            }
+                        )
+                        metrics["planned_tasks"] = drafts
+        else:
             self._append_status_turn(
                 metrics, agent="planner", task_id=None, text=turn_text
             )

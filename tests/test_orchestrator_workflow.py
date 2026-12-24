@@ -11,13 +11,10 @@ from rich.console import Console
 
 from machina.engine import MachinaEngine
 from machina.models import (
-    AcceptanceCriterion,
     RunProfile,
     RunRecord,
     RunStatus,
-    Story,
     TaskRecord,
-    TaskSpec,
     TaskStatus,
 )
 from machina.tui import MachinaTUI
@@ -224,7 +221,6 @@ def test_submit_plan_signature_allows_optional_holdouts() -> None:
 
     sig = inspect.signature(MachinaEngine.submit_plan)
     assert sig.parameters["holdouts"].default is None
-    _ = (AcceptanceCriterion, Story, TaskSpec)
 
 
 @pytest.mark.asyncio
@@ -249,3 +245,66 @@ async def test_set_run_title_and_placeholder_behavior(tmp_path: Path) -> None:
     ready_out = _render(app._build_overview_tab(store._run), width=120)
     assert "Sidebar Trash Icon" in ready_out
     assert "Generating title" not in ready_out
+
+
+@pytest.mark.asyncio
+async def test_deterministic_mode_and_phase_guards(tmp_path: Path) -> None:
+    fast_run = _make_run(RunStatus.RUNNING, metrics={"mode": "fast"}, repo=str(tmp_path))
+    fast_engine = MachinaEngine(_FakeStore(fast_run, []))  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="disabled for Fast Mode"):
+        await fast_engine.approve_run("run-orch1")
+    with pytest.raises(ValueError, match="disabled for Fast Mode"):
+        await fast_engine.report_plan_task("run-orch1", "T1", "Draft task")
+    with pytest.raises(ValueError, match="disabled for Fast Mode"):
+        await fast_engine.submit_plan(
+            repo_path=tmp_path,
+            profile=RunProfile.FEATURE,
+            intent="fast",
+            stories=[],
+            contract="",
+            tasks=[],
+            run_id="run-orch1",
+        )
+
+    plan_run = _make_run(RunStatus.PLANNING, metrics={}, repo=str(tmp_path))
+    task = _make_task("T1", "Parser", TaskStatus.READY)
+    plan_engine = MachinaEngine(_FakeStore(plan_run, [task]))  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="approve the plan first"):
+        await plan_engine.claim_task("run-orch1", "T1")
+    with pytest.raises(ValueError, match="approve the plan first"):
+        await plan_engine.verify_task("run-orch1", "T1")
+    with pytest.raises(ValueError, match="approve the plan first"):
+        await plan_engine.merge_task("run-orch1", "T1")
+    with pytest.raises(ValueError, match="approve the plan first"):
+        await plan_engine.submit_holdouts("run-orch1", {"test_t1.py": "assert True\n"}, task_id="T1")
+
+
+@pytest.mark.asyncio
+async def test_producer_consumer_planning_and_exec_order(tmp_path: Path) -> None:
+    # Planning: Story -> AC -> DoR/DoD & Contract/DAG
+    plan_run = _make_run(RunStatus.PLANNING, metrics={}, repo=str(tmp_path))
+    plan_store = _FakeStore(plan_run, [])
+    plan_engine = MachinaEngine(plan_store)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="emit at least one Story"):
+        await plan_engine.update_fast_status("run-orch1", "Writing AC-01", worker="AC")
+    with pytest.raises(ValueError, match="emit at least one AC"):
+        await plan_engine.update_fast_status("run-orch1", "Drafting DoR", worker="DoR/DoD")
+
+    await plan_engine.update_fast_status("run-orch1", "Writing Story A", worker="Story")
+    await plan_engine.update_fast_status("run-orch1", "Writing AC-01 for Story A", worker="AC")
+    await plan_engine.update_fast_status("run-orch1", "Drafting DoR for AC-01", worker="DoR/DoD")
+    await plan_engine.update_fast_status("run-orch1", "Drafting Contract", worker="Contract")
+
+    # Execution: verify_task requires task to be claimed (IN_PROGRESS) first
+    exec_run = _make_run(
+        RunStatus.RUNNING,
+        metrics={"holdouts_status": "ready", "holdouts_ready_tasks": ["T1"]},
+        repo=str(tmp_path),
+    )
+    unclaimed = _make_task("T1", "Parser", TaskStatus.READY)
+    exec_engine = MachinaEngine(_FakeStore(exec_run, [unclaimed]))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be claimed"):
+        await exec_engine.verify_task("run-orch1", "T1")

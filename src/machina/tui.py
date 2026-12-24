@@ -22,7 +22,6 @@ from rich import box
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
-from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
@@ -1283,6 +1282,8 @@ class MachinaTUI(App[None]):
         self._sync_sidebar_toggle_btn()
         self._update_agent_thread_status()
         self._update_responsive_logo()
+        for inp in self.query(Input):
+            inp.cursor_blink = False
         self._focus_prompt()
         await self._refresh_state()
         if self._injected_store is None:
@@ -1293,23 +1294,30 @@ class MachinaTUI(App[None]):
             self.set_interval(0.55, self._advance_turn_reveal)
         if os.environ.get("TERM_PROGRAM") == "t3code":
             self._reassert_t3_terminal_mouse_mode()
-            self.set_interval(4.0, self._reassert_t3_terminal_mouse_mode)
+        else:
+            # Hide hardware cursor (prevents stray white block/bar on hover & repaint)
+            # and disable blink; Input renders its own software cursor.
+            with contextlib.suppress(Exception):
+                self._driver.write("\x1b[?25l\x1b[?12l")
 
     def _reassert_t3_terminal_mouse_mode(self) -> None:
         """Keep Textual's SGR cell mouse-tracking active in T3 Code's terminal.
 
         Disables mode 2048 / 1016 (in-band resize / SGR-Pixels) in case a prior
-        session left them enabled, and re-emits idempotent SGR cell mouse-enable
-        sequences so T3 Code's replay buffer always retains them.
+        session left them enabled, emits idempotent SGR cell mouse-enable sequences,
+        and hides the stray hardware text cursor (DEC ?25l / ?12l).
         """
         if os.environ.get("TERM_PROGRAM") != "t3code":
             return
         with contextlib.suppress(Exception):
             self._driver.write(
                 "\x1b[?2048l\x1b[?1016l\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+                "\x1b[?25l\x1b[?12l"
             )
 
     async def on_unmount(self) -> None:
+        with contextlib.suppress(Exception):
+            self._driver.write("\x1b[?25h\x1b[0 q")
         await self._close_managed_store()
 
     async def _close_managed_store(self) -> None:
@@ -2049,6 +2057,7 @@ class MachinaTUI(App[None]):
             self.query_one("#tab-row").set_class(main_width < 84, "-narrow")
 
     def on_resize(self, event: events.Resize) -> None:
+        self._reassert_t3_terminal_mouse_mode()
         self._update_responsive_logo(total_width=event.size.width)
         self._update_sidebar()
         if self._active_run() is not None:
@@ -2059,6 +2068,8 @@ class MachinaTUI(App[None]):
         self.screen.set_focus(prompt, scroll_visible=False)
         # Keep cursor steady (no blinking) to prevent caret-jump artifacts during live repaints.
         prompt.cursor_blink = False
+        with contextlib.suppress(Exception):
+            prompt._pause_blink(visible=True)
 
     async def _poll_live(self) -> None:
         await self._refresh_state()
@@ -2112,6 +2123,8 @@ class MachinaTUI(App[None]):
             self._sync_tab_shimmer(active)
             if render_overview:
                 self._render_live_board()
+        with contextlib.suppress(Exception):
+            self._driver.write("\x1b[?25l")
 
     def _sync_tab_shimmer(self, active: RunRecord | None) -> None:
         """Animate review-tab labels while stories/ACs/DoD verification is active."""
@@ -2910,7 +2923,7 @@ class MachinaTUI(App[None]):
 
         ongoing_glyphs = ("✦", "✧", "⋆", "✧")
         ongoing_glyph_styles = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
-        txt = Text()
+        txt = Text(no_wrap=True, overflow="ellipsis")
         txt.append("SYSTEM\n", style="bold #a78bfa")
         txt.append("● ", style="#a6e3a1" if self.pg_online else "#f38ba8")
         txt.append("Postgres ", style="#e4e4e7")
@@ -2965,9 +2978,9 @@ class MachinaTUI(App[None]):
                 is_active = (not self._new_run_page) and active is not None and r.id == active.id
                 is_fast = self._is_fast_run(r)
                 title_pending = (
-                    r.status == RunStatus.PLANNING
+                    r.status in (RunStatus.PLANNING, RunStatus.RUNNING)
                     and not bool((r.baseline_metrics or {}).get("title_generated"))
-                    and not is_fast
+                    and (r.status == RunStatus.PLANNING or is_fast)
                 )
                 label = "Generating title…" if title_pending else (r.title or r.id)
                 try:
@@ -3009,19 +3022,20 @@ class MachinaTUI(App[None]):
                     txt.append(" · ", style="#52525b")
                     txt.append("fast", style="#fbbf24")
                 activity_indicator = self._activity_indicator(r)
+                narrow_sb = sb_width < 34
                 if activity_indicator is not None:
                     act_label, act_color = activity_indicator
-                    short_act = "recording video" if "Recording" in act_label else "creating PR"
+                    short_act = "video" if "Recording" in act_label else "PR"
                     txt.append(" · ", style="#52525b")
                     txt.append(f"● {short_act}", style=f"bold {act_color}")
-                elif r.status != RunStatus.COMPLETED:
+                elif r.status != RunStatus.COMPLETED and not (is_fast and narrow_sb):
                     txt.append(" · ", style="#52525b")
                     if is_active_stage:
                         txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
                     elif r.status == RunStatus.AWAITING_APPROVAL:
                         txt.append(r.status.value, style="#c4b5fd")
                     elif (r.baseline_metrics or {}).get("aborted_by_user"):
-                        txt.append("aborted by user", style="#f38ba8")
+                        txt.append("aborted", style="#f38ba8")
                     elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
                         txt.append(r.status.value, style="#f38ba8")
                     else:
@@ -3221,7 +3235,28 @@ class MachinaTUI(App[None]):
                 return 0, [("BURST", "fail"), ("DONE", "fail")]
             if active.status == RunStatus.ABORTED:
                 return 0, [("BURST", "fail"), ("DONE", "pending")]
-            return 50, [("BURST", "active"), ("DONE", "pending")]
+            metrics = active.baseline_metrics or {}
+            turns = [t for t in (metrics.get("turns") or []) if isinstance(t, dict)]
+            workers = metrics.get("holdouts_workers")
+            worker_n = len(workers) if isinstance(workers, dict) else 0
+            ready_h = len(metrics.get("holdouts_ready_tasks") or [])
+            signal_n = len(turns) + worker_n + ready_h * 2 + len(self.active_events)
+            if self.active_tasks:
+                total = len(self.active_tasks)
+                score = 0.0
+                for t in self.active_tasks:
+                    if t.status == TaskStatus.MERGED:
+                        score += 1.0
+                    elif t.status == TaskStatus.VERIFIED:
+                        score += 0.85
+                    elif t.status == TaskStatus.IN_PROGRESS:
+                        score += 0.45 if (t.status_message or "").strip() else 0.25
+                    elif t.status == TaskStatus.READY:
+                        score += 0.1
+                pct = min(99, max(0, round((score / total) * 100)))
+            else:
+                pct = min(90, round(90 * (1 - 0.85 ** max(0, signal_n))))
+            return pct, [("BURST", "active"), ("DONE", "pending")]
 
         dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
         dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
@@ -3600,6 +3635,64 @@ class MachinaTUI(App[None]):
                     ids.append(clean)
         return ids
 
+    @staticmethod
+    def _abort_helper_prompt(thread_ids: list[str]) -> str:
+        """Build the message for a fresh T3 Code thread that stops aborted threads."""
+        clean_ids = [str(tid).strip() for tid in thread_ids if str(tid).strip()]
+        id_lines = "\n".join(f"- {tid}" for tid in clean_ids)
+        return (
+            "A Machina run was aborted by the user. Stop its active T3 Code thread(s) "
+            "immediately using the T3 orchestration tools.\n\n"
+            "Call `t3_thread_interrupt` for each thread id below with:\n"
+            '  {"threadId": "<thread-id>", "reason": "User aborted run", "stop": true}\n\n'
+            "Thread IDs to stop:\n"
+            f"{id_lines}\n\n"
+            "If `t3_thread_interrupt` fails for a thread, call `t3_thread_force_stop` for "
+            "that same threadId (passing its active runId if available). Do not read or "
+            "modify repository files, do not run shell commands, and do not start any other "
+            "work. Reply DONE once every stop call has returned."
+        )
+
+    async def _launch_abort_helper_thread(
+        self, run: RunRecord, thread_ids: list[str]
+    ) -> tuple[str, str]:
+        """Start a fresh T3 Code thread and ask its agent to stop the aborted threads.
+
+        Returns `(helper_thread_id, error_detail)`. A new thread is always created
+        (`existing_thread_id=None`); it is never attached to reusable plan/exec slots.
+        """
+        clean_ids = [str(tid).strip() for tid in thread_ids if str(tid).strip()]
+        if not clean_ids:
+            return "", ""
+        repo = Path(run.repo_path) if run.repo_path else self.repo_path
+        title = f"Stop aborted {run.id}"
+        prompt_text = self._abort_helper_prompt(clean_ids)
+        try:
+            if self._injected_t3_launcher is not None:
+                helper_id = await self._injected_t3_launcher(repo, title, prompt_text)
+            else:
+                prov = (self._t3_provider or "").strip()
+                model = (self._t3_model or "").strip()
+                think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+                result = await asyncio.to_thread(
+                    dispatch_t3_prompt,
+                    repo_path=repo,
+                    title=title,
+                    prompt_text=prompt_text,
+                    existing_thread_id=None,
+                    provider=prov,
+                    model=model,
+                    thought_option_id=think_option_id,
+                    thought_level=think_value,
+                    timeout=20,
+                    which_fn=shutil.which,
+                    run_fn=subprocess.run,
+                )
+                helper_id = result.thread_id
+            return str(helper_id or ""), ""
+        except Exception as exc:  # noqa: BLE001
+            return "", str(exc)
+
     def _retire_aborted_threads(self, thread_ids: list[str]) -> None:
         """Detach aborted threads from reusable slots so future runs start fresh."""
         aborted_set = {tid.strip() for tid in thread_ids if tid and tid.strip()}
@@ -3674,11 +3767,43 @@ class MachinaTUI(App[None]):
                 await s.delete_run(run.id)
 
             await self._with_store(_delete)
+            interrupt_result: dict[str, bool] = {}
             if interrupt_task is not None:
-                await interrupt_task
+                raw_result = await interrupt_task
+                if isinstance(raw_result, dict):
+                    interrupt_result = raw_result
+            failed_ids = [tid for tid, ok in interrupt_result.items() if not ok]
+            helper_id = ""
+            helper_error = ""
+            if failed_ids:
+                helper_id, helper_error = await self._launch_abort_helper_thread(
+                    run, failed_ids
+                )
             self.active_run_id = None
             await self._refresh_state()
-            self._show(Text(f"✓ Stopped & cleared {label}", style="#a6e3a1"))
+            if failed_ids:
+                ids_text = ", ".join(failed_ids[:3])
+                if helper_id:
+                    self._show(
+                        Text(
+                            f"✓ Stopped & cleared {label} — new T3 thread {helper_id} "
+                            f"asked to stop: {ids_text}",
+                            style="#a6e3a1",
+                        ),
+                        ttl=12.0,
+                    )
+                else:
+                    detail = f" (helper launch failed: {helper_error})" if helper_error else ""
+                    self._show(
+                        Text(
+                            f"✓ Stopped & cleared {label} — stop T3 thread(s): "
+                            f"{ids_text}{detail}",
+                            style="#fbbf24",
+                        ),
+                        ttl=12.0,
+                    )
+            else:
+                self._show(Text(f"✓ Stopped & cleared {label}", style="#a6e3a1"))
         except Exception as exc:  # noqa: BLE001
             self._show(Text(f"Stop & Clear failed: {exc}", style="#f38ba8"))
 
@@ -3749,18 +3874,43 @@ class MachinaTUI(App[None]):
                     interrupt_failed = list(thread_ids)
                 elif isinstance(ir, dict):
                     interrupt_failed = [tid for tid, ok in ir.items() if not ok]
+            if interrupt_failed:
+                full_ids = ", ".join(interrupt_failed[:3])
+                self._show(
+                    Text(
+                        f"⏹ Run aborted — launching T3 helper thread to stop: {full_ids}…",
+                        style="#fbbf24",
+                    ),
+                    ttl=30.0,
+                )
+            helper_id = ""
+            helper_error = ""
+            if interrupt_failed:
+                helper_id, helper_error = await self._launch_abort_helper_thread(
+                    run, interrupt_failed
+                )
             await self._refresh_state()
             self._sync_guided_bar()
             self._focus_prompt()
             if interrupt_failed:
-                short_ids = ", ".join(tid[:16] for tid in interrupt_failed[:3])
-                self._show(
-                    Text(
-                        f"⏹ Run marked aborted, but T3 did not confirm stopping: {short_ids}",
-                        style="#fbbf24",
-                    ),
-                    ttl=8.0,
-                )
+                full_ids = ", ".join(interrupt_failed[:3])
+                if helper_id:
+                    self._show(
+                        Text(
+                            f"⏹ Run aborted — new T3 thread {helper_id} asked to stop: {full_ids}",
+                            style="#fbbf24",
+                        ),
+                        ttl=12.0,
+                    )
+                else:
+                    detail = f" (helper launch failed: {helper_error})" if helper_error else ""
+                    self._show(
+                        Text(
+                            f"⏹ Run aborted — stop T3 thread(s): {full_ids}{detail}",
+                            style="#fbbf24",
+                        ),
+                        ttl=12.0,
+                    )
             else:
                 self._show(
                     Text(
@@ -3952,9 +4102,7 @@ class MachinaTUI(App[None]):
         btn_approve.set_class(False, "-disabled")
 
         if kind == "fast_ongoing":
-            label.update("⚡ Fast burst:")
-            btn_mark_done.display = True
-            bar.display = True
+            bar.display = False
         elif kind == "pr":
             label.update("Pull request:")
             btn_open_pr.display = True
@@ -4203,17 +4351,24 @@ class MachinaTUI(App[None]):
                 continue
 
             if role == "status":
-                status_agent = "planner" if agent_raw == "planner" else "executor"
+                status_agent = (
+                    "planner"
+                    if agent_raw == "planner"
+                    else ("tester" if agent_raw == "tester" else "executor")
+                )
                 if section != status_agent:
                     if len(blocks) > 1:
                         blocks.append(Text(""))
                     hdr = Text()
                     if status_agent == "planner":
                         hdr.append("✦ ", style="bold #c4b5fd")
-                        hdr.append("Planner", style="bold #c4b5fd")
+                        hdr.append("Plan Orchestrator", style="bold #c4b5fd")
+                    elif status_agent == "tester":
+                        hdr.append("✦ ", style="bold #22d3ee")
+                        hdr.append("Tester Orchestrator", style="bold #22d3ee")
                     else:
                         hdr.append("✦ ", style="bold #a6e3a1")
-                        hdr.append("Executor", style="bold #a6e3a1")
+                        hdr.append("Exec Orchestrator", style="bold #a6e3a1")
                     blocks.append(hdr)
                     section = status_agent
                     current_task_id = None
@@ -4309,7 +4464,7 @@ class MachinaTUI(App[None]):
                         blocks.append(Text(""))
                     hdr = Text()
                     hdr.append("✦ ", style="bold #c4b5fd")
-                    hdr.append("Planner", style="bold #c4b5fd")
+                    hdr.append("Plan Orchestrator", style="bold #c4b5fd")
                     blocks.append(hdr)
                     section = "planner"
                 if text:
@@ -4320,7 +4475,7 @@ class MachinaTUI(App[None]):
                         blocks.append(Text(""))
                     hdr = Text()
                     hdr.append("✦ ", style="bold #a6e3a1")
-                    hdr.append("Executor", style="bold #a6e3a1")
+                    hdr.append("Exec Orchestrator", style="bold #a6e3a1")
                     if model_lbl:
                         hdr.append(f" · {model_lbl}", style="#71717a")
                     if task_id:
@@ -4334,6 +4489,22 @@ class MachinaTUI(App[None]):
                     f_line.append("  Files: ", style="#71717a")
                     f_line.append(", ".join(str(f) for f in files_changed[:10]), style="#a1a1aa")
                     blocks.append(f_line)
+        if run_live and section is None:
+            if len(blocks) > 1:
+                blocks.append(Text(""))
+            hdr = Text()
+            if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING) and not self._is_fast_run(active):
+                hdr.append("✦ Plan Orchestrator", style="bold #c4b5fd")
+                pal = "purple"
+            else:
+                hdr.append("✦ Exec Orchestrator", style="bold #a6e3a1")
+                pal = "cyan"
+            blocks.append(hdr)
+            wait_line = Text("  ")
+            wait_line.append_text(
+                self._shimmer_text("Working", self._shimmer_frame, dots=True, palette=pal)
+            )
+            blocks.append(wait_line)
         return blocks
 
     def _build_diff_tab(self, active: RunRecord) -> RenderableType:
@@ -4512,10 +4683,8 @@ class MachinaTUI(App[None]):
         detail: str = "",
         badge: str = "",
         badge_color: str = "#71717a",
-        border_style: str = "#3f3f46",
     ) -> RenderableType:
         """Render a clean borderless Orchestrator agent column."""
-        _ = border_style
         hdr = Text(no_wrap=True, overflow="ellipsis")
         hdr.append(f"{glyph} ", style=f"bold {color}")
         hdr.append(title, style=f"bold {color}")
@@ -4583,10 +4752,189 @@ class MachinaTUI(App[None]):
     ) -> RenderableType | None:
         """Build the 3-column parallel Orchestrator view for Planning and Exec ∥ Tester."""
         metrics = active.baseline_metrics or {}
-        if self._is_fast_run(active) and not self.active_tasks:
-            return None
+        is_fast = self._is_fast_run(active)
         cols = 3 if avail_w >= 90 else (2 if avail_w >= 58 else 1)
         blocks: list[RenderableType] = []
+
+        # --- Fast Mode with no DAG tasks yet: show exact same Tester ∥ Exec 3-col layout ---
+        if is_fast and not self.active_tasks:
+            t_done = active.status == RunStatus.COMPLETED
+            t_aborted = active.status in (RunStatus.ABORTED, RunStatus.FAILED)
+            holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
+            raw_hw = (
+                metrics.get("holdouts_workers")
+                if isinstance(metrics.get("holdouts_workers"), dict)
+                else {}
+            )
+            raw_pw = (
+                metrics.get("planning_workers")
+                if isinstance(metrics.get("planning_workers"), dict)
+                else {}
+            )
+            tester_items: list[tuple[str, str]] = [
+                (str(k), str(v))
+                for k, v in raw_hw.items()
+                if "title" not in str(k).lower()
+            ]
+            exec_items: list[tuple[str, str]] = []
+            for k, v in raw_pw.items():
+                low = str(k).lower()
+                if "title" in low:
+                    continue
+                if any(tok in low for tok in ("test", "holdout", "qa")):
+                    tester_items.append((str(k), str(v)))
+                else:
+                    exec_items.append((str(k), str(v)))
+
+            drafts = [
+                d
+                for d in (metrics.get("planned_tasks") or [])
+                if isinstance(d, dict) and str(d.get("id") or "").strip()
+            ]
+            ready_h = {
+                str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)
+            }
+            slot_count = max(len(drafts), len(tester_items), len(exec_items), 3)
+            slot_ids = [
+                str(d.get("id")) for d in drafts
+            ] + [f"T{i}" for i in range(1, slot_count + 1)]
+            seen_ids: list[str] = []
+            for sid in slot_ids:
+                if sid not in seen_ids:
+                    seen_ids.append(sid)
+            seen_ids = seen_ids[:6]
+
+            t_ready_count = sum(1 for sid in seen_ids if sid in ready_h)
+            t_glyph = "■" if t_aborted else ("✓" if t_done or holdouts_status == "ready" else "●")
+            t_col = (
+                "#f38ba8"
+                if t_aborted
+                else ("#a6e3a1" if t_done or holdouts_status == "ready" else "#22d3ee")
+            )
+            t_hdr = Text(justify="center")
+            post_phase = self._activity_indicator(active) is not None
+
+            def _worker_is_done(msg: str) -> bool:
+                if t_done or post_phase:
+                    return True
+                low_m = msg.lower()
+                if "✓" in msg:
+                    return True
+                return bool(
+                    re.search(
+                        r"^\s*(?:done|passed|completed|finished|merged)\b|\b(?:tests?\s+passed|all\s+passed)\b",
+                        low_m,
+                    )
+                )
+
+            t_hdr.append(f"{t_glyph} Tester Orchestrator", style=f"bold {t_col}")
+            t_hdr.append(" · ", style="#52525b")
+            latest_t_msg = str(tester_items[-1][1]).strip() if tester_items else ""
+            t_all_done = t_done or post_phase or (
+                bool(tester_items) and all(_worker_is_done(str(v)) for _, v in tester_items)
+            )
+            t_msg = (
+                "Stopped"
+                if t_aborted
+                else (
+                    "Tests passed"
+                    if t_all_done
+                    else (latest_t_msg.rstrip(".…") or "Writing & running tests")
+                )
+            )
+            if t_glyph == "●" and not t_all_done:
+                t_hdr.append_text(self._shimmer_text(t_msg, self._shimmer_frame, dots=True))
+            else:
+                t_hdr.append(t_msg, style="#f38ba8" if t_aborted else "#a6e3a1")
+            blocks.append(t_hdr)
+            if tester_items:
+                t_cards = [
+                    self._orchestrator_card(
+                        self._format_worker_label(str(k)),
+                        "✓" if _worker_is_done(str(v)) else ("■" if t_aborted else "●"),
+                        "#a6e3a1" if _worker_is_done(str(v)) else ("#f38ba8" if t_aborted else "#22d3ee"),
+                        str(v),
+                    )
+                    for k, v in tester_items[-6:]
+                ]
+            else:
+                t_cards = [
+                    self._orchestrator_card(
+                        f"Holdouts {sid} agent",
+                        "✓" if (t_done or sid in ready_h) else ("■" if t_aborted else "●"),
+                        "#a6e3a1"
+                        if (t_done or sid in ready_h)
+                        else ("#f38ba8" if t_aborted else "#22d3ee"),
+                        "✓ Holdout tests ready"
+                        if (t_done or sid in ready_h)
+                        else ("Stopped" if t_aborted else f"Writing tests for {sid}"),
+                    )
+                    for sid in seen_ids[:3]
+                ]
+            blocks.append(Text(""))
+            blocks.append(self._orchestrator_row(t_cards, min(cols, max(1, len(t_cards)))))
+
+            blocks.append(Rule(style="#3f3f46"))
+            e_glyph = "■" if t_aborted else ("✓" if t_done else "●")
+            e_col = "#f38ba8" if t_aborted else ("#a6e3a1" if t_done else "#c4b5fd")
+            e_hdr = Text(justify="center")
+            e_hdr.append(f"{e_glyph} Exec Orchestrator", style=f"bold {e_col}")
+            e_hdr.append(" · ", style="#52525b")
+            raw_e_msg = str(metrics.get("status_message") or "").strip()
+            low_e_msg = raw_e_msg.lower()
+            if any(
+                tok in low_e_msg
+                for tok in ("[title]", "setting title", "[tester", "[holdout", "[qa")
+            ):
+                raw_e_msg = ""
+            latest_e_msg = str(exec_items[-1][1]).strip() if exec_items else ""
+            e_msg = raw_e_msg or latest_e_msg or (
+                "Completed"
+                if t_done
+                else (
+                    "User aborted"
+                    if t_aborted
+                    else "Implementing changes"
+                )
+            )
+            if e_glyph == "●":
+                e_hdr.append_text(self._shimmer_text(e_msg.rstrip(".…"), self._shimmer_frame, dots=True))
+            else:
+                e_hdr.append(e_msg, style="#f38ba8" if t_aborted else "#a6e3a1")
+            blocks.append(e_hdr)
+            if exec_items:
+                e_cards = [
+                    self._orchestrator_card(
+                        self._format_worker_label(str(k)),
+                        "✓" if _worker_is_done(str(v)) else ("■" if t_aborted else "●"),
+                        "#a6e3a1" if _worker_is_done(str(v)) else ("#f38ba8" if t_aborted else "#c4b5fd"),
+                        str(v),
+                    )
+                    for k, v in exec_items[-6:]
+                ]
+            elif drafts:
+                e_cards = [
+                    self._orchestrator_card(
+                        f"Task {d.get('id')} agent",
+                        "✓" if t_done else ("■" if t_aborted else "●"),
+                        "#a6e3a1" if t_done else ("#f38ba8" if t_aborted else "#c4b5fd"),
+                        str(d.get("title") or "Implementing"),
+                    )
+                    for d in drafts[:6]
+                ]
+            else:
+                e_cards = [
+                    self._orchestrator_card(
+                        f"Task {sid} agent",
+                        "✓" if t_done else ("■" if t_aborted else "●"),
+                        "#a6e3a1" if t_done else ("#f38ba8" if t_aborted else "#c4b5fd"),
+                        "Merged ✓" if t_done else ("Stopped" if t_aborted else "Implementing changes"),
+                    )
+                    for sid in seen_ids[:3]
+                ]
+            blocks.append(Text(""))
+            blocks.append(self._orchestrator_row(e_cards, min(cols, max(1, len(e_cards)))))
+            return Group(*blocks)
 
         # --- Phase 1: Planning streaming pipeline (3 parallel lanes) ---
         is_aborted_plan = (
@@ -4655,14 +5003,12 @@ class MachinaTUI(App[None]):
                     "●" if story_active else "◌",
                     "#c4b5fd" if story_active else "#71717a",
                     story_msg or (fallback_msg if story_active and fallback_msg else "Idle"),
-                    border_style="#7c3aed" if story_active else "#3f3f46",
                 ),
                 self._orchestrator_card(
                     "AC agent",
                     "●" if ac_active else "◌",
                     "#22d3ee" if ac_active else "#71717a",
                     ac_msg or "Waiting for story…",
-                    border_style="#0891b2" if ac_active else "#3f3f46",
                 ),
                 self._orchestrator_card(
                     "DoR & DAG agent",
@@ -4674,7 +5020,6 @@ class MachinaTUI(App[None]):
                         if planned
                         else ""
                     ),
-                    border_style="#d97706" if downstream_active else "#3f3f46",
                 ),
             ]
             blocks.append(self._orchestrator_row(cards, cols))
@@ -4724,22 +5069,22 @@ class MachinaTUI(App[None]):
             tester_blocks.append(t_hdr)
             tester_blocks.append(Text(""))
 
-            tester_cards: list[Panel] = []
+            tester_cards: list[RenderableType] = []
             for task in self.active_tasks[:9]:
                 w_key = f"holdouts {task.id}"
                 w_msg = str(holdouts_workers.get(w_key) or "").strip()
                 if task.id in ready_holdouts:
-                    glyph, color, border = "✓", "#a6e3a1", "#16a34a"
+                    glyph, color = "✓", "#a6e3a1"
                     st_line = w_msg or "Holdout tests ready"
                     badge = "ready ✓"
                     badge_col = "#a6e3a1"
                 elif t_writing:
-                    glyph, color, border = "●", "#22d3ee", "#0891b2"
+                    glyph, color = "●", "#22d3ee"
                     st_line = w_msg or f"Writing holdouts for {task.id}"
                     badge = ""
                     badge_col = "#22d3ee"
                 else:
-                    glyph, color, border = "◌", "#71717a", "#3f3f46"
+                    glyph, color = "◌", "#71717a"
                     st_line = w_msg or "Starts after approval"
                     badge = ""
                     badge_col = "#52525b"
@@ -4751,7 +5096,6 @@ class MachinaTUI(App[None]):
                         st_line,
                         badge=badge,
                         badge_color=badge_col,
-                        border_style=border,
                     )
                 )
             tester_blocks.append(self._orchestrator_row(tester_cards, cols))
@@ -4785,38 +5129,38 @@ class MachinaTUI(App[None]):
         exec_blocks.append(e_hdr)
         exec_blocks.append(Text(""))
 
-        exec_cards: list[Panel] = []
+        exec_cards: list[RenderableType] = []
         for task in self.active_tasks[:9]:
             msg = (task.status_message or "").strip()
             waiting_h = "waiting for holdout" in msg.lower()
             h_ready = task.id in ready_holdouts or not show_tester_lane
             if task.status == TaskStatus.MERGED:
-                glyph, color, border = "✓", "#a6e3a1", "#16a34a"
+                glyph, color = "✓", "#a6e3a1"
                 st_line = msg or "Merged"
                 badge, badge_col = "merged ✓", "#a6e3a1"
             elif task.status == TaskStatus.VERIFIED:
-                glyph, color, border = "✓", "#22d3ee", "#0891b2"
+                glyph, color = "✓", "#22d3ee"
                 st_line = msg or "Verified — ready to merge"
                 badge, badge_col = "holdouts ✓", "#a6e3a1"
             elif task.status == TaskStatus.ESCALATED:
-                glyph, color, border = "✗", "#f38ba8", "#dc2626"
+                glyph, color = "✗", "#f38ba8"
                 st_line = msg or "Escalated for fix"
                 badge, badge_col = "needs fix", "#f38ba8"
             elif waiting_h:
-                glyph, color, border = "◌", "#fbbf24", "#d97706"
+                glyph, color = "◌", "#fbbf24"
                 st_line = msg
                 badge, badge_col = "waiting on holdouts", "#fbbf24"
             elif task.status == TaskStatus.IN_PROGRESS:
-                glyph, color, border = "●", "#c4b5fd", "#7c3aed"
+                glyph, color = "●", "#c4b5fd"
                 st_line = msg or (task.title or "Implementing")
                 badge = "holdouts ✓" if h_ready else ""
                 badge_col = "#a6e3a1" if h_ready else "#fbbf24"
             elif task.status == TaskStatus.READY:
-                glyph, color, border = "◌", "#c4b5fd", "#3f3f46"
+                glyph, color = "◌", "#c4b5fd"
                 st_line = task.title or "Ready to claim"
                 badge, badge_col = "READY", "#c4b5fd"
             else:
-                glyph, color, border = "·", "#52525b", "#3f3f46"
+                glyph, color = "·", "#52525b"
                 st_line = task.title or task.status.value
                 badge, badge_col = task.status.value, "#52525b"
             exec_cards.append(
@@ -4827,7 +5171,6 @@ class MachinaTUI(App[None]):
                     st_line,
                     badge=badge,
                     badge_color=badge_col,
-                    border_style=border,
                 )
             )
         exec_blocks.append(self._orchestrator_row(exec_cards, cols))
@@ -4928,9 +5271,11 @@ class MachinaTUI(App[None]):
         if is_fast:
             title_line.append("⚡ ", style="bold #fbbf24")
         title_pending = (
-            active.status == RunStatus.PLANNING
-            and not bool(metrics.get("title_generated"))
-            and not is_fast
+            not bool(metrics.get("title_generated"))
+            and (
+                active.status == RunStatus.PLANNING
+                or (is_fast and active.status == RunStatus.RUNNING)
+            )
         )
         if title_pending:
             title_line.append_text(
@@ -5202,54 +5547,52 @@ class MachinaTUI(App[None]):
         )
 
         if is_fast and not self.active_tasks:
-            metrics = active.baseline_metrics or {}
-            t3_model = str(metrics.get("model") or self._t3_model or "").strip()
-            status_msg = str(metrics.get("status_message") or "").strip()
-            if activity_indicator is not None:
-                status_msg = activity_indicator[0]
-            if not status_msg:
-                if active.status == RunStatus.COMPLETED:
-                    status_msg = "Completed · ready for follow-up"
-                elif active.status in (RunStatus.FAILED, RunStatus.ABORTED):
-                    status_msg = f"Burst {active.status.value}"
-                else:
-                    status_msg = "Running fast burst..."
-
-            fast_blocks: list[RenderableType] = [
-                Text("Fast Burst", style="bold #fbbf24"),
-                Text(
-                    "  ⚡ Skipped planning & approval — running Exec + Tester in parallel.",
-                    style="#a1a1aa",
-                ),
+            fast_task_blocks: list[RenderableType] = [
+                Rule(style="#3f3f46"),
+                Text("Tasks", style="bold #71717a"),
             ]
-            meta = Text()
-            meta.append("  ╰ ", style="#3f3f46")
-            icon = self._model_icon(t3_model)
-            meta.append(f"{icon} {t3_model or 't3-agent'}", style=_BRAND_PURPLE)
-            meta.append(" · ", style="#52525b")
-            if not self._is_completed_run(active):
-                meta.append_text(self._shimmer_text(status_msg.rstrip("."), self._shimmer_frame))
-            else:
-                meta.append(status_msg, style="#a6e3a1" if active.status == RunStatus.COMPLETED else "#a1a1aa")
-            fast_blocks.append(meta)
-
-            convo_blocks = self._build_conversation_blocks(active)
-            if convo_blocks:
-                fast_blocks.append(Text(""))
-                fast_blocks.extend(convo_blocks)
-            elif not self._is_completed_run(active):
-                fast_blocks.append(
-                    Text(
-                        "  Waiting for model response (click ■ in the prompt box to stop).",
-                        style="#71717a",
+            drafts = [
+                d
+                for d in ((active.baseline_metrics or {}).get("planned_tasks") or [])
+                if isinstance(d, dict) and str(d.get("id") or "").strip()
+            ]
+            if drafts:
+                for idx_d, draft in enumerate(drafts):
+                    d_row = Table.grid(expand=True)
+                    d_row.add_column(ratio=1, justify="left", no_wrap=True)
+                    d_row.add_column(justify="right", no_wrap=True)
+                    d_left = Text()
+                    d_left.append("● ", style="#c4b5fd")
+                    d_left.append(f"{draft.get('id')} ", style="bold #e4e4e7")
+                    d_left.append(str(draft.get("title") or ""), style="#f4f4f5")
+                    d_right = Text(no_wrap=True, overflow="ellipsis")
+                    d_right.append("working", style="#c4b5fd")
+                    d_row.add_row(d_left, d_right)
+                    fast_task_blocks.append(d_row)
+                    if idx_d < len(drafts) - 1:
+                        fast_task_blocks.append(Text(""))
+            elif active.status == RunStatus.RUNNING:
+                ph = Text()
+                ph.append("  ✦ ", style="#c4b5fd")
+                ph.append_text(
+                    self._shimmer_text(
+                        "Exec Orchestrator is working on tasks",
+                        self._shimmer_frame,
+                        dots=True,
+                        palette="purple",
                     )
                 )
+                fast_task_blocks.append(ph)
+            convo_blocks = self._build_conversation_blocks(active)
+            tail_fast: list[RenderableType] = []
+            if convo_blocks:
+                tail_fast.extend([Rule(style="#3f3f46"), *convo_blocks])
             return Group(
                 header_txt,
-                Rule(style="#fbbf24"),
+                Text(""),
                 rail_tbl,
-                Rule(style="#fbbf24"),
-                *fast_blocks,
+                *fast_task_blocks,
+                *tail_fast,
             )
 
         gate_ms_by_task: dict[str, int] = {}
@@ -5273,7 +5616,7 @@ class MachinaTUI(App[None]):
                 placeholder.append("  ✦ ", style="#c4b5fd")
                 placeholder.append_text(
                     self._shimmer_text(
-                        "Planner is drafting tasks…",
+                        "Plan Orchestrator is drafting tasks",
                         self._shimmer_frame,
                         dots=True,
                         palette="purple",
@@ -7390,14 +7733,26 @@ class MachinaTUI(App[None]):
         return (
             f"FAST MODE ({profile.value}) in `{self.repo_path}`.\n\n"
             f"Request: {formatted_intent}\n\n"
+            "FIRST STEP (Tester Orchestrator — spawn a tiny dedicated Title subagent immediately in parallel): "
+            "have the Title subagent ONLY rephrase the user request into a short 3-6 word title "
+            'and call `machina_set_title(run_id="<this run_id>", title="...")` right away while '
+            "testing & coding start — do not block on it.\n\n"
             "Skip Machina planning, DoR, and human approval — go straight into **Exec + Tester "
             "in parallel**.\n"
             "1. Under THIS thread, orchestrate two parallel lanes using child subagents "
-            "(fall back to sequential if unavailable):\n"
-            "   - **Exec Orchestrator**: implement the change on a branch, streaming live "
-            "milestones via `machina_fast_status`.\n"
+            "(fall back to sequential if unavailable), and stream EVERY subagent's live status "
+            'via `machina_fast_status(run_id="<this run_id>", message="...", worker="<label>")` '
+            '(e.g. worker="holdouts T1", worker="holdouts T2", worker="task T1", worker="task T2") '
+            "— do NOT report status updates for the silent Title subagent:\n"
+            "   - **Exec Orchestrator**: implement the change on a branch; as you start each "
+            'task, call `machina_plan_task(run_id="<this run_id>", task_id="T1", title="...")` '
+            "so it appears in the **Tasks** section, and report each task progress update via "
+            '`worker="exec T1"`, `worker="exec T2"`, etc.\n'
             "   - **Tester Orchestrator**: in parallel, write targeted tests / verification checks "
-            "for the requested behavior (do NOT wait for coding to finish before drafting tests).\n"
+            'for the requested behavior via `worker="tester T1"` (do NOT wait for coding to '
+            "finish before drafting tests). Send a closing update with `✓` whenever each worker "
+            'finishes (e.g. `worker="exec T1", message="✓ Done — ..."`, '
+            '`worker="tester T1", message="✓ Tests passed"`).\n'
             "2. Once implementation finishes, wait for tests to be ready (if still running), run "
             "them, and fix any failures before proceeding.\n"
             f"3. After tests pass, {demo_step} Report the PR URL back concisely."
@@ -7507,9 +7862,10 @@ class MachinaTUI(App[None]):
             prompt_text = (
                 f"Plan Machina run `{run.id}` (`{run.profile.value}`) in `{repo}`.\n\n"
                 f"Request: {formatted_intent}\n\n"
-                "FIRST STEP (do this IMMEDIATELY before inspecting files or drafting stories): "
-                f'call `machina_set_title(run_id="{run.id}", title="<short 3-6 word title>")` '
-                "so Machina replaces its loading placeholder title right away.\n\n"
+                "FIRST STEP (spawn a tiny dedicated Title subagent immediately in parallel): "
+                "have the Title subagent ONLY rephrase the user request into a short 3-6 word "
+                f'title and call `machina_set_title(run_id="{run.id}", title="...")` right away '
+                "while you begin planning — do not block on it.\n\n"
                 "Stream ONE milestone at a time in this exact order using "
                 f'`machina_fast_status(run_id="{run.id}", message="...")`; wait for each call '
                 "to finish before starting the next phase, and never combine phases in one update:\n"
@@ -7934,7 +8290,7 @@ class MachinaTUI(App[None]):
         continue_run_id: str | None = None,
     ) -> None:
         if self._fast_mode and continue_run_id is None:
-            await self._start_fast_run(profile, intent)
+            await self._start_fast_run(profile, intent, auto_send=True)
             return
         if (
             continue_run_id is None

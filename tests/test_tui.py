@@ -3360,10 +3360,20 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
-    """Fast Mode lets users launch Feature/Bugfix/Optimize bursts without planning/DoR/DoD."""
+    """Fast Mode launches Feature/Bugfix/Optimize bursts straight to T3 without handoff box."""
     from textual.containers import Vertical
 
-    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+    dispatched: list[tuple[str, str, str]] = []
+
+    async def _fake_launcher(repo: str, title: str, prompt_text: str) -> str:
+        dispatched.append((repo, title, prompt_text))
+        return "thread-fast-direct"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        t3_launcher=_fake_launcher,
+    )
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
 
@@ -3383,13 +3393,13 @@ async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
         await pilot.press("enter")
         await pilot.pause()
 
-        assert app._new_run_page is True
         handoff = app.query_one("#handoff-box", Vertical)
-        assert handoff.display is True
-        ho_prompt = str(app.query_one("#handoff-prompt", Static).render())
+        assert handoff.display is False
+        assert len(dispatched) == 1
+        ho_prompt = dispatched[0][2]
         assert "FAST MODE (feature)" in ho_prompt
         assert "tweak sidebar spacing" in ho_prompt
-        assert "Skip Machina planning, DoR, approval, and DoD/holdout gates" in ho_prompt
+        assert "Exec + Tester" in ho_prompt
 
         await app._handle_slash_command("/fast off")
         await pilot.pause()
@@ -3425,9 +3435,6 @@ async def test_tui_fast_mode_sidebar_icon_compact_timeline_and_mark_done(tmp_pat
         await pilot.press("enter")
         await pilot.pause()
 
-        await pilot.click("#ho-send-t3")
-        await pilot.pause()
-
         assert len(dispatched) == 1
         assert "[fast:bugfix]" in dispatched[0][1]
         assert "machina_submit_plan" not in dispatched[0][2]
@@ -3441,18 +3448,21 @@ async def test_tui_fast_mode_sidebar_icon_compact_timeline_and_mark_done(tmp_pat
 
         sidebar_text = str(app.query_one("#sidebar-content", Static).render())
         assert "ONGOING (1)" in sidebar_text
-        assert "⚡ fix sidebar paddin" in sidebar_text
-        assert "bugfix · fast · running" in sidebar_text
+        assert "⚡ Generating title…" in sidebar_text
+        assert "bugfix · fast" in sidebar_text
 
         c1 = Console(record=True, width=120)
         c1.print(app.query_one("#live-board", Static).content)
         board_text = c1.export_text()
-        assert "⚡ fix sidebar padding" in board_text
+        assert "Generating title" in board_text
         assert "FAST" in board_text
         assert "Running fast burst" in board_text
         assert "Check DoR" not in board_text
         assert "Verify DoD" not in board_text
-        assert app.query_one("#act-mark-done", Static).display is True
+        assert "Tester Orchestrator" in board_text
+        assert "Exec Orchestrator" in board_text
+        assert "50%" not in board_text
+        assert app.query_one("#act-mark-done", Static).display is False
 
         await pilot.click("#act-mark-done")
         await pilot.pause()
@@ -3472,7 +3482,7 @@ async def test_tui_fast_mode_sidebar_icon_compact_timeline_and_mark_done(tmp_pat
         c2.print(app.query_one("#live-board", Static).content)
         board_done = c2.export_text()
         assert "100%" in board_done
-        assert "Ran fast burst" in board_done
+        assert "Tests passed" in board_done
         assert "Completed" in board_done
         assert app.query_one("#act-merge-pr", Static).display is False
         assert app.query_one("#act-mark-done", Static).display is False
@@ -3507,9 +3517,6 @@ async def test_tui_fast_mode_completes_via_mcp_tool(tmp_path: Path) -> None:
         prompt = app.query_one("#prompt-input", Input)
         prompt.value = "demo fast burst"
         await pilot.press("enter")
-        await pilot.pause()
-
-        await pilot.click("#ho-send-t3")
         await pilot.pause()
 
         assert len(app.runs) == 1
@@ -4803,7 +4810,7 @@ async def test_tui_planning_subagent_progress_in_activity_and_conversation(tmp_p
     assert "Drafting story + ACs…" in convo
     assert "▸ Holdouts AC-1..AC-2 agent" in convo
     assert "Writing hidden tests…" in convo
-    assert convo.count("Planner") == 1
+    assert "Planner" not in convo
 
 
 @pytest.mark.asyncio
@@ -5013,5 +5020,60 @@ async def test_tui_aborted_run_is_terminal_retires_threads_and_cannot_resume(
         rendered = console.export_text()
         assert "User aborted" in rendered
         assert "Integrating." not in rendered
+
+
+async def test_tui_abort_launches_fresh_t3_helper_thread_for_failed_interrupts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When T3 refuses direct interrupt, abort starts a fresh helper thread with the IDs."""
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-abort-helper-1",
+        title="Trash icon helper run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="machina/run-abort-helper-1/integration",
+        status=RunStatus.RUNNING,
+        baseline_metrics={
+            "plan_thread_id": "mcp:plan-live",
+            "exec_thread_id": "mcp:exec-live",
+            "turns": [{"role": "user", "text": "Add trash icon"}],
+        },
+    )
+    store.runs[run.id] = run
+
+    interrupted: list[list[str]] = []
+
+    def _fake_interrupt(thread_ids: list[str], *, reason: str = "") -> dict[str, bool]:
+        interrupted.append(list(thread_ids))
+        return {"mcp:plan-live": False, "mcp:exec-live": True}
+
+    monkeypatch.setattr("machina.tui.interrupt_t3_threads", _fake_interrupt)
+    launched: list[tuple[str, str, str]] = []
+
+    async def _fake_t3(repo: object, title: str, prompt: str) -> str:
+        launched.append((str(repo), title, prompt))
+        return "mcp:helper-stop-1"
+
+    app = MachinaTUI(repo_path=tmp_path, store=store, t3_launcher=_fake_t3)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._stop_turn_only(run)
+        await pilot.pause()
+        log_text = str(app.query_one("#command-log", Static).render())
+
+    assert interrupted == [["mcp:plan-live", "mcp:exec-live"]]
+    assert len(launched) == 1
+    repo_arg, title, prompt = launched[0]
+    assert repo_arg == str(tmp_path)
+    assert "stop" in title.lower()
+    assert "mcp:plan-live" in prompt
+    assert "mcp:exec-live" not in prompt
+    assert "t3_thread_interrupt" in prompt
+    assert "mcp:helper-stop-1" in log_text
+    assert store.runs[run.id].status == RunStatus.ABORTED
 
 

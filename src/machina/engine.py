@@ -1038,21 +1038,25 @@ class MachinaEngine:
             self._append_status_turn(
                 metrics, agent=fast_agent, task_id=None, text=turn_text
             )
-            if fast_agent == "executor" and clean_worker:
+            if clean_worker:
                 m_tid = re.search(r"\b(T\d+)\b", clean_worker, flags=re.IGNORECASE)
                 if m_tid is not None:
                     inferred_tid = m_tid.group(1).upper()
                     drafts = list(metrics.get("planned_tasks") or [])
-                    existing_ids = {
-                        str(d.get("id") or "").strip().upper()
+                    existing_keys = {
+                        (
+                            str(d.get("agent") or "executor").strip().lower(),
+                            str(d.get("id") or "").strip().upper(),
+                        )
                         for d in drafts
                         if isinstance(d, dict)
                     }
-                    if inferred_tid not in existing_ids:
+                    if (fast_agent, inferred_tid) not in existing_keys:
                         drafts.append(
                             {
                                 "id": inferred_tid,
                                 "title": clean[:90],
+                                "agent": fast_agent,
                                 "description": "",
                                 "depends_on": [],
                                 "allowed_files": [],

@@ -5089,3 +5089,38 @@ async def test_sidebar_trash_click_deletes_active_run_falls_back_and_collapse_bl
         await pilot.pause()
         assert "r-second" in store.runs
         assert (tmp_path / ".machina" / "runs" / "r-second" / "marker.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_completed_sidebar_trash_fits_fast_title_within_width(tmp_path: Path) -> None:
+    from rich.cells import cell_len
+    from rich.text import Text
+
+    store = InMemoryStore()
+    fast_run = _trash_test_run(
+        "r-fast",
+        "A very long fast completed run title that should truncate cleanly",
+        RunProfile.FEATURE,
+        RunStatus.COMPLETED,
+        tmp_path,
+    ).model_copy(update={"baseline_metrics": {"mode": "fast"}})
+    store.runs[fast_run.id] = fast_run
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        widget = app.query_one("#sidebar-content", Static)
+        rendered = widget.content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+        assert len(app._sidebar_delete_zones) == 1
+        line_idx, col_start, col_end, rid = app._sidebar_delete_zones[0]
+        assert rid == "r-fast"
+        line = lines[line_idx]
+        assert "⚡" in line
+        assert line.count("🗑") == 1
+        assert cell_len(line) <= widget.content_region.width
+        assert 0 < col_start < col_end <= widget.region.width
+        assert line.rstrip().endswith("🗑")

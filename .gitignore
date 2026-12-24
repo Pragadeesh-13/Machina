@@ -8,6 +8,7 @@ env/
 dist/
 build/
 *.egg-info/
+uv.lock
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

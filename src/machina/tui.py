@@ -27,6 +27,11 @@ from rich.table import Table
 from rich.text import Text
 
 os.environ.setdefault("ESCDELAY", "15")
+if os.environ.get("TERM_PROGRAM") == "t3code":
+    # T3 Code's Ghostty terminal advertises mode 2048 (in-band resize), which
+    # triggers Textual to switch to mode 1016 (SGR-Pixels) and divide mouse
+    # coordinates by pixel cell size. Stay in standard SGR cell mode (1006).
+    os.environ.setdefault("TEXTUAL_SMOOTH_SCROLL", "0")
 
 from textual import events
 from textual.app import App, ComposeResult
@@ -1289,17 +1294,18 @@ class MachinaTUI(App[None]):
             self.set_interval(4.0, self._reassert_t3_terminal_mouse_mode)
 
     def _reassert_t3_terminal_mouse_mode(self) -> None:
-        """Keep Textual's mouse-tracking escape modes in T3 Code's replay buffer.
+        """Keep Textual's SGR cell mouse-tracking active in T3 Code's terminal.
 
-        T3 Code retains only the tail of a terminal session's output. If its
-        terminal view remounts after the startup modes are evicted, ghostty
-        treats clicks as text selection instead of forwarding them to the TUI.
-        Re-emitting the idempotent enable sequences keeps mouse clicks working.
+        Disables mode 2048 / 1016 (in-band resize / SGR-Pixels) in case a prior
+        session left them enabled, and re-emits idempotent SGR cell mouse-enable
+        sequences so T3 Code's replay buffer always retains them.
         """
         if os.environ.get("TERM_PROGRAM") != "t3code":
             return
         with contextlib.suppress(Exception):
-            self._driver.write("\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
+            self._driver.write(
+                "\x1b[?2048l\x1b[?1016l\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+            )
 
     async def on_unmount(self) -> None:
         await self._close_managed_store()
@@ -7518,9 +7524,42 @@ def _install_windows_webdriver_esc_fix() -> None:
     _wd.WebDriver.run_input_thread = _patched_run_input_thread  # type: ignore[method-assign]
 
 
+def _install_t3_terminal_mouse_fix() -> None:
+    """Keep Textual in SGR cell mouse mode (`?1006h`) inside T3 Code's terminal.
+
+    T3 Code's embedded Ghostty terminal advertises mode 2048 (in-band window
+    resize), which causes Textual's ``LinuxDriver`` to enable mode 1016
+    (SGR-Pixels) and scale incoming mouse coordinates by cell pixel dimensions.
+    Disabling 2048/1016 keeps both sides on standard SGR cell coordinates so
+    clicks hit the right widgets.
+    """
+    if os.environ.get("TERM_PROGRAM") != "t3code":
+        return
+    from textual import constants as _textual_constants
+
+    _textual_constants.SMOOTH_SCROLL = False  # type: ignore[misc]
+    if sys.platform == "win32":
+        return
+    from textual.drivers import linux_driver as _ld
+
+    if getattr(_ld.LinuxDriver._query_in_band_window_resize, "_machina_t3_fixed", False):
+        return
+
+    def _noop_query_2048(self: Any) -> None:
+        return
+
+    def _noop_enable_mouse_pixels(self: Any) -> None:
+        return
+
+    _noop_query_2048._machina_t3_fixed = True  # type: ignore[attr-defined]
+    _ld.LinuxDriver._query_in_band_window_resize = _noop_query_2048  # type: ignore[method-assign]
+    _ld.LinuxDriver._enable_mouse_pixels = _noop_enable_mouse_pixels  # type: ignore[method-assign]
+
+
 def run_tui(repo_path: Path | None = None) -> None:
     """Launch the interactive Machina TUI."""
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     _install_windows_webdriver_esc_fix()
+    _install_t3_terminal_mouse_fix()
     MachinaTUI(repo_path=repo_path).run()

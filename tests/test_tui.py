@@ -4404,3 +4404,61 @@ async def test_tui_new_run_from_completed_run_focuses_new_run_immediately(tmp_pa
         assert bar.display is True
         assert btn_confirm.display is True
         assert not btn_confirm.has_class("-disabled")
+
+
+def test_t3_terminal_mouse_fix_keeps_sgr_cell_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In T3 Code's terminal, disable mode 2048/1016 pixel scaling and stay in SGR cell mode."""
+    from textual import constants as textual_constants
+    from textual import events
+    from textual._xterm_parser import XTermParser
+    from textual.drivers import linux_driver as ld
+
+    from machina.tui import _install_t3_terminal_mouse_fix
+
+    orig_smooth = textual_constants.SMOOTH_SCROLL
+    orig_query = ld.LinuxDriver._query_in_band_window_resize
+    orig_pixels = ld.LinuxDriver._enable_mouse_pixels
+
+    try:
+        monkeypatch.setenv("TERM_PROGRAM", "t3code")
+        _install_t3_terminal_mouse_fix()
+
+        assert textual_constants.SMOOTH_SCROLL is False
+
+        # LinuxDriver must not emit ?2048$p or ?1016h after the fix.
+        written: list[str] = []
+
+        class _FakeDriver:
+            _mouse = True
+            _mouse_pixels = False
+
+            def write(self, data: str) -> None:
+                written.append(data)
+
+        fake = _FakeDriver()
+        ld.LinuxDriver._query_in_band_window_resize(fake)  # type: ignore[arg-type]
+        ld.LinuxDriver._enable_mouse_pixels(fake)  # type: ignore[arg-type]
+        assert written == []
+        assert fake._mouse_pixels is False
+
+        # XTermParser ignores mode 2048 report and keeps SGR cell coordinates 1:1.
+        parser = XTermParser()
+        mode_events = list(parser.feed("\x1b[?2048;2$y"))
+        assert mode_events == []
+        assert parser.mouse_pixels is False
+
+        click_events = list(parser.feed("\x1b[<0;50;10M"))
+        assert len(click_events) == 1
+        assert isinstance(click_events[0], events.MouseDown)
+        assert click_events[0].x == 49
+        assert click_events[0].y == 9
+
+        # Reassert helper explicitly turns off 2048/1016 and enables SGR cell mouse.
+        app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+        app._driver = fake  # type: ignore[assignment]
+        app._reassert_t3_terminal_mouse_mode()
+        assert written == ["\x1b[?2048l\x1b[?1016l\x1b[?1000h\x1b[?1003h\x1b[?1006h"]
+    finally:
+        textual_constants.SMOOTH_SCROLL = orig_smooth  # type: ignore[misc]
+        ld.LinuxDriver._query_in_band_window_resize = orig_query  # type: ignore[method-assign]
+        ld.LinuxDriver._enable_mouse_pixels = orig_pixels  # type: ignore[method-assign]

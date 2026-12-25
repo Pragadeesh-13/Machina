@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1100,6 +1101,7 @@ class MachinaTUI(App[None]):
         self._fast_mode: bool = False
         self._planning_in_progress: bool = False
         self._plan_started_at: float | None = None
+        self._display_pct: dict[str, float] = {}
         self._pending_handoff: tuple[RunProfile, str, str] | None = None
         self._pending_handoff_fast: bool = False
         self._pending_handoff_run_id: str | None = None
@@ -2143,7 +2145,13 @@ class MachinaTUI(App[None]):
         render_overview = (
             self.active_tab == "overview"
             and active is not None
-            and not self._is_completed_run(active)
+            and (
+                not self._is_completed_run(active)
+                or (
+                    active.status == RunStatus.COMPLETED
+                    and self._display_pct.get(active.id, 100.0) < 100.0
+                )
+            )
         )
         if not has_ongoing and not render_overview:
             return
@@ -3281,37 +3289,86 @@ class MachinaTUI(App[None]):
             return True
         return any("merging" in (t.status_message or "").lower() for t in self.active_tasks)
 
+    def _smooth_progress_pct(self, active: RunRecord, target_pct: float) -> int:
+        """Ease displayed progress smoothly & monotonically toward target_pct like a live loading bar."""
+        rid = active.id
+        clamped = max(0.0, min(100.0, float(target_pct)))
+        prev = self._display_pct.get(rid)
+        if active.status == RunStatus.COMPLETED:
+            if prev is None:
+                self._display_pct[rid] = 100.0
+                return 100
+            if prev < 100.0:
+                nxt = min(100.0, prev + max(4.0, (100.0 - prev) * 0.45))
+                self._display_pct[rid] = nxt
+                return round(nxt)
+            return 100
+        if active.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            held = prev if prev is not None else clamped
+            self._display_pct[rid] = held
+            return round(held)
+        if prev is None:
+            self._display_pct[rid] = clamped
+            return round(clamped)
+        # Never go backwards while a run is actively progressing
+        goal = max(prev, min(99.0, clamped))
+        if goal - prev <= 0.2:
+            nxt = goal
+        else:
+            nxt = min(goal, prev + max(0.4, (goal - prev) * 0.25))
+        self._display_pct[rid] = nxt
+        return min(99, max(0, round(nxt)))
+
     def _pipeline_stages(self, active: RunRecord) -> tuple[int, list[tuple[str, str]]]:
         """Return (overall_pct, [(stage_label, state)]) where state is done|active|fail|pending."""
+        now_utc = datetime.now(UTC)
+        created = active.created_at or now_utc
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        elapsed_s = max(0.0, (now_utc - created).total_seconds())
+
         if self._is_fast_run(active):
             if active.status == RunStatus.COMPLETED:
-                return 100, [("BURST", "done"), ("DONE", "done")]
+                return self._smooth_progress_pct(active, 100.0), [
+                    ("BURST", "done"),
+                    ("DONE", "done"),
+                ]
             if active.status == RunStatus.FAILED:
-                return 0, [("BURST", "fail"), ("DONE", "fail")]
+                return self._smooth_progress_pct(active, 0.0), [
+                    ("BURST", "fail"),
+                    ("DONE", "fail"),
+                ]
             if active.status == RunStatus.ABORTED:
-                return 0, [("BURST", "fail"), ("DONE", "pending")]
+                return self._smooth_progress_pct(active, 0.0), [
+                    ("BURST", "fail"),
+                    ("DONE", "pending"),
+                ]
             metrics = active.baseline_metrics or {}
-            turns = [t for t in (metrics.get("turns") or []) if isinstance(t, dict)]
-            workers = metrics.get("holdouts_workers")
-            worker_n = len(workers) if isinstance(workers, dict) else 0
-            ready_h = len(metrics.get("holdouts_ready_tasks") or [])
-            signal_n = len(turns) + worker_n + ready_h * 2 + len(self.active_events)
-            if self.active_tasks:
-                total = len(self.active_tasks)
-                score = 0.0
-                for t in self.active_tasks:
-                    if t.status == TaskStatus.MERGED:
-                        score += 1.0
-                    elif t.status == TaskStatus.VERIFIED:
-                        score += 0.85
-                    elif t.status == TaskStatus.IN_PROGRESS:
-                        score += 0.45 if (t.status_message or "").strip() else 0.25
-                    elif t.status == TaskStatus.READY:
-                        score += 0.1
-                pct = min(99, max(0, round((score / total) * 100)))
-            else:
-                pct = min(90, round(90 * (1 - 0.85 ** max(0, signal_n))))
-            return pct, [("BURST", "active"), ("DONE", "pending")]
+            turns = [
+                t
+                for t in (metrics.get("turns") or [])
+                if isinstance(t, dict) and str(t.get("role") or "").lower() == "status"
+            ]
+            done_turns = sum(
+                1 for t in turns if str(t.get("text") or "").lstrip().startswith("✓") or "✓" in str(t.get("text") or "")
+            )
+            title_bonus = 6.0 if bool(metrics.get("title_generated")) else 0.0
+            ev_types = [str(getattr(ev, "event_type", "")) for ev in self.active_events]
+            dispatched_bonus = 6.0 if "fast_burst_dispatched" in ev_types else 2.0
+            # Real milestone progress + smooth asymptotic creep while the worker is live
+            milestone_pct = min(
+                86.0,
+                dispatched_bonus
+                + title_bonus
+                + len(turns) * 9.0
+                + done_turns * 11.0,
+            )
+            time_creep = 72.0 * (1.0 - math.exp(-elapsed_s / 48.0))
+            target = min(94.0, max(milestone_pct, time_creep * 0.55 + milestone_pct * 0.65))
+            return self._smooth_progress_pct(active, target), [
+                ("BURST", "active"),
+                ("DONE", "pending"),
+            ]
 
         dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
         dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
@@ -3406,82 +3463,86 @@ class MachinaTUI(App[None]):
         ]
 
         if active.status == RunStatus.COMPLETED:
-            pct = 100
+            target_pct = 100.0
         elif active.status in (RunStatus.FAILED, RunStatus.ABORTED) and total == 0:
-            pct = 0
+            target_pct = 0.0
         else:
-            # Purely dynamic progress derived from real live work signals:
-            # planner/worker turns, drafted tasks, active/verified/merged tasks,
-            # live gate checks, AC proofs, video recording, and PR creation.
+            # Monotonic, stage-weighted dynamic progress (0..99%) driven by real
+            # live events plus smooth asymptotic intra-stage creep while active.
             turns = [
                 t
                 for t in (metrics.get("turns") or [])
                 if isinstance(t, dict) and str(t.get("role") or "").lower() == "status"
             ]
-            workers = metrics.get("planning_workers")
-            worker_count = len(workers) if isinstance(workers, dict) else 0
             planned_tasks = metrics.get("planned_tasks")
             drafted_count = len(planned_tasks) if isinstance(planned_tasks, list) else 0
-
             event_types = [str(getattr(ev, "event_type", "")) for ev in self.active_events]
-            checks_started = sum(1 for et in event_types if et == "gate_check_started")
-            checks_done = sum(1 for et in event_types if et == "gate_check_finished")
-            video_done = int(
-                bool(
-                    metrics.get("demo_recorded")
-                    or "demos_recorded" in event_types
-                    or "demo_recorded" in event_types
+            ev_set = set(event_types)
+
+            # Stage 1: Planning (0% -> 24%, 25% once approved)
+            if active.status == RunStatus.PLANNING:
+                plan_milestones = (
+                    (2.0 if "orchestrator_plan_dispatched" in ev_set else 1.0)
+                    + (4.0 if bool(metrics.get("title_generated")) or "title_updated" in ev_set else 0.0)
+                    + min(10.0, drafted_count * 4.0)
+                    + min(6.0, len(turns) * 1.5)
                 )
-            )
-            pr_done = int(
-                bool(
-                    active.pr_url
-                    or "pr_created" in event_types
-                    or "run_completed" in event_types
-                )
-            )
-
-            # Open-ended activity score grows smoothly with every live update (0..1)
-            activity_units = (
-                len(turns) * 1.0
-                + worker_count * 1.25
-                + drafted_count * 2.0
-                + checks_started * 0.5
-                + checks_done * 1.5
-            )
-            activity_ratio = 1.0 - (1.0 / (1.0 + activity_units * 0.08))
-
-            # Concrete work units once tasks/artifacts exist
-            done_units = 0.0
-            total_units = 0.0
-            if total > 0:
-                task_progress = 0.0
-                for t in self.active_tasks:
-                    if t.status == TaskStatus.MERGED:
-                        task_progress += 1.0
-                    elif t.status == TaskStatus.VERIFIED:
-                        task_progress += 0.85
-                    elif t.status == TaskStatus.IN_PROGRESS:
-                        task_progress += 0.45 if (t.status_message or "").strip() else 0.25
-                done_units += task_progress
-                total_units += float(total)
-            if checks_started > 0:
-                done_units += float(min(checks_done, checks_started))
-                total_units += float(checks_started)
-            if self._demo_video_enabled or video_done:
-                done_units += float(video_done)
-                total_units += 1.0
-            if total > 0 or pr_done:
-                done_units += float(pr_done)
-                total_units += 1.0
-
-            if total_units > 0:
-                concrete_ratio = done_units / total_units
-                # Blend live activity smoothly with concrete completion so every tick moves.
-                combined = min(0.99, concrete_ratio * 0.78 + activity_ratio * 0.22)
+                plan_creep = 19.0 * (1.0 - math.exp(-elapsed_s / 38.0))
+                target_pct = min(22.0, max(plan_milestones, plan_creep))
+            elif active.status in (RunStatus.AWAITING_APPROVAL, RunStatus.DOR_PENDING):
+                target_pct = 24.0
             else:
-                combined = min(0.95, activity_ratio * 0.85)
-            pct = min(99, max(0, round(combined * 100.0)))
+                # Stage 2..5: Approved execution, holdouts, verification, slop gate & merge (25% -> 99%)
+                base_pct = 25.0
+
+                # Holdouts sub-band (0..12 pts)
+                holdout_events = sum(1 for et in event_types if et == "holdouts_submitted")
+                tester_done = "orchestrator_tester_completed" in ev_set
+                if tester_done:
+                    holdout_pts = 12.0
+                elif total > 0 and holdout_events > 0:
+                    holdout_pts = min(11.0, 12.0 * (holdout_events / total))
+                elif "orchestrator_tester_dispatched" in ev_set:
+                    holdout_pts = 8.0 * (1.0 - math.exp(-elapsed_s / 45.0))
+                else:
+                    holdout_pts = 0.0
+
+                # Per-task execution, verification, slop check & merge sub-band (0..58 pts)
+                slop_checked_tasks = {
+                    getattr(ev, "task_id", None)
+                    for ev in self.active_events
+                    if str(getattr(ev, "event_type", "")) == "orchestrator_slop_checked"
+                }
+                if total > 0:
+                    task_sum = 0.0
+                    for t in self.active_tasks:
+                        if t.status == TaskStatus.MERGED:
+                            task_sum += 1.0
+                        elif t.status == TaskStatus.VERIFIED:
+                            task_sum += 0.90 if t.id in slop_checked_tasks else 0.80
+                        elif t.status == TaskStatus.IN_PROGRESS:
+                            t_created = t.updated_at or active.updated_at or created
+                            if t_created.tzinfo is None:
+                                t_created = t_created.replace(tzinfo=UTC)
+                            t_el = max(0.0, (now_utc - t_created).total_seconds())
+                            msg_boost = 0.12 if (t.status_message or "").strip() else 0.0
+                            in_prog = 0.18 + msg_boost + 0.34 * (1.0 - math.exp(-t_el / 40.0))
+                            task_sum += min(0.64, in_prog)
+                        elif t.status == TaskStatus.READY:
+                            task_sum += 0.06
+                    task_pts = 58.0 * (task_sum / total)
+                else:
+                    task_pts = 0.0
+
+                # Integration & PR finalization sub-band (0..4 pts)
+                final_pts = 0.0
+                if active.status == RunStatus.INTEGRATING or "pr_creating" in ev_set:
+                    final_pts += 2.5
+                if active.pr_url or "pr_created" in ev_set or "run_completed" in ev_set:
+                    final_pts = 4.0
+
+                target_pct = min(99.0, base_pct + holdout_pts + task_pts + final_pts)
+        pct = self._smooth_progress_pct(active, target_pct)
         return pct, stages
 
     def _board_render_key(self) -> tuple[Any, ...]:
@@ -5487,8 +5548,16 @@ class MachinaTUI(App[None]):
             active.updated_at if self._is_completed_run(active) else None,
         )
         bar_line = Text(no_wrap=True)
+        is_active_bar = (
+            not aborted_by_user
+            and active.status not in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED)
+        )
         if filled > 0:
-            bar_line.append("━" * filled, style=f"bold {bar_color}")
+            if is_active_bar and filled < bar_w:
+                bar_line.append("━" * (filled - 1), style=f"bold {bar_color}")
+                bar_line.append("╸", style="bold #f4f4f5")
+            else:
+                bar_line.append("━" * filled, style=f"bold {bar_color}")
         if bar_w - filled > 0:
             bar_line.append("─" * (bar_w - filled), style="#3f3f46")
         bar_line.append(f"  {pct}%", style=f"bold {bar_color}")

@@ -3674,3 +3674,86 @@ async def test_tui_abort_launches_fresh_t3_helper_thread_for_failed_interrupts(
     assert store.runs[run.id].status == RunStatus.ABORTED
 
 
+def test_dynamic_smooth_progress_is_monotonic_and_eased() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
+
+    # 1. Normal sprint: planning -> awaiting approval -> running -> completed never drops backwards
+    run = RunRecord(
+        id="run-prog-1",
+        title="Smooth progress",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="feat/smooth",
+        status=RunStatus.PLANNING,
+        created_at=now - timedelta(seconds=20),
+        updated_at=now,
+        baseline_metrics={"title_generated": True, "planned_tasks": [{"id": "T1"}]},
+    )
+    p_plan, _ = app._pipeline_stages(run)
+    assert 5 <= p_plan <= 22
+
+    # Transition to AWAITING_APPROVAL with pending tasks must NOT drop backwards
+    run = run.model_copy(update={"status": RunStatus.AWAITING_APPROVAL})
+    app.active_tasks = [
+        TaskRecord(run_id=run.id, id="T1", title="Task 1", status=TaskStatus.PENDING)
+    ]
+    p_wait, _ = app._pipeline_stages(run)
+    assert p_wait >= p_plan
+
+    # Running task advances smoothly over multiple ticks toward target
+    run = run.model_copy(update={"status": RunStatus.RUNNING})
+    app.active_tasks = [
+        TaskRecord(
+            run_id=run.id,
+            id="T1",
+            title="Task 1",
+            status=TaskStatus.IN_PROGRESS,
+            status_message="Implementing...",
+            updated_at=now - timedelta(seconds=25),
+        )
+    ]
+    p_run_1, _ = app._pipeline_stages(run)
+    p_run_2, _ = app._pipeline_stages(run)
+    assert p_run_1 >= p_wait
+    assert p_run_2 >= p_run_1
+
+    # Completed glides cleanly to 100%
+    run = run.model_copy(update={"status": RunStatus.COMPLETED})
+    app.active_tasks = [
+        TaskRecord(run_id=run.id, id="T1", title="Task 1", status=TaskStatus.MERGED)
+    ]
+    pct = 0
+    for _ in range(15):
+        pct, _ = app._pipeline_stages(run)
+    assert pct == 100
+
+    # 2. Fast mode: advances dynamically with live turns and finishes at 100%
+    fast_run = RunRecord(
+        id="run-prog-fast",
+        title="Fast smooth",
+        repo_path="/tmp/demo",
+        profile=RunProfile.FEATURE,
+        base_commit="HEAD",
+        integration_branch="fast",
+        status=RunStatus.RUNNING,
+        created_at=now - timedelta(seconds=15),
+        updated_at=now,
+        baseline_metrics={
+            "mode": "fast",
+            "turns": [{"role": "status", "text": "[tester T1] Drafting tests"}],
+        },
+    )
+    f1, _ = app._pipeline_stages(fast_run)
+    assert 10 <= f1 < 95
+    fast_run = fast_run.model_copy(update={"status": RunStatus.COMPLETED})
+    f_done = 0
+    for _ in range(15):
+        f_done, _ = app._pipeline_stages(fast_run)
+    assert f_done == 100
+
+
+

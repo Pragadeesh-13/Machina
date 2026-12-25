@@ -127,6 +127,19 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
             defaults=DefaultsConfig(base_branch=base_branch),
         )
 
+    for py_sub in ("backend", "api", "server"):
+        sub_dir = repo_path / py_sub
+        if (sub_dir / "pyproject.toml").exists() or (sub_dir / "requirements.txt").exists():
+            return MachinaConfig(
+                docker=DockerConfig(image=_default_python_image()),
+                gates=GateCommands(
+                    lint=f"ruff check --ignore EXE002 {py_sub}",
+                    test=f"pytest {py_sub}",
+                    holdout="pytest /holdouts",
+                ),
+                defaults=DefaultsConfig(base_branch=base_branch),
+            )
+
     if (repo_path / "package.json").exists():
         return MachinaConfig(
             docker=DockerConfig(image="node:20-slim"),

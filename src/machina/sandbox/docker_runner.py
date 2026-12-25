@@ -255,13 +255,60 @@ class DockerRunner:
             effective_image.startswith(("machina-dev:", "machina-env-"))
             and "PYTHONPATH" not in merged_env
         ):
-            merged_env["PYTHONPATH"] = f"{self.config.workdir}/src:{self.config.workdir}"
+            py_paths = self._python_paths_for_worktree(worktree_path)
+            merged_env["PYTHONPATH"] = ":".join(py_paths)
         for key, value in merged_env.items():
             argv.extend(["-e", f"{key}={value}"])
 
         full_script = " && ".join([*(setup_commands or []), command])
         argv.extend([effective_image, "sh", "-lc", full_script])
         return argv
+
+    _PYTHON_MANIFEST_DIRS: tuple[str, ...] = ("", "backend", "api", "server", "app", "service")
+    _PYTHON_MANIFEST_NAMES: tuple[str, ...] = (
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+    )
+    _NODE_MANIFEST_DIRS: tuple[str, ...] = ("", "frontend", "web", "client", "app")
+
+    @classmethod
+    def _find_python_manifests(cls, worktree_path: Path) -> list[tuple[str, Path]]:
+        """Discover Python dependency manifests at repo root and common monorepo subdirs."""
+        found: list[tuple[str, Path]] = []
+        for sub in cls._PYTHON_MANIFEST_DIRS:
+            base = worktree_path / sub if sub else worktree_path
+            if not base.is_dir():
+                continue
+            for name in cls._PYTHON_MANIFEST_NAMES:
+                candidate = base / name
+                if candidate.is_file():
+                    rel = f"{sub}/{name}" if sub else name
+                    found.append((rel, candidate))
+        return found
+
+    def _python_paths_for_worktree(self, worktree_path: Path) -> list[str]:
+        """Build container `PYTHONPATH` entries for root and any nested Python subdirs."""
+        wd = self.config.workdir.rstrip("/")
+        paths = [f"{wd}/src", wd]
+        for sub in self._PYTHON_MANIFEST_DIRS:
+            if not sub:
+                continue
+            sub_dir = worktree_path / sub
+            if sub_dir.is_dir() and any(
+                (sub_dir / name).is_file() for name in self._PYTHON_MANIFEST_NAMES
+            ):
+                paths.extend([f"{wd}/{sub}/src", f"{wd}/{sub}"])
+        return paths
+
+    @classmethod
+    def _find_node_manifest_dir(cls, worktree_path: Path) -> Path | None:
+        """Return the directory containing `package.json` (root or common frontend subdir)."""
+        for sub in cls._NODE_MANIFEST_DIRS:
+            base = worktree_path / sub if sub else worktree_path
+            if (base / "package.json").is_file():
+                return base
+        return None
 
     @staticmethod
     def _is_missing_python_tool(proc_returncode: int, stderr: str, stdout: str) -> bool:
@@ -305,18 +352,14 @@ class DockerRunner:
 
     def _ensure_python_repo_image(self, worktree_path: Path) -> str:
         """Build/reuse a cached Docker image with the target Python repo's dependencies."""
-        manifests = [
-            worktree_path / name
-            for name in ("pyproject.toml", "requirements.txt", "requirements-dev.txt")
-            if (worktree_path / name).is_file()
-        ]
+        manifests = self._find_python_manifests(worktree_path)
         if not manifests:
             self._ensure_dev_image_built()
             return "machina-dev:latest"
 
         hasher = hashlib.sha256()
-        for mf in manifests:
-            hasher.update(mf.name.encode("utf-8"))
+        for rel, mf in manifests:
+            hasher.update(rel.encode("utf-8"))
             hasher.update(b"\0")
             hasher.update(mf.read_bytes())
             hasher.update(b"\0")
@@ -336,19 +379,21 @@ class DockerRunner:
         self._ensure_dev_image_built()
         tmp_dir = Path(tempfile.mkdtemp(prefix="machina-env-build-"))
         try:
-            for mf in manifests:
-                shutil.copy2(mf, tmp_dir / mf.name)
+            for rel, mf in manifests:
+                dest = tmp_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mf, dest)
+            py_env_path = ":".join(self._python_paths_for_worktree(worktree_path))
             dockerfile = (
                 "FROM machina-dev:latest\n"
                 "WORKDIR /workspace\n"
-                "ENV PYTHONPATH=/workspace/src:/workspace\n"
+                f"ENV PYTHONPATH={py_env_path}\n"
                 "COPY . /tmp/machina-deps/\n"
                 "RUN python - <<'PY'\n"
                 "import pathlib, subprocess, sys, tomllib\n"
                 "deps_dir = pathlib.Path('/tmp/machina-deps')\n"
                 "pkgs = []\n"
-                "pyp = deps_dir / 'pyproject.toml'\n"
-                "if pyp.exists():\n"
+                "for pyp in sorted(deps_dir.rglob('pyproject.toml')):\n"
                 "    data = tomllib.loads(pyp.read_text(encoding='utf-8'))\n"
                 "    proj = data.get('project') or {}\n"
                 "    pkgs.extend(proj.get('dependencies') or [])\n"
@@ -358,8 +403,7 @@ class DockerRunner:
                 "if pkgs:\n"
                 "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *pkgs])\n"
                 "for req_name in ('requirements.txt', 'requirements-dev.txt'):\n"
-                "    req = deps_dir / req_name\n"
-                "    if req.exists():\n"
+                "    for req in sorted(deps_dir.rglob(req_name)):\n"
                 "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', str(req)])\n"
                 "PY\n"
                 "RUN rm -rf /tmp/machina-deps\n"
@@ -385,6 +429,76 @@ class DockerRunner:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def _ensure_node_repo_image(self, worktree_path: Path, base_image: str) -> str:
+        """Build/reuse a cached Docker image with Node `node_modules` pre-installed off-mount."""
+        node_dir = self._find_node_manifest_dir(worktree_path)
+        if node_dir is None:
+            return base_image
+
+        lock_candidates = [
+            node_dir / name
+            for name in ("package.json", "package-lock.json", "npm-shrinkwrap.json")
+            if (node_dir / name).is_file()
+        ]
+        if not lock_candidates:
+            return base_image
+
+        hasher = hashlib.sha256()
+        hasher.update(base_image.encode("utf-8"))
+        hasher.update(b"\0")
+        for mf in lock_candidates:
+            hasher.update(mf.name.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(mf.read_bytes())
+            hasher.update(b"\0")
+        tag = f"machina-node-{hasher.hexdigest()[:12]}:latest"
+
+        with _BUILT_REPO_IMAGES_LOCK:
+            if tag in _BUILT_REPO_IMAGES:
+                return tag
+
+        from machina.setup import docker_image_exists
+
+        if docker_image_exists(tag):
+            with _BUILT_REPO_IMAGES_LOCK:
+                _BUILT_REPO_IMAGES.add(tag)
+            return tag
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="machina-node-build-"))
+        try:
+            for mf in lock_candidates:
+                shutil.copy2(mf, tmp_dir / mf.name)
+            dockerfile = (
+                f"FROM {base_image}\n"
+                "WORKDIR /opt/machina-node\n"
+                "COPY package*.json ./\n"
+                "RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; "
+                "else npm install --no-audit --no-fund; fi\n"
+                "ENV NODE_PATH=/opt/machina-node/node_modules\n"
+                "ENV PATH=/opt/machina-node/node_modules/.bin:$PATH\n"
+                "WORKDIR /workspace\n"
+            )
+            (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+            proc = subprocess.run(
+                ["docker", "build", "-t", tag, str(tmp_dir)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return base_image
+            with _BUILT_REPO_IMAGES_LOCK:
+                _BUILT_REPO_IMAGES.add(tag)
+            return tag
+        except (OSError, subprocess.SubprocessError):
+            return base_image
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def run_command(
         self,
         *,
@@ -401,11 +515,13 @@ class DockerRunner:
         timeout = timeout_seconds or self.config.timeout_seconds
         container_name = f"machina-{uuid.uuid4().hex[:12]}"
         effective_image = self.config.image
-        if effective_image == "machina-dev:latest" and any(
-            (worktree_path / mf).is_file()
-            for mf in ("pyproject.toml", "requirements.txt", "requirements-dev.txt")
-        ):
+        if effective_image == "machina-dev:latest" and self._find_python_manifests(worktree_path):
             effective_image = self._ensure_python_repo_image(worktree_path)
+        elif (
+            effective_image.startswith("node:")
+            and self._find_node_manifest_dir(worktree_path) is not None
+        ):
+            effective_image = self._ensure_node_repo_image(worktree_path, effective_image)
         argv = self.build_command(
             worktree_path=worktree_path,
             command=command,

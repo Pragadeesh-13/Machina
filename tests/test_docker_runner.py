@@ -238,3 +238,30 @@ def test_probe_postgres_ready_caches_and_reduces_probe_latency() -> None:
         cached_elapsed = time.perf_counter() - t1
 
     assert cached_elapsed < uncached_elapsed * 0.5
+
+
+def test_nested_monorepo_manifest_discovery_and_pythonpath(tmp_path: Path) -> None:
+    wt = tmp_path / "monorepo"
+    (wt / "backend").mkdir(parents=True)
+    (wt / "frontend").mkdir(parents=True)
+    (wt / "backend" / "requirements.txt").write_text("fastapi>=0.110\n", encoding="utf-8")
+    (wt / "frontend" / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+
+    runner = DockerRunner(DockerConfig(image="machina-dev:latest"))
+    py_manifests = runner._find_python_manifests(wt)
+    assert [rel for rel, _ in py_manifests] == ["backend/requirements.txt"]
+
+    py_paths = runner._python_paths_for_worktree(wt)
+    assert "/workspace/backend" in py_paths
+    assert "/workspace/backend/src" in py_paths
+
+    argv = runner.build_command(
+        worktree_path=wt,
+        command="pytest backend",
+        container_name="machina-mono",
+    )
+    assert any(
+        arg.startswith("PYTHONPATH=") and "/workspace/backend" in arg
+        for arg in argv
+    )
+    assert runner._find_node_manifest_dir(wt) == wt / "frontend"

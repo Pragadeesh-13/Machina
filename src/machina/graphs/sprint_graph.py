@@ -918,7 +918,9 @@ def build_sprint_graph(
             await _update_task_status(
                 run_id,
                 task_id,
-                f"T3 Exec worker running on attempt {attempt}/{max_retries} (thread {thread_id}).",
+                "Implementing task…"
+                if attempt == 1
+                else f"Fixing verification issues (attempt {attempt}/{max_retries})…",
             )
             await _event(
                 run_id,

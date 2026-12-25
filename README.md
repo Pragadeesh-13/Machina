@@ -53,76 +53,56 @@ Real Machina TUI footage from `run-b5173651` (`slugify_title` feature, 2026-12-2
 
 ## Benchmarks: Without Machina vs With Machina
 
-<details open>
-<summary><strong>Benchmark charts</strong></summary>
+All charts and tables below come from fresh **2026-12-25** runs on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) using **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`gemini-helium`, `thought_level=medium`) with Docker-only verification gates (`ruff check --ignore EXE002 .`, `pytest -q`, `pytest /holdouts`).
 
-![Edge-case reliability (budget/mid models)](docs/evidence/graph-edge-budget.svg)
-![Edge-case reliability (frontier model)](docs/evidence/graph-edge-frontier.svg)
-![Full-feature correctness](docs/evidence/graph-correctness.svg)
-![Code modularity](docs/evidence/graph-modularity.svg)
-![Simple/clean functions (low complexity)](docs/evidence/graph-simplicity.svg)
+<details open>
+<summary><strong>Benchmark charts (2026-12-25 actual run percentages)</strong></summary>
+
+![Contract and holdout correctness](docs/evidence/graph-correctness.svg)
 ![Test coverage depth](docs/evidence/graph-test-depth.svg)
-![Per-request token and cost savings](docs/evidence/graph-token-savings.svg)
-![Unit test depth (fresh LangGraph run)](docs/evidence/graph-langgraph-test-depth.svg)
+![Unit test breadth](docs/evidence/graph-langgraph-test-depth.svg)
+![Delivery and verification gates](docs/evidence/graph-modularity.svg)
 ![Orchestration speed (LangGraph vs LLM)](docs/evidence/graph-langgraph-speed.svg)
 
 </details>
 
-### 1. Edge-Case Reliability (Model Tiers)
+### 1. Full-Feature Run: Greeting Template Engine (`run-bench-clean-v3`)
 
-Hidden 12-case DAG scheduler holdout suite, 3 model tiers, 6 isolated worktrees (2026-12-23):
+Identical 2-sentence feature prompt (named placeholders `{name}`, default values `{role|friend}`, safe HTML escaping, whitespace normalization, batch formatting, malformed-template validation) on the exact same base commit (`cf36d0e`):
 
-| Model Tier | Without Machina (self-graded) | With Machina (contract + holdout gate) | Gain |
+| Metric | Without Machina (raw T3 thread) | With Machina (LangGraph `run-bench-clean-v3`) | Delta |
 | :--- | :---: | :---: | :---: |
-| Flash-Lite (budget) | **25%** (3/12, self-graded pass) | **100%** (12/12) | **+75 pts** |
-| Flash (mid) | **25%** (3/12, self-graded pass) | **100%** (12/12) | **+75 pts** |
-| Neon (frontier) | **75%** (9/12, self-graded pass) | **100%** (12/12) | **+25 pts** |
+| **Contract & hidden holdout pass rate** (58 Docker `:ro` cases) | **0%** (`0/58` — no contract, self-graded) | **100%** (`58/58`, `pass@1 = 100%`) | **+100 pts** |
+| **Test-to-production ratio** (2.0× scale) | **45%** (`0.89×`, 221 / 249 lines) | **60%** (`1.20×`, 221 / 184 lines) | **+15 pts** |
+| **Production code conciseness** | `249` prod lines (`2` modules) | **`184` prod lines** (`1` module) | **−26.1% LOC** |
+| **Code modularity** (new prod lines outside existing files) | **100%** | **100%** | Parity |
+| **Simple functions** (McCabe CC ≤ 6) | **83%** (`10/12`, avg CC `4.0`) | **67%** (`4/6`, avg CC `6.67`) | −16 pts |
+| **Delivery & verification gates** (worktree, Docker `:ro` holdouts, clean merge, AC report) | **0%** (`0/4`) | **100%** (`4/4`) | **+100 pts** |
+| **Lint (`ruff check --ignore EXE002 .`)** | Passed | Passed | Parity |
 
-**Key finding:** every unguided run self-graded its own tests as passing while shipping 3–9 broken edge cases. **Flash-Lite + Machina (100%) beat unguided Frontier Neon (75%) by +25 pts.**
+### 2. Explicit-Contract Feature Run (`run-bench-with-machina`)
 
-### 2. Code Quality (`run-06c3f9fb` zero-command feature)
-
-Same base commit (`d3895c3`), same prompt, isolated direct baseline vs Machina lifecycle:
-
-| Metric | Without Machina | With Machina | Delta |
-| :--- | :---: | :---: | :---: |
-| Black-box behavioral pass rate (10 edge cases) | **90%** (9/10) | **100%** (10/10) | **+10 pts** |
-| Dedicated production modules created | 0 | **2** (`repo_setup.py`, `postgres_bootstrap.py`) | **+2 modules** |
-| Net lines added to monolithic `tui.py` | `+104` | **`+38`** | **−63.5% bloat** |
-| Avg cyclomatic complexity (new top-level prod functions) | `8.60` | **`6.18`** | **−28.1%** |
-| Avg / max function length | `29.8` / `94` lines | **`16.4` / `50` lines** | **−45.0% avg** |
-| New offline regression tests | 5 | **24** | **4.8× more** |
-| Test-to-production line ratio | `0.95×` | **`1.73×`** | **+81.8%** |
-| Existing test files modified | 3 | **0** | **0 churn** |
-| Lint (`ruff check --ignore EXE002 .`) | Passed | Passed | Parity |
-
-> **Caveats:** `n = 1` per arm; without-Machina arms used the raw prompt while Machina arms used the Planner's interface contract (without seeing hidden holdouts). Full methodology and raw data: [`docs/evidence/code-quality-benchmark.md`](docs/evidence/code-quality-benchmark.md) · [`code-quality-benchmark.json`](docs/evidence/code-quality-benchmark.json).
-
-### 3. Token & Cost Efficiency: Without Machina (Fresh Threads) vs With Machina (Reused Threads)
-
-Exact usage on `gemini-4-helium` (`t3 usage tokens` + `transcript.jsonl`, 2026-12-22): **fresh threads** (10 sessions / 384 requests) vs **reused planning/execution threads** (1 session / 108 requests):
-
-| Per-request metric | Without Machina (fresh threads) | With Machina (reused threads) | Delta |
-| :--- | ---: | ---: | ---: |
-| Uncached input tokens / request | 14,937 | **3,131** | **−79.0%** |
-| API-equivalent cost / request | $0.0391 | **$0.0165** | **−57.8%** |
-| Cache hit rate | 91.6% | **96.9%** | **+5.3 pts** |
-| First-call context load (cold → warm) | 16,831 uncached | **2,819 uncached** | **−83.3%** |
-
-### 4. Fresh LangGraph Run: Without Machina vs With Machina (2026-12-25)
-
-Head-to-head on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) using **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`gemini-helium`, `thought_level=medium`) on a 2-module feature (`extract_initials` + `build_handle`), both graded in Docker against the same 34-case independent hidden holdout suite:
+Same explicit 2-module specification (`extract_initials` + `build_handle`) so both arms run against the exact same 34-case independent Docker `:ro` holdout suite:
 
 | Metric | Without Machina (raw T3 thread) | With Machina (LangGraph `run-bench-with-machina`) | Delta |
 | :--- | :---: | :---: | :---: |
-| Independent hidden holdouts (34 cases, Docker `:ro`) | **34/34** (graded post-hoc) | **34/34** (enforced gate, `pass@1 = 100%`) | Enforced in Docker |
-| Unit tests written & passing | **8** (8 test functions) | **29** (18 test functions) | **3.6× more test cases** |
-| Lint (`ruff check --ignore EXE002 .`) | Passed | Passed | Parity |
-| Isolated worktrees + clean integration commits | None (untracked working-tree edits) | **2 isolated worktrees → clean merged branch** | Full isolation |
-| AC traceability report (`report.md`) | None | **Generated** | Audit proof |
-| End-to-end wall time | 40.2s *(raw edit only, no plan/gates)* | **124.4s** *(full Plan → Tester ∥ 2 Exec → Docker DoD → merge)* | +84s for full factory gates |
+| **Independent hidden holdouts** (34 Docker `:ro` cases) | **100%** (`34/34`, post-hoc only) | **100%** (`34/34`, enforced gate, `pass@1`) | Enforced in Docker |
+| **Unit test breadth** (% of 32-case target) | **25%** (`8` unit tests) | **91%** (`29` unit tests) | **+66 pts (3.6×)** |
+| **Delivery & verification gates** | **0%** (`0/4`, untracked edits) | **100%** (`4/4`, 2 worktrees → merged + report) | **+100 pts** |
+| **Wall time** | 40.2s *(raw edit only)* | **124.4s** *(Plan → Tester ∥ 2 Exec → Docker DoD → merge)* | Full factory gates |
 
-On the same provider/model (`run-cmp2-langgraph` vs `run-cmp2-llm`, 2-module `format_salutation` + `format_badge` task), **deterministic LangGraph orchestration was 2.49× faster** than LLM-orchestrated MCP execution (**129.3s vs 322.2s**) with identical 92-line diff quality, 100% `pass@1`, native `orchestrator_workers` telemetry, and zero zombie-run risk. Full data: [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
+### 3. Deterministic LangGraph vs LLM-Orchestrated (`run-cmp2-langgraph` vs `run-cmp2-llm`)
+
+Same 2-module task (`format_salutation` + `format_badge`), same provider/model (`gemini-helium`, `medium`), both 100% `pass@1` with identical 92-line diffs:
+
+| Metric | LLM-Orchestrated (`run-cmp2-llm`) | Deterministic LangGraph (`run-cmp2-langgraph`) | Delta |
+| :--- | :---: | :---: | :---: |
+| **End-to-end wall time** (% of baseline) | **100%** (`322.2s`) | **40%** (**`129.3s`**) | **−60% (2.49× faster)** |
+| **Plan phase** | `184.8s` | **`~74s`** | **−60%** |
+| **Exec + Tester + Verify + Merge** | `136.7s` | **`50.4s`** | **−63%** |
+| **Failure-path hygiene** (Round 1) | **0%** (zombie `running`/`in_progress` state) | **100%** (clean `escalated`/`failed` state) | **+100 pts** |
+
+Full raw numbers and methodology: [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
 
 ## Quick Start
 

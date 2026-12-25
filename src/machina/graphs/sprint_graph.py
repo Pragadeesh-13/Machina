@@ -57,10 +57,10 @@ from machina.workers.t3_prompts import (
 def _is_holdout_only_failure(trace: str) -> bool:
     """Return True when lint/typecheck/unit tests passed and only holdouts failed."""
     text = trace or ""
-    if "=== holdout" not in text:
+    if "=== holdout (" not in text:
         return False
     return not any(
-        marker in text for marker in ("=== lint", "=== typecheck", "=== test ")
+        marker in text for marker in ("=== lint (", "=== typecheck (", "=== test (")
     )
 
 

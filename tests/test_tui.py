@@ -69,10 +69,9 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
         bar = app.query_one("#attachments-bar")
         assert bar.display is False
 
-        await pilot.click("#prompt-attach")
-        await pilot.pause()
-        assert prompt.value == "/attach "
-        assert prompt.has_focus is True
+        assert len(list(app.query("#prompt-attach"))) == 0
+        prompt_box = app.query_one("#prompt-box")
+        assert [child.id for child in prompt_box.children] == ["prompt-send", "prompt-input"]
 
         prompt.value = "/attach mockup.png"
         await pilot.press("enter")
@@ -206,12 +205,7 @@ async def test_tui_photo_attachments_hardening(
         bar = app.query_one("#attachments-bar")
         cmd_log = app.query_one("#command-log", Static)
 
-        prompt.value = "Fix button spacing in header"
-        await pilot.click("#prompt-attach")
-        await pilot.pause()
-        assert prompt.value == "Fix button spacing in header"
-        assert prompt.has_focus is True
-        assert "/attach <path>" in str(cmd_log.render())
+        assert len(list(app.query("#prompt-attach"))) == 0
 
         prompt.value = str(bracket_img)
         await pilot.press("enter")

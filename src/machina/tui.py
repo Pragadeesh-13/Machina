@@ -820,9 +820,12 @@ class MachinaTUI(App[None]):
     .picker-scroll {
         width: 1fr;
         height: auto;
-        max-height: 10;
+        max-height: 8;
         overflow-y: auto;
         scrollbar-size: 1 1;
+        scrollbar-color: #8b5cf6;
+        scrollbar-color-hover: #c4b5fd;
+        scrollbar-background: #181326;
     }
 
     #provider-picker-header,
@@ -1009,6 +1012,9 @@ class MachinaTUI(App[None]):
         max-height: 7;
         overflow-y: auto;
         scrollbar-size: 1 1;
+        scrollbar-color: #8b5cf6;
+        scrollbar-color-hover: #c4b5fd;
+        scrollbar-background: #181326;
         border: round #2e1065;
         background: #0e0b18;
         padding: 0 1;

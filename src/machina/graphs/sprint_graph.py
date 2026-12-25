@@ -1390,132 +1390,172 @@ def build_sprint_graph(
                             )
 
                     if reviewer_feedback and not await _is_aborted(run_id):
-                        prev_exec_run_id = ""
-                        if thread_id:
-                            with contextlib.suppress(Exception):
-                                prev_snap = await rt.snapshot(thread_id)
-                                prev_exec_run_id = str(
-                                    getattr(prev_snap, "latest_run_id", "") or ""
-                                )
-                        cleanup_prompt = build_slop_cleanup_prompt(
-                            run_id=run_id,
-                            task_id=task_id,
-                            worktree_path=worktree_path,
-                            allowed_files=allowed_list,
-                            reviewer_feedback=reviewer_feedback,
-                        )
                         wt_clean_root = (
                             Path(worktree_path)
                             if worktree_path and Path(worktree_path).exists()
                             else repo_path
                         )
-                        clean_disp = await rt.dispatch(
-                            repo_path=wt_clean_root,
-                            title=f"[exec {task_id}] {(run.title or run_id)[:38]}",
-                            prompt_text=cleanup_prompt,
-                            existing_thread_id=thread_id or None,
-                            provider=provider,
-                            model=model,
-                            thought_option_id=thought_option_id,
-                            thought_level=thought_level,
-                        )
-                        clean_tid = str(clean_disp.thread_id or thread_id)
-                        if clean_tid and clean_tid not in thread_ids:
-                            thread_ids.append(clean_tid)
-                        clean_snap = await rt.wait(
-                            clean_tid,
-                            timeout_seconds=timeout,
-                            poll_interval=poll_interval,
-                            abort_check=lambda: _is_aborted(run_id),
-                            reason=f"Machina run aborted during slop cleanup for {task_id}",
-                            previous_run_id=prev_exec_run_id,
-                        )
+                        current_best_sha = pre_cleanup_sha
+                        current_best_slop = before_slop
+                        initial_slop = before_slop
+                        active_feedback = reviewer_feedback
+                        any_accepted = False
+                        last_reason = ""
 
-                        keep_cleanup = False
-                        after_slop = before_slop
-                        reverify_passed = False
-                        if clean_snap.is_success:
-                            after_slop = await asyncio.to_thread(
-                                analyze_worktree_slop, wt_dir, allowed_list
+                        def _revert_to(sha: str) -> None:
+                            subprocess.run(
+                                ["git", "reset", "--hard", sha],
+                                cwd=str(wt_dir),
+                                capture_output=True,
+                                check=False,
                             )
-                            latest_run = await store.get_run(run_id)
-                            latest_task = await store.get_task(run_id, task_id)
-                            if latest_run is not None and latest_task is not None:
-                                cfg = load_config(repo_path)
-                                reverify_gate = await asyncio.to_thread(
-                                    evaluate_dod,
-                                    run_id=run_id,
-                                    repo_path=repo_path,
-                                    profile=latest_run.profile,
-                                    base_ref=latest_run.base_commit,
-                                    task=latest_task,
-                                    worktree_path=wt_dir,
-                                    config=cfg,
-                                    baseline_metrics=latest_run.baseline_metrics,
-                                    gate_type=GateType.DOD,
-                                    docker_runner=engine.docker_runner,
-                                    worktree_manager=wm_snap,
+                            subprocess.run(
+                                ["git", "clean", "-fd"],
+                                cwd=str(wt_dir),
+                                capture_output=True,
+                                check=False,
+                            )
+
+                        for slop_attempt in range(1, 3):
+                            if await _is_aborted(run_id):
+                                break
+                            prev_exec_run_id = ""
+                            if thread_id:
+                                with contextlib.suppress(Exception):
+                                    prev_snap = await rt.snapshot(thread_id)
+                                    prev_exec_run_id = str(
+                                        getattr(prev_snap, "latest_run_id", "") or ""
+                                    )
+                            cleanup_prompt = build_slop_cleanup_prompt(
+                                run_id=run_id,
+                                task_id=task_id,
+                                worktree_path=worktree_path,
+                                allowed_files=allowed_list,
+                                reviewer_feedback=active_feedback,
+                            )
+                            clean_disp = await rt.dispatch(
+                                repo_path=wt_clean_root,
+                                title=f"[exec {task_id}] {(run.title or run_id)[:38]}",
+                                prompt_text=cleanup_prompt,
+                                existing_thread_id=thread_id or None,
+                                provider=provider,
+                                model=model,
+                                thought_option_id=thought_option_id,
+                                thought_level=thought_level,
+                            )
+                            clean_tid = str(clean_disp.thread_id or thread_id)
+                            if clean_tid and clean_tid not in thread_ids:
+                                thread_ids.append(clean_tid)
+                            clean_snap = await rt.wait(
+                                clean_tid,
+                                timeout_seconds=timeout,
+                                poll_interval=poll_interval,
+                                abort_check=lambda: _is_aborted(run_id),
+                                reason=f"Machina run aborted during slop cleanup for {task_id}",
+                                previous_run_id=prev_exec_run_id,
+                            )
+
+                            keep_cleanup = False
+                            after_slop = current_best_slop
+                            reverify_passed = False
+                            reverify_trace = ""
+                            if clean_snap.is_success:
+                                after_slop = await asyncio.to_thread(
+                                    analyze_worktree_slop, wt_dir, allowed_list
                                 )
-                                await store.record_gate_run(reverify_gate)
-                                reverify_passed = bool(reverify_gate.passed)
-                            keep_cleanup = (
-                                reverify_passed and after_slop.score < before_slop.score
-                            )
+                                latest_run = await store.get_run(run_id)
+                                latest_task = await store.get_task(run_id, task_id)
+                                if latest_run is not None and latest_task is not None:
+                                    cfg = load_config(repo_path)
+                                    reverify_gate = await asyncio.to_thread(
+                                        evaluate_dod,
+                                        run_id=run_id,
+                                        repo_path=repo_path,
+                                        profile=latest_run.profile,
+                                        base_ref=latest_run.base_commit,
+                                        task=latest_task,
+                                        worktree_path=wt_dir,
+                                        config=cfg,
+                                        baseline_metrics=latest_run.baseline_metrics,
+                                        gate_type=GateType.DOD,
+                                        docker_runner=engine.docker_runner,
+                                        worktree_manager=wm_snap,
+                                    )
+                                    await store.record_gate_run(reverify_gate)
+                                    reverify_passed = bool(reverify_gate.passed)
+                                    reverify_trace = str(reverify_gate.sanitized_trace or "")[:600]
+                                keep_cleanup = (
+                                    reverify_passed
+                                    and after_slop.score < current_best_slop.score
+                                )
 
-                        if keep_cleanup:
+                            if keep_cleanup:
+                                any_accepted = True
+                                current_best_slop = after_slop
+                                current_best_sha = await asyncio.to_thread(_snapshot_green)
+                                if not after_slop.triggered:
+                                    break
+                                if slop_attempt < 2:
+                                    active_feedback = (
+                                        f"{reviewer_feedback}\n\n"
+                                        f"Attempt {slop_attempt} improved slop score "
+                                        f"({initial_slop.score} -> {after_slop.score}), "
+                                        "but remaining static slop findings must still be resolved:\n"
+                                        f"{after_slop.format_summary()}"
+                                    )
+                            else:
+                                await asyncio.to_thread(_revert_to, current_best_sha)
+                                last_reason = (
+                                    "re-verification failed"
+                                    if not reverify_passed
+                                    else (
+                                        f"slop score did not decrease "
+                                        f"({current_best_slop.score} -> {after_slop.score})"
+                                    )
+                                )
+                                if slop_attempt < 2:
+                                    trace_note = f"\nFailure trace:\n{reverify_trace}" if reverify_trace else ""
+                                    active_feedback = (
+                                        f"{reviewer_feedback}\n\n"
+                                        f"RETRY MANDATORY CLEANUP (attempt 2/2): Previous cleanup "
+                                        f"was reverted because {last_reason}. Finish EVERY item "
+                                        f"completely and ensure all tests pass.{trace_note}"
+                                    )
+
+                        if any_accepted:
                             await _set_worker(
                                 run_id,
                                 f"slop-reviewer:{task_id}",
                                 status="accepted",
-                                before_score=before_slop.score,
-                                after_score=after_slop.score,
+                                before_score=initial_slop.score,
+                                after_score=current_best_slop.score,
                             )
                             await _event(
                                 run_id,
                                 "orchestrator_slop_cleaned",
                                 {
-                                    "before_score": before_slop.score,
-                                    "after_score": after_slop.score,
-                                    "before_metrics": before_slop.metrics,
-                                    "after_metrics": after_slop.metrics,
+                                    "before_score": initial_slop.score,
+                                    "after_score": current_best_slop.score,
+                                    "before_metrics": initial_slop.metrics,
+                                    "after_metrics": current_best_slop.metrics,
                                 },
                                 task_id=task_id,
                             )
                         else:
-                            def _revert_worktree() -> None:
-                                subprocess.run(
-                                    ["git", "reset", "--hard", pre_cleanup_sha],
-                                    cwd=str(wt_dir),
-                                    capture_output=True,
-                                    check=False,
-                                )
-                                subprocess.run(
-                                    ["git", "clean", "-fd"],
-                                    cwd=str(wt_dir),
-                                    capture_output=True,
-                                    check=False,
-                                )
-
-                            await asyncio.to_thread(_revert_worktree)
-                            reason = (
-                                "re-verification failed"
-                                if not reverify_passed
-                                else f"slop score did not decrease ({before_slop.score} -> {after_slop.score})"
-                            )
                             await _set_worker(
                                 run_id,
                                 f"slop-reviewer:{task_id}",
                                 status="reverted",
-                                before_score=before_slop.score,
-                                after_score=after_slop.score,
+                                before_score=initial_slop.score,
+                                after_score=current_best_slop.score,
                             )
                             await _event(
                                 run_id,
                                 "orchestrator_slop_reverted",
                                 {
-                                    "reason": reason,
-                                    "before_score": before_slop.score,
-                                    "after_score": after_slop.score,
+                                    "reason": last_reason or "cleanup did not improve slop",
+                                    "before_score": initial_slop.score,
+                                    "after_score": current_best_slop.score,
                                 },
                                 task_id=task_id,
                             )

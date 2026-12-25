@@ -295,18 +295,18 @@ def build_slop_cleanup_prompt(
     allowed_files: list[str],
     reviewer_feedback: str,
 ) -> str:
-    """Prompt for Exec's single bounded post-green refactoring pass from the Slop Reviewer."""
+    """Prompt for Exec's mandatory post-green refactoring pass from the Slop Reviewer."""
     return (
-        f"Post-green Slop Cleanup Pass for task `{task_id}` of run `{run_id}`.\n\n"
-        "Your implementation already passed Docker DoD + holdouts. Apply the read-only Slop "
-        "Reviewer's refactoring suggestions below inside your isolated worktree without changing "
-        "any public signatures, edge-case behavior, or error types:\n\n"
+        f"MANDATORY Post-green Slop Cleanup Pass for task `{task_id}` of run `{run_id}`.\n\n"
+        "Your implementation passed Docker DoD + holdouts, but the Slop Gate REQUIRES you to "
+        "resolve the refactoring checklist below inside your isolated worktree before merge, "
+        "without changing any public signatures, edge-case behavior, or error types:\n\n"
         f"Worktree: `{worktree_path}` (allowed_files={allowed_files})\n\n"
         f"Slop Reviewer checklist:\n{reviewer_feedback.strip()}\n\n"
         "Rules:\n"
-        "- Complete the refactoring fully in this pass and verify imports/tests pass before "
-        "replying — NEVER stop halfway through a partial refactor (incomplete refactors fail "
-        "re-verification and are rolled back automatically).\n"
+        "- This cleanup is REQUIRED, not optional. Complete EVERY item in the checklist and "
+        "verify imports/unit tests pass before replying — NEVER stop halfway through a partial "
+        "refactor.\n"
         "- Edit ONLY within `allowed_files` inside the worktree.\n"
         "- Do NOT call `machina_verify_task` or `machina_merge_task` — Machina will automatically "
         "re-verify in Docker and keep this cleanup only if all tests stay green and slop drops.\n"

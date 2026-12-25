@@ -50,7 +50,7 @@ def test_settings_parse_url_with_defaults() -> None:
     assert defaults.user == "machina"
     assert defaults.password == "machina"
     assert defaults.database == "machina"
-    assert defaults.port == 5432
+    assert defaults.port == 5439
 
 
 def test_run_command_exact_argv() -> None:

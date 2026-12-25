@@ -396,6 +396,14 @@ def probe_setup_checks(
 
     db_url = get_database_url()
     pg_ok = probe_postgres_ready(db_url, force_refresh=True)
+    if pg_ok:
+        try:
+            import psycopg
+
+            with psycopg.connect(db_url, connect_timeout=2) as conn:
+                conn.execute("SELECT 1")
+        except Exception:  # noqa: BLE001
+            pg_ok = False
     pg_res = StepResult(
         "PostgreSQL",
         pg_ok,

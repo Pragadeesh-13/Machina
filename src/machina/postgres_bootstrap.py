@@ -13,7 +13,7 @@ from machina.db.store import get_database_url
 DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
 DEFAULT_POSTGRES_CONTAINER = "machina-postgres"
 DEFAULT_POSTGRES_VOLUME = "machina_pgdata"
-DEFAULT_POSTGRES_PORT = 5432
+DEFAULT_POSTGRES_PORT = 5439
 
 _RunFn = Callable[..., subprocess.CompletedProcess[str]]
 

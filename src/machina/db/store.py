@@ -28,12 +28,19 @@ from machina.models import (
     TaskStatus,
 )
 
-DEFAULT_DATABASE_URL = "postgresql://machina:machina@localhost:5432/machina"
+DEFAULT_POSTGRES_PORT = 5439
+DEFAULT_DATABASE_URL = f"postgresql://machina:machina@localhost:{DEFAULT_POSTGRES_PORT}/machina"
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
 def get_database_url() -> str:
-    return os.environ.get("MACHINA_DATABASE_URL", DEFAULT_DATABASE_URL)
+    env_url = os.environ.get("MACHINA_DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    env_port = os.environ.get("MACHINA_PG_PORT", "").strip()
+    if env_port.isdigit():
+        return f"postgresql://machina:machina@localhost:{env_port}/machina"
+    return DEFAULT_DATABASE_URL
 
 
 class MachinaStore:

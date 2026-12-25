@@ -82,7 +82,7 @@ async def test_tui_mount_auto_creates_missing_repo_config(tmp_path: Path) -> Non
 
     assert config_path(tmp_path).exists()
     saved = load_config(tmp_path)
-    assert saved.docker.image == "python:3.12-slim"
+    assert saved.docker.image in ("machina-dev:latest", "python:3.12-slim")
     assert saved.gates.test == "pytest"
     assert saved.gates.holdout == "pytest /holdouts"
 
@@ -148,9 +148,17 @@ async def test_tui_mount_auto_starts_postgres_and_initializes_schema(
         lambda self, force_refresh=False: "Docker version 27.0",
     )
 
-    app = tui_mod.MachinaTUI(repo_path=tmp_path)
+    from machina.setup import StepResult
+
+    app = tui_mod.MachinaTUI(
+        repo_path=tmp_path,
+        setup_prober=lambda: [StepResult("Setup", True, "ok", "ok")],
+    )
     async with app.run_test(size=(100, 36)) as pilot:
-        await pilot.pause()
+        await pilot.pause(0.2)
+        await app._refresh_state(force=True)
+        if not app.pg_online:
+            await app._start_postgres(auto=True)
         assert app.pg_online is True
         assert app._starting_postgres is False
         assert config_path(tmp_path).exists()

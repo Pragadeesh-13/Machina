@@ -868,11 +868,17 @@ class MachinaEngine:
             wm = WorktreeManager(repo_path)
             wt_path = Path(task.worktree_path)
 
-            wm.commit_all(wt_path, f"machina({run_id}): complete task {task_id}")
+            await asyncio.to_thread(
+                wm.commit_all, wt_path, f"machina({run_id}): complete task {task_id}"
+            )
             await self.store.update_run_status(run_id, RunStatus.INTEGRATING)
             await self.update_task_status(run_id, task_id, "Merging into integration branch…")
-            merged_sha = wm.merge_task_branch(
-                run_id, task_id, task.branch_name, run.integration_branch
+            merged_sha = await asyncio.to_thread(
+                wm.merge_task_branch,
+                run_id,
+                task_id,
+                task.branch_name,
+                run.integration_branch,
             )
 
             if run_integration_check:
@@ -889,11 +895,15 @@ class MachinaEngine:
                     if all_task_ids_now and all_task_ids_now.issubset(merged_or_current)
                     else merged_or_current
                 )
-                int_branch, int_wt = wm.create_worktree(
-                    run_id, f"_int_{task_id}", run.integration_branch
+                int_branch, int_wt = await asyncio.to_thread(
+                    wm.create_worktree,
+                    run_id,
+                    f"_int_{task_id}",
+                    run.integration_branch,
                 )
                 try:
-                    gate = evaluate_dod(
+                    gate = await asyncio.to_thread(
+                        evaluate_dod,
                         run_id=run_id,
                         repo_path=repo_path,
                         profile=run.profile,
@@ -913,12 +923,16 @@ class MachinaEngine:
                             f"Integration check failed after merging {task_id}:\n{gate.sanitized_trace}"
                         )
                 finally:
-                    wm.remove_worktree(int_wt, branch_name=int_branch, delete_branch=True)
+                    await asyncio.to_thread(
+                        wm.remove_worktree, int_wt, branch_name=int_branch, delete_branch=True
+                    )
 
             latest_before_finish = await self.store.get_run(run_id)
             self._ensure_run_not_aborted(latest_before_finish, run_id)
 
-            wm.remove_worktree(wt_path, branch_name=task.branch_name, delete_branch=True)
+            await asyncio.to_thread(
+                wm.remove_worktree, wt_path, branch_name=task.branch_name, delete_branch=True
+            )
             await self.store.update_task(
                 run_id,
                 task_id,

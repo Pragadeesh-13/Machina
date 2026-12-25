@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,9 @@ def build_task_graph(
         integration_branch = state["integration_branch"]
 
         wm = WorktreeManager(repo_path)
-        branch_name, wt_path = wm.create_worktree(run_id, task_id, integration_branch)
+        branch_name, wt_path = await asyncio.to_thread(
+            wm.create_worktree, run_id, task_id, integration_branch
+        )
         await store.update_task(
             run_id,
             task_id,
@@ -111,7 +114,8 @@ def build_task_graph(
         assert run is not None and task is not None
 
         attempts = state.get("attempts", 0) + 1
-        gate = evaluate_dod(
+        gate = await asyncio.to_thread(
+            evaluate_dod,
             run_id=run_id,
             repo_path=repo_path,
             profile=RunProfile(state["profile"]),

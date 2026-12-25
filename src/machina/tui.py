@@ -1096,6 +1096,7 @@ class MachinaTUI(App[None]):
         self._orchestrator_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pr_details_cache: dict[str, tuple[float, dict[str, Any] | None, str]] = {}
         self._refresh_lock = asyncio.Lock()
+        self._store_lock = asyncio.Lock()
         self._revealed_turns: dict[str, int] = {}
         self.runs: list[RunRecord] = []
         self.active_run_id: str | None = None
@@ -1528,22 +1529,14 @@ class MachinaTUI(App[None]):
                 self._enter_setup_gate(checks)
                 return
         elif self._injected_store is None:
-            from machina.setup import probe_setup_checks
-
-            checks = await asyncio.to_thread(probe_setup_checks)
-            if not (checks and all(c.ok for c in checks)):
-                self._enter_setup_gate(checks)
-                self.set_interval(1.0, self._poll_live)
-                self.set_interval(0.30, self._tick_shimmer)
-                self.set_interval(0.55, self._advance_turn_reveal)
-                return
-        await self._refresh_state()
-        if self._injected_store is None:
-            if not self.pg_online:
-                await self._start_postgres(auto=True)
+            # Render the initial frame immediately (no black screen), then run
+            # startup probes / Setup Gate / Postgres bootstrap asynchronously.
             self.set_interval(1.0, self._poll_live)
             self.set_interval(0.30, self._tick_shimmer)
             self.set_interval(0.55, self._advance_turn_reveal)
+            self.run_worker(self._bootstrap_on_mount(), exclusive=False)
+        else:
+            await self._refresh_state()
         if os.environ.get("TERM_PROGRAM") == "t3code":
             self._reassert_t3_terminal_mouse_mode()
         else:
@@ -1551,6 +1544,18 @@ class MachinaTUI(App[None]):
             # and disable blink; Input renders its own software cursor.
             with contextlib.suppress(Exception):
                 self._driver.write("\x1b[?25l\x1b[?12l")
+
+    async def _bootstrap_on_mount(self) -> None:
+        """Non-blocking startup probe so the first TUI frame paints immediately."""
+        from machina.setup import probe_setup_checks
+
+        checks = await asyncio.to_thread(probe_setup_checks)
+        if not (checks and all(c.ok for c in checks)):
+            self._enter_setup_gate(checks)
+            return
+        await self._refresh_state()
+        if not self.pg_online:
+            await self._start_postgres(auto=True)
 
     def _reassert_t3_terminal_mouse_mode(self) -> None:
         """Keep Textual's SGR cell mouse-tracking active in T3 Code's terminal.
@@ -3477,20 +3482,28 @@ class MachinaTUI(App[None]):
     async def _with_store(self, fn: Any) -> Any:
         if self._injected_store is not None:
             return await fn(self._injected_store)
-        if self._managed_store is None:
-            managed = MachinaStore()
+        for attempt in range(2):
+            async with self._store_lock:
+                if self._managed_store is None:
+                    managed = MachinaStore()
+                    try:
+                        await managed.open()
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            await managed.close()
+                        raise
+                    self._managed_store = managed
+                store = self._managed_store
             try:
-                await managed.open()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await managed.close()
+                return await fn(store)
+            except Exception as exc:
+                async with self._store_lock:
+                    if self._managed_store is store:
+                        await self._close_managed_store()
+                if attempt == 0 and "is closed" in str(exc).lower():
+                    continue
                 raise
-            self._managed_store = managed
-        try:
-            return await fn(self._managed_store)
-        except Exception:
-            await self._close_managed_store()
-            raise
+        raise RuntimeError("PostgreSQL connection pool unavailable")
 
     def _is_verifying_now(self) -> bool:
         """Return True if any in-progress task is actively running quality/DoD verification."""
@@ -8797,6 +8810,21 @@ class MachinaTUI(App[None]):
             and (self._injected_planner is not None or os.environ.get("MACHINA_LLM_BASE_URL"))
         ):
             await self._start_llm_run(profile, intent)
+            return
+
+        if self._injected_store is None and not self.pg_online:
+            with contextlib.suppress(Exception):
+                inp = self.query_one("#prompt-input", Input)
+                inp.value = intent
+                inp.cursor_position = len(intent)
+            self._show(
+                Text(
+                    "⏳ PostgreSQL is still starting — wait a few seconds until "
+                    "'Postgres online' appears in the sidebar, then press Enter.",
+                    style="#fbbf24",
+                ),
+                ttl=8.0,
+            )
             return
 
         self._show("")

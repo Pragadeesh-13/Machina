@@ -490,12 +490,36 @@ def build_sprint_graph(
                 }
             )
             approved = True
+            feedback = ""
+            action = ""
             if isinstance(decision, dict):
-                approved = bool(decision.get("approved", True))
+                action = str(decision.get("action") or "").strip().lower()
+                feedback = str(decision.get("feedback") or decision.get("changes") or "").strip()
+                approved = bool(decision.get("approved", action != "revise"))
             elif isinstance(decision, bool):
                 approved = decision
             elif isinstance(decision, str):
-                approved = decision.strip().lower() not in ("reject", "abort", "false", "no")
+                low = decision.strip().lower()
+                if low.startswith("revise:"):
+                    approved = False
+                    action = "revise"
+                    feedback = decision.split(":", 1)[1].strip()
+                else:
+                    approved = low not in ("reject", "abort", "false", "no")
+            if not approved and (action == "revise" or feedback):
+                base_intent = str(state.get("intent") or "").strip()
+                revised_intent = (
+                    f"{base_intent}\n\nRequested plan changes:\n{feedback}"
+                    if base_intent and feedback
+                    else (feedback or base_intent)
+                )
+                await store.update_run_status(run_id, RunStatus.PLANNING)
+                await _event(
+                    run_id,
+                    "orchestrator_plan_revision_requested",
+                    {"feedback": feedback[:500]},
+                )
+                return {"intent": revised_intent, "plan_status": "revise"}
             if not approved:
                 await store.update_run_status(run_id, RunStatus.ABORTED)
                 await _event(run_id, "orchestrator_plan_rejected", {})
@@ -512,7 +536,7 @@ def build_sprint_graph(
                 "orchestrator_plan_approved",
                 {"ready_tasks": result.get("ready_tasks", []), "status": result.get("status")},
             )
-        return {}
+        return {"plan_status": "approved"}
 
     async def start_sprint_node(state: SprintGraphState) -> SprintGraphState:
         if state.get("status") in ("failed", "aborted"):
@@ -1798,9 +1822,24 @@ def build_sprint_graph(
     builder.add_node("finalize_run", finalize_run_node)
     builder.add_node("fail_run", fail_run_node)
 
+    def route_after_approve(state: SprintGraphState) -> str:
+        if state.get("status") in ("failed", "aborted"):
+            return "fail_run"
+        if state.get("plan_status") == "revise":
+            return "prepare_plan"
+        return "start_sprint"
+
     builder.add_edge(START, "prepare_plan")
     builder.add_edge("prepare_plan", "approve_plan")
-    builder.add_edge("approve_plan", "start_sprint")
+    builder.add_conditional_edges(
+        "approve_plan",
+        route_after_approve,
+        {
+            "prepare_plan": "prepare_plan",
+            "start_sprint": "start_sprint",
+            "fail_run": "fail_run",
+        },
+    )
     builder.add_edge("start_sprint", "schedule_wave")
     builder.add_conditional_edges(
         "schedule_wave",

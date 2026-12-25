@@ -133,6 +133,7 @@ See [`docs/t3-langgraph-orchestration.md`](docs/t3-langgraph-orchestration.md) a
 flowchart TD
     Req["User Request (TUI or CLI)"] --> Plan["Planner T3 Thread\nStories + ACs + Tight Contract + Task DAG"]
     Plan --> Approve{"Human Approval Gate\n(LangGraph interrupt / Confirm)"}
+    Approve -->|Propose Changes| Plan
     Approve -->|Reject| Abort["Run Aborted"]
     Approve -->|Confirm| FanOut["Schedule DAG Wave\n(bounded by max_parallel)"]
     FanOut --> Tester["Tester T3 Thread\nWrite Hidden Holdouts (:ro)"]

@@ -1428,3 +1428,42 @@ async def test_fast_graph_runs_and_completes_deterministically(tmp_path: Path) -
     run = await store.get_run(run_id)
     assert run is not None and run.status == RunStatus.COMPLETED
     assert run.baseline_metrics["orchestrator_mode"] == "t3_langgraph_fast"
+
+
+@pytest.mark.asyncio
+async def test_plan_approval_propose_changes_loops_back_to_planner(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    cp = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=cp, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run_id = "run-plan-revise-loop"
+    rt = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_id)
+
+    first = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add multiply and square helpers",
+        auto_approve=False,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert first["interrupted"] is True
+    assert sum(1 for d in rt.dispatches if d["title"].startswith("[plan:")) == 1
+
+    revised = await resume_t3_sprint(
+        engine,
+        run_id,
+        {"action": "revise", "feedback": "Also handle negative numbers explicitly"},
+        runtime=rt,
+    )
+    assert revised["interrupted"] is True
+    plan_dispatches = [d for d in rt.dispatches if d["title"].startswith("[plan:")]
+    assert len(plan_dispatches) == 2
+    assert "Also handle negative numbers explicitly" in plan_dispatches[1]["prompt"]
+
+    final = await resume_t3_sprint(engine, run_id, {"approved": True}, runtime=rt)
+    assert final["status"] == "completed"
+    assert sorted(final["merged_tasks"]) == ["T1", "T2"]

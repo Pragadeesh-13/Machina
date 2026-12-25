@@ -63,7 +63,7 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
 )
-from machina.postgres_bootstrap import find_compose_dir, start_postgres_service
+from machina.postgres_bootstrap import start_postgres_service
 from machina.repo_setup import ensure_repo_config, ensure_t3_selection
 from machina.sandbox.docker_runner import (
     DockerRunner,
@@ -1035,17 +1035,6 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
-    #prompt-attach {
-        width: 2;
-        height: 1;
-        color: #a1a1aa;
-        content-align: left middle;
-    }
-
-    #prompt-attach:hover {
-        color: #c4b5fd;
-    }
-
     #prompt-box:focus-within {
         border: round #8b5cf6;
     }
@@ -1242,105 +1231,123 @@ class MachinaTUI(App[None]):
         self._t3_exec_thread_id: str = ""
         self._demo_video_enabled: bool = False
 
-    def compose(self) -> ComposeResult:
-        with Vertical(id="main"):
-            with VerticalScroll(id="stream"):
-                with Horizontal(id="logo-row"):
-                    yield Static(_render_logo(), id="logo")
-                    with Horizontal(id="top-actions", classes="btn-group"):
-                        yield Static("◫ Open", id="top-sidebar-btn", classes="top-util-btn")
-                with Horizontal(id="tab-row"), Horizontal(id="tab-bar"):
-                    yield Static("Overview", id="tab-overview", classes="tab-item -active")
-                    yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
-                    yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
-                    yield Static("Events", id="tab-events", classes="tab-item")
-                    yield Static("Diff", id="tab-diff", classes="tab-item")
-                    yield Static("Report", id="tab-report", classes="tab-item")
-                    yield Static("PR", id="tab-pr", classes="tab-item")
-                yield Static("", id="live-board")
-                yield Static("", id="command-log")
-            with Horizontal(id="action-bar"):
-                yield Static("", id="action-label")
-                yield Static("Confirm", id="act-approve", classes="action-btn -approve")
-                yield Static("Reject", id="act-reject", classes="action-btn -danger")
-                yield Static(
-                    "Grant Retries", id="act-grant-retries", classes="action-btn -approve"
-                )
-                yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
-                yield Static("Abort", id="act-abort", classes="action-btn -danger")
-                yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
-                yield Static("Open PR", id="act-open-pr", classes="action-btn -neutral")
-                yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
-            with Vertical(id="handoff-box"):
-                yield Static("", id="handoff-title")
-                yield Static("", id="handoff-prompt", markup=False)
-                with Horizontal(id="handoff-models"):
-                    yield Static("Provider:", classes="ho-field-label")
-                    yield Input(
-                        value=os.environ.get("MACHINA_T3_PROVIDER", ""),
-                        placeholder="optional (project default)",
-                        id="ho-provider",
-                        classes="ho-input",
-                        select_on_focus=False,
-                    )
-                    yield Static("Model:", classes="ho-field-label")
-                    yield Input(
-                        value=os.environ.get("MACHINA_T3_MODEL", ""),
-                        placeholder="optional (project default)",
-                        id="ho-model",
-                        classes="ho-input",
-                        select_on_focus=False,
-                    )
-                with Horizontal(id="handoff-thread"):
-                    yield Static("Thread:", classes="ho-field-label")
-                    yield Input(
-                        value=os.environ.get("MACHINA_T3_EXEC_THREAD_ID", ""),
-                        placeholder="saved id, custom id, or 'new' for fresh thread",
-                        id="ho-thread",
-                        classes="ho-input",
-                        select_on_focus=False,
-                    )
-                with Horizontal(id="handoff-actions"):
-                    yield Static("Send to T3 Code", id="ho-send-t3", classes="action-btn -approve")
-                    yield Static("Copy", id="ho-copy", classes="action-btn -neutral")
-                    yield Static("Cancel", id="ho-cancel", classes="action-btn -danger")
-            with Vertical(id="slash-menu"):
-                for idx in range(8):
-                    yield Static("", id=f"slash-opt-{idx}", classes="slash-item")
-            with Vertical(id="actions-menu-box"):
-                yield Static("Quick Actions & Commands", id="actions-menu-header")
-                yield Static("  Refresh state", id="menu-act-refresh", classes="model-opt")
-                yield Static("  Toggle sidebar", id="menu-act-sidebar", classes="model-opt")
-                yield Static("  Clear output log", id="menu-act-clear", classes="model-opt")
-                yield Static("  Run status (/status)", id="menu-act-status", classes="model-opt")
-                yield Static(
-                    "  Environment check (/doctor)",
-                    id="menu-act-doctor",
-                    classes="model-opt",
-                )
-                yield Static("  Manage threads…", id="menu-act-threads", classes="model-opt")
-                yield Static("  Show help (/help)", id="menu-act-help", classes="model-opt")
-            with Horizontal(id="guided-bar"):
-                yield Static("What's on your mind:", id="guided-label")
-                with Horizontal(id="profile-group", classes="btn-group"):
-                    yield Static("Feature", id="prof-feature", classes="profile-chip")
-                    yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
-                    yield Static("Optimize", id="prof-optimize", classes="profile-chip")
-                yield Static("│", classes="bar-sep")
-                yield Static("⚡ Fast", id="fast-mode-btn", classes="profile-chip")
-                yield Static("", id="guided-hint")
-            with Horizontal(id="attachments-bar"):
-                pass
-            with VerticalScroll(id="prompt-preview"):
-                yield Static("", id="prompt-preview-text", markup=False)
-            with Horizontal(id="prompt-box"):
-                yield Static("+ ", id="prompt-attach")
-                yield Static("▶ ", id="prompt-send")
-                yield _PromptInput(
-                    placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
-                    id="prompt-input",
+    def _compose_stream_area(self) -> ComposeResult:
+        with VerticalScroll(id="stream"):
+            with Horizontal(id="logo-row"):
+                yield Static(_render_logo(), id="logo")
+                with Horizontal(id="top-actions", classes="btn-group"):
+                    yield Static("◫ Open", id="top-sidebar-btn", classes="top-util-btn")
+            with Horizontal(id="tab-row"), Horizontal(id="tab-bar"):
+                yield Static("Overview", id="tab-overview", classes="tab-item -active")
+                yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
+                yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
+                yield Static("Events", id="tab-events", classes="tab-item")
+                yield Static("Diff", id="tab-diff", classes="tab-item")
+                yield Static("Report", id="tab-report", classes="tab-item")
+                yield Static("PR", id="tab-pr", classes="tab-item")
+            yield Static("", id="live-board")
+            yield Static("", id="command-log")
+
+    def _compose_action_and_handoff_bars(self) -> ComposeResult:
+        with Horizontal(id="action-bar"):
+            yield Static("", id="action-label")
+            yield Static("Confirm", id="act-approve", classes="action-btn -approve")
+            yield Static("Reject", id="act-reject", classes="action-btn -danger")
+            yield Static(
+                "Grant Retries", id="act-grant-retries", classes="action-btn -approve"
+            )
+            yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
+            yield Static("Abort", id="act-abort", classes="action-btn -danger")
+            yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
+            yield Static("Open PR", id="act-open-pr", classes="action-btn -neutral")
+            yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
+        with Vertical(id="handoff-box"):
+            yield Static("", id="handoff-title")
+            yield Static("", id="handoff-prompt", markup=False)
+            with Horizontal(id="handoff-models"):
+                yield Static("Provider:", classes="ho-field-label")
+                yield Input(
+                    value=os.environ.get("MACHINA_T3_PROVIDER", ""),
+                    placeholder="optional (project default)",
+                    id="ho-provider",
+                    classes="ho-input",
                     select_on_focus=False,
                 )
+                yield Static("Model:", classes="ho-field-label")
+                yield Input(
+                    value=os.environ.get("MACHINA_T3_MODEL", ""),
+                    placeholder="optional (project default)",
+                    id="ho-model",
+                    classes="ho-input",
+                    select_on_focus=False,
+                )
+            with Horizontal(id="handoff-thread"):
+                yield Static("Thread:", classes="ho-field-label")
+                yield Input(
+                    value=os.environ.get("MACHINA_T3_EXEC_THREAD_ID", ""),
+                    placeholder="saved id, custom id, or 'new' for fresh thread",
+                    id="ho-thread",
+                    classes="ho-input",
+                    select_on_focus=False,
+                )
+            with Horizontal(id="handoff-actions"):
+                yield Static("Send to T3 Code", id="ho-send-t3", classes="action-btn -approve")
+                yield Static("Copy", id="ho-copy", classes="action-btn -neutral")
+                yield Static("Cancel", id="ho-cancel", classes="action-btn -danger")
+
+    def _compose_menus_and_prompt_area(self) -> ComposeResult:
+        with Vertical(id="slash-menu"):
+            for idx in range(8):
+                yield Static("", id=f"slash-opt-{idx}", classes="slash-item")
+        with Vertical(id="actions-menu-box"):
+            yield Static("Quick Actions & Commands", id="actions-menu-header")
+            yield Static("  Refresh state", id="menu-act-refresh", classes="model-opt")
+            yield Static("  Toggle sidebar", id="menu-act-sidebar", classes="model-opt")
+            yield Static("  Clear output log", id="menu-act-clear", classes="model-opt")
+            yield Static("  Run status (/status)", id="menu-act-status", classes="model-opt")
+            yield Static(
+                "  Environment check (/doctor)",
+                id="menu-act-doctor",
+                classes="model-opt",
+            )
+            yield Static("  Manage threads…", id="menu-act-threads", classes="model-opt")
+            yield Static("  Show help (/help)", id="menu-act-help", classes="model-opt")
+        with Horizontal(id="guided-bar"):
+            yield Static("What's on your mind:", id="guided-label")
+            with Horizontal(id="profile-group", classes="btn-group"):
+                yield Static("Feature", id="prof-feature", classes="profile-chip")
+                yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
+                yield Static("Optimize", id="prof-optimize", classes="profile-chip")
+            yield Static("│", classes="bar-sep")
+            yield Static("⚡ Fast", id="fast-mode-btn", classes="profile-chip")
+            yield Static("", id="guided-hint")
+        with Horizontal(id="attachments-bar"):
+            pass
+        with VerticalScroll(id="prompt-preview"):
+            yield Static("", id="prompt-preview-text", markup=False)
+        with Horizontal(id="prompt-box"):
+            yield Static("▶ ", id="prompt-send")
+            yield _PromptInput(
+                placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
+                id="prompt-input",
+                select_on_focus=False,
+            )
+
+    def _compose_picker_box(
+        self, box_id: str, header_id: str, title: str, opt_prefix: str, count: int
+    ) -> ComposeResult:
+        with Vertical(id=box_id):
+            yield Static(title, id=header_id)
+            with VerticalScroll(classes="picker-scroll"):
+                for idx in range(count):
+                    yield Static(
+                        "",
+                        id=f"{opt_prefix}-{idx}",
+                        classes="model-opt",
+                        markup=False,
+                    )
+
+    def _compose_sidebar(self) -> ComposeResult:
         with VerticalScroll(id="sidebar"):
             with Horizontal(id="sidebar-top-row"):
                 yield Static("+ New Run", id="sb-new-run-btn")
@@ -1349,38 +1356,29 @@ class MachinaTUI(App[None]):
             yield Static("AGENT", classes="sb-section-title")
             with Vertical(id="settings-group"):
                 yield Static("Provider: pick…", id="provider-picker-btn", classes="sb-chip")
-                with Vertical(id="provider-picker-box"):
-                    yield Static("Select provider", id="provider-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_PROVIDER_SLOTS):
-                            yield Static(
-                                "",
-                                id=f"provider-opt-{idx}",
-                                classes="model-opt",
-                                markup=False,
-                            )
+                yield from self._compose_picker_box(
+                    "provider-picker-box",
+                    "provider-picker-header",
+                    "Select provider",
+                    "provider-opt",
+                    _T3_PROVIDER_SLOTS,
+                )
                 yield Static("Model: pick…", id="model-picker-btn", classes="sb-chip")
-                with Vertical(id="model-picker-box"):
-                    yield Static("Select model", id="model-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_MODEL_SLOTS):
-                            yield Static(
-                                "",
-                                id=f"model-opt-{idx}",
-                                classes="model-opt",
-                                markup=False,
-                            )
+                yield from self._compose_picker_box(
+                    "model-picker-box",
+                    "model-picker-header",
+                    "Select model",
+                    "model-opt",
+                    _T3_MODEL_SLOTS,
+                )
                 yield Static("Think: —", id="thought-picker-btn", classes="sb-chip")
-                with Vertical(id="thought-picker-box"):
-                    yield Static("Thinking mode", id="thought-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_THOUGHT_SLOTS):
-                            yield Static(
-                                "",
-                                id=f"thought-opt-{idx}",
-                                classes="model-opt",
-                                markup=False,
-                            )
+                yield from self._compose_picker_box(
+                    "thought-picker-box",
+                    "thought-picker-header",
+                    "Thinking mode",
+                    "thought-opt",
+                    _T3_THOUGHT_SLOTS,
+                )
                 yield Static("Threads: new", id="threads-picker-btn", classes="sb-chip")
                 with Vertical(id="threads-picker-box"):
                     yield Static("Threads", id="threads-picker-header")
@@ -1417,6 +1415,13 @@ class MachinaTUI(App[None]):
                 "tab tabs · ^n run · ^b hide\n^l clear · ^c quit",
                 id="sidebar-keys",
             )
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="main"):
+            yield from self._compose_stream_area()
+            yield from self._compose_action_and_handoff_bars()
+            yield from self._compose_menus_and_prompt_area()
+        yield from self._compose_sidebar()
         with VerticalScroll(id="setup-gate"):
             yield Static("", id="setup-gate-body")
 
@@ -2874,244 +2879,230 @@ class MachinaTUI(App[None]):
         if self._click_hits_prompt(event):
             self._focus_prompt()
 
-    async def _run_contextual_action(self, widget_id: str) -> bool:
+    async def _handle_approve_action(self, active: RunRecord) -> bool:
+        if active.status != RunStatus.AWAITING_APPROVAL:
+            self._show(
+                Text(
+                    "Waiting for the Planning Agent to finish the plan before confirming…",
+                    style="#a1a1aa",
+                ),
+                ttl=3.0,
+            )
+            return True
+        await self._confirm_plan_via_langgraph(active)
+        return True
 
+    async def _run_contextual_action(self, widget_id: str) -> bool:
         active = self._active_run()
         if active is None:
             return False
         if widget_id == "act-approve":
-            if active.status != RunStatus.AWAITING_APPROVAL:
-                self._show(
-                    Text(
-                        "Waiting for the Planning Agent to finish the plan before confirming…",
-                        style="#a1a1aa",
-                    ),
-                    ttl=3.0,
-                )
-                return True
-            await self._confirm_plan_via_langgraph(active)
+            return await self._handle_approve_action(active)
+        action_handlers = {
+            "act-reject": self._reject_plan_via_langgraph,
+            "act-open-pr": self._open_pr_in_browser,
+            "act-mark-done": self._complete_fast_run,
+            "act-create-pr": self._create_pr_for_run,
+            "act-merge-pr": self._merge_pr_for_run,
+            "act-stop-clear": self._stop_and_clear_run,
+        }
+        handler = action_handlers.get(widget_id)
+        if handler is not None:
+            await handler(active)
             return True
-        if widget_id == "act-reject":
-            await self._reject_plan_via_langgraph(active)
-            return True
-        if widget_id == "act-open-pr":
-            await self._open_pr_in_browser(active)
-            return True
-        if widget_id == "act-mark-done":
-            await self._complete_fast_run(active)
-            return True
-        if widget_id == "act-create-pr":
-            await self._create_pr_for_run(active)
-            return True
-        if widget_id == "act-merge-pr":
-            await self._merge_pr_for_run(active)
-            return True
-        if widget_id == "act-stop-clear":
-            await self._stop_and_clear_run(active)
-            return True
-        if widget_id in ("act-grant-retries", "act-manual-fix", "act-abort"):
+        escalation_map = {
+            "act-grant-retries": "grant_retries",
+            "act-manual-fix": "manual_fix",
+            "act-abort": "abort",
+        }
+        escalation_action = escalation_map.get(widget_id)
+        if escalation_action is not None:
             _, task_id = self._action_context
             if not task_id:
                 return False
-            action_map = {
-                "act-grant-retries": "grant_retries",
-                "act-manual-fix": "manual_fix",
-                "act-abort": "abort",
-            }
             await self._resume_escalation_via_langgraph(
-                active, task_id, action=action_map[widget_id]
+                active, task_id, action=escalation_action
             )
+            return True
+        return False
+
+    @staticmethod
+    def _parse_indexed_widget_id(wid: str, prefix: str) -> int | None:
+        try:
+            return int(wid.removeprefix(prefix))
+        except ValueError:
+            return None
+
+    def _close_actions_menu(self) -> None:
+        self.query_one("#actions-menu-box", Vertical).display = False
+
+    async def _handle_menu_action_click(self, wid: str) -> bool:
+        if not wid.startswith("menu-act-"):
+            return False
+        self._close_actions_menu()
+        if wid == "menu-act-refresh":
+            await self._refresh_state(force=True)
+        elif wid == "menu-act-sidebar":
+            self.action_toggle_sidebar()
+        elif wid == "menu-act-clear":
+            self.action_clear_log()
+        elif wid == "menu-act-threads":
+            self._toggle_threads_picker()
+        else:
+            slash_map = {
+                "menu-act-status": "/status",
+                "menu-act-doctor": "/doctor",
+                "menu-act-help": "/help",
+            }
+            cmd = slash_map.get(wid)
+            if cmd is not None:
+                await self._handle_slash_command(cmd)
+        return True
+
+    def _handle_threads_picker_click(self, wid: str) -> bool:
+        if wid == "tp-plan-save":
+            val = self.query_one("#tp-plan-input", Input).value.strip()
+            self._apply_t3_thread("plan", val or None)
+            return True
+        if wid == "tp-plan-new":
+            self._apply_t3_thread("plan", None)
+            return True
+        if wid == "tp-exec-save":
+            val = self.query_one("#tp-exec-input", Input).value.strip()
+            self._apply_t3_thread("exec", val or None)
+            return True
+        if wid == "tp-exec-new":
+            self._apply_t3_thread("exec", None)
+            return True
+        if wid == "tp-clear-both":
+            self._persist_t3_thread("plan", None)
+            self._persist_t3_thread("exec", None)
+            self._show(
+                Text(
+                    "✓ Cleared saved plan and exec threads — next runs start fresh.",
+                    style="#a6e3a1",
+                )
+            )
+            return True
+        if wid == "tp-close":
+            self.query_one("#threads-picker-box", Vertical).display = False
+            return True
+        return wid in ("tp-plan-input", "tp-exec-input")
+
+    async def _handle_att_chip_click(self, idx: int) -> None:
+        if 0 <= idx < len(self._attached_images):
+            removed = self._attached_images[idx]
+            self._attached_images = remove_attachment(self._attached_images, str(idx + 1))
+            await self._refresh_attachments_bar()
+            self._show(Text(f"Detached {removed.name}", style="#a1a1aa"))
+        self._focus_prompt()
+
+    async def _handle_slash_opt_click(self, idx: int) -> None:
+        if not (0 <= idx < len(self._slash_matches)):
+            return
+        cmd, _, needs_args = self._slash_matches[idx]
+        prompt = self.query_one("#prompt-input", Input)
+        self._hide_slash_menu()
+        if needs_args:
+            prompt.value = f"{cmd} "
+            prompt.cursor_position = len(prompt.value)
+        else:
+            prompt.value = ""
+            await self._handle_slash_command(cmd)
+        self._focus_prompt()
+
+    async def _handle_prompt_send_click(self) -> None:
+        active = self._active_run()
+        if (
+            active is not None
+            and not self._new_run_page
+            and not self._is_completed_run(active)
+            and self.query_one("#prompt-send", Static).has_class("-stop")
+        ):
+            await self._stop_turn_only(active)
+        else:
+            await self.query_one("#prompt-input", Input).action_submit()
+        self._focus_prompt()
+
+    async def _handle_indexed_click(self, wid: str) -> bool:
+        if wid.startswith("att-chip-"):
+            idx = self._parse_indexed_widget_id(wid, "att-chip-")
+            if idx is not None:
+                await self._handle_att_chip_click(idx)
+            return True
+        if wid.startswith("slash-opt-"):
+            idx = self._parse_indexed_widget_id(wid, "slash-opt-")
+            if idx is not None:
+                await self._handle_slash_opt_click(idx)
+            return True
+        if wid.startswith("thought-opt-"):
+            idx = self._parse_indexed_widget_id(wid, "thought-opt-")
+            if idx is not None and 0 <= idx < len(self._t3_thought_values):
+                self._apply_t3_thought_level(self._t3_thought_values[idx])
+            return True
+        if wid.startswith("provider-opt-"):
+            idx = self._parse_indexed_widget_id(wid, "provider-opt-")
+            if idx is not None and 0 <= idx < len(self._t3_catalog):
+                self._apply_t3_provider(self._t3_catalog[idx].instance_id)
+            return True
+        if wid.startswith("model-opt-"):
+            idx = self._parse_indexed_widget_id(wid, "model-opt-")
+            if idx is not None and 0 <= idx < len(self._visible_model_options):
+                prov, model = self._visible_model_options[idx]
+                self._apply_t3_model(prov.instance_id, model.slug)
             return True
         return False
 
     async def on_click(self, event: events.Click) -> None:
         """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
         wid = event.widget.id if event.widget is not None else None
-        if wid == "prompt-attach":
-            prompt = self.query_one("#prompt-input", Input)
-            if not prompt.value.strip():
-                prompt.value = "/attach "
-                prompt.cursor_position = len(prompt.value)
-            else:
-                self._show(
-                    Text(
-                        "Draft preserved — run /attach <path> or clear the prompt to attach an image.",
-                        style="#a1a1aa",
-                    )
-                )
-            self._focus_prompt()
-            return
-        if wid is not None and wid.startswith("att-chip-"):
-            try:
-                idx = int(wid.removeprefix("att-chip-"))
-            except ValueError:
+        if wid is not None:
+            if await self._handle_indexed_click(wid):
                 return
-            if 0 <= idx < len(self._attached_images):
-                removed = self._attached_images[idx]
-                self._attached_images = remove_attachment(self._attached_images, str(idx + 1))
-                await self._refresh_attachments_bar()
-                self._show(Text(f"Detached {removed.name}", style="#a1a1aa"))
-            self._focus_prompt()
-            return
-        if wid == "prompt-send":
-            active = self._active_run()
-            if (
-                active is not None
-                and not self._new_run_page
-                and not self._is_completed_run(active)
-                and self.query_one("#prompt-send", Static).has_class("-stop")
-            ):
-                await self._stop_turn_only(active)
+            if wid == "prompt-send":
+                await self._handle_prompt_send_click()
+                return
+            if await self._handle_menu_action_click(wid):
+                return
+            if self._handle_threads_picker_click(wid):
+                return
+            sync_dispatch = {
+                "sb-new-run-btn": self._open_new_run_page,
+                "top-sidebar-btn": self.action_toggle_sidebar,
+                "sb-hide-btn": self.action_toggle_sidebar,
+                "top-menu-btn": self._toggle_actions_menu,
+                "actions-menu-btn": self._toggle_actions_menu,
+                "provider-picker-btn": self._toggle_provider_picker,
+                "model-picker-btn": self._toggle_model_picker,
+                "thought-picker-btn": self._toggle_thought_picker,
+                "demo-video-btn": self._toggle_demo_video,
+                "threads-picker-btn": self._toggle_threads_picker,
+            }
+            sync_fn = sync_dispatch.get(wid)
+            if sync_fn is not None:
+                sync_fn()
+                return
+            if wid == "top-refresh-btn":
+                await self._refresh_state(force=True)
+                return
+            if wid == "fast-mode-btn":
+                self._toggle_fast_mode()
                 self._focus_prompt()
                 return
-            prompt = self.query_one("#prompt-input", Input)
-            await prompt.action_submit()
-            self._focus_prompt()
-            return
-        if wid is not None and wid.startswith("slash-opt-"):
-            try:
-                idx = int(wid.removeprefix("slash-opt-"))
-            except ValueError:
+            if wid.startswith("prof-"):
+                try:
+                    prof = RunProfile(wid.removeprefix("prof-"))
+                except ValueError:
+                    return
+                self._set_guided_profile(prof)
                 return
-            if 0 <= idx < len(self._slash_matches):
-                cmd, _, needs_args = self._slash_matches[idx]
-                prompt = self.query_one("#prompt-input", Input)
-                self._hide_slash_menu()
-                if needs_args:
-                    prompt.value = f"{cmd} "
-                    prompt.cursor_position = len(prompt.value)
-                    self._focus_prompt()
-                else:
-                    prompt.value = ""
-                    await self._handle_slash_command(cmd)
-                    self._focus_prompt()
-            return
-        if wid == "top-refresh-btn":
-            await self._refresh_state(force=True)
-            return
-        if wid == "sb-new-run-btn":
-            self._open_new_run_page()
-            return
-        if wid in ("top-sidebar-btn", "sb-hide-btn"):
-            self.action_toggle_sidebar()
-            return
-        if wid in ("top-menu-btn", "actions-menu-btn"):
-            self._toggle_actions_menu()
-            return
-        if wid == "menu-act-refresh":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._refresh_state(force=True)
-            return
-        if wid == "menu-act-sidebar":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            self.action_toggle_sidebar()
-            return
-        if wid == "menu-act-clear":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            self.action_clear_log()
-            return
-        if wid == "menu-act-status":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._handle_slash_command("/status")
-            return
-        if wid == "menu-act-doctor":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._handle_slash_command("/doctor")
-            return
-        if wid == "menu-act-threads":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            self._toggle_threads_picker()
-            return
-        if wid == "menu-act-help":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._handle_slash_command("/help")
-            return
-        if wid == "provider-picker-btn":
-            self._toggle_provider_picker()
-            return
-        if wid == "model-picker-btn":
-            self._toggle_model_picker()
-            return
-        if wid == "thought-picker-btn":
-            self._toggle_thought_picker()
-            return
-        if wid is not None and wid.startswith("thought-opt-"):
-            try:
-                idx = int(wid.removeprefix("thought-opt-"))
-            except ValueError:
+            if wid.startswith("ho-"):
+                if wid not in ("ho-provider", "ho-model", "ho-thread"):
+                    await self._handle_handoff_action(wid)
                 return
-            if 0 <= idx < len(self._t3_thought_values):
-                self._apply_t3_thought_level(self._t3_thought_values[idx])
-            return
-        if wid == "demo-video-btn":
-            self._toggle_demo_video()
-            return
-        if wid == "threads-picker-btn":
-            self._toggle_threads_picker()
-            return
-        if wid == "tp-plan-save":
-            val = self.query_one("#tp-plan-input", Input).value.strip()
-            self._apply_t3_thread("plan", val or None)
-            return
-        if wid == "tp-plan-new":
-            self._apply_t3_thread("plan", None)
-            return
-        if wid == "tp-exec-save":
-            val = self.query_one("#tp-exec-input", Input).value.strip()
-            self._apply_t3_thread("exec", val or None)
-            return
-        if wid == "tp-exec-new":
-            self._apply_t3_thread("exec", None)
-            return
-        if wid == "tp-clear-both":
-            self._persist_t3_thread("plan", None)
-            self._persist_t3_thread("exec", None)
-            self._show(
-                Text("✓ Cleared saved plan and exec threads — next runs start fresh.", style="#a6e3a1")
-            )
-            return
-        if wid == "tp-close":
-            self.query_one("#threads-picker-box", Vertical).display = False
-            return
-        if wid in ("tp-plan-input", "tp-exec-input"):
-            return
-        if wid is not None and wid.startswith("provider-opt-"):
-            try:
-                idx = int(wid.removeprefix("provider-opt-"))
-            except ValueError:
+            if wid.startswith("act-"):
+                await self._run_contextual_action(wid)
                 return
-            if 0 <= idx < len(self._t3_catalog):
-                self._apply_t3_provider(self._t3_catalog[idx].instance_id)
-            return
-        if wid is not None and wid.startswith("model-opt-"):
-            try:
-                idx = int(wid.removeprefix("model-opt-"))
-            except ValueError:
-                return
-            if 0 <= idx < len(self._visible_model_options):
-                prov, model = self._visible_model_options[idx]
-                self._apply_t3_model(prov.instance_id, model.slug)
-            return
-        if wid == "fast-mode-btn":
-            self._toggle_fast_mode()
-            self._focus_prompt()
-            return
-        if wid is not None and wid.startswith("prof-"):
-            raw_prof = wid.removeprefix("prof-")
-            try:
-                prof = RunProfile(raw_prof)
-            except ValueError:
-                return
-            self._set_guided_profile(prof)
-            return
-        if wid is not None and wid.startswith("ho-"):
-            if wid in ("ho-provider", "ho-model", "ho-thread"):
-                return
-            await self._handle_handoff_action(wid)
-            return
-        if wid is not None and wid.startswith("act-"):
-            await self._run_contextual_action(wid)
-            return
         if self._click_hits_prompt(event):
             self._focus_prompt()
 
@@ -3259,8 +3250,38 @@ class MachinaTUI(App[None]):
         line_idx = int(event.screen_y) - sidebar_content.region.y
         return line_idx == self._sidebar_start_pg_line
 
-    def _find_compose_dir(self) -> Path | None:
-        return find_compose_dir(self.repo_path)
+    async def _ensure_postgres_container(self, db_url: str, *, auto: bool) -> bool:
+        if not self.docker_version:
+            if not auto:
+                self._show(
+                    Text(
+                        "Docker is offline. Start Docker Desktop first, then click Start Postgres.",
+                        style="#f38ba8",
+                    )
+                )
+            return False
+        self._show(Text("Starting Postgres via Docker…", style="#a1a1aa"))
+        try:
+            await asyncio.to_thread(
+                start_postgres_service, self.repo_path, database_url=db_url
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self._show(Text(f"Failed to start Postgres: {exc}", style="#f38ba8"))
+            return False
+
+        for _ in range(30):
+            if await asyncio.to_thread(
+                probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
+            ):
+                return True
+            await asyncio.sleep(0.5)
+        self._show(
+            Text(
+                "Postgres container started, but port is not accepting connections yet.",
+                style="#f9e2af",
+            )
+        )
+        return False
 
     async def _start_postgres(self, *, auto: bool = False) -> None:
         if self._starting_postgres:
@@ -3277,41 +3298,8 @@ class MachinaTUI(App[None]):
             reachable = await asyncio.to_thread(
                 probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
             )
-            if not reachable:
-                if not self.docker_version:
-                    if not auto:
-                        self._show(
-                            Text(
-                                "Docker is offline. Start Docker Desktop first, then click Start Postgres.",
-                                style="#f38ba8",
-                            )
-                        )
-                    return
-                self._show(Text("Starting Postgres via Docker…", style="#a1a1aa"))
-                try:
-                    await asyncio.to_thread(
-                        start_postgres_service, self.repo_path, database_url=db_url
-                    )
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    self._show(Text(f"Failed to start Postgres: {exc}", style="#f38ba8"))
-                    return
-
-                ready = False
-                for _ in range(30):
-                    if await asyncio.to_thread(
-                        probe_postgres_ready, db_url, force_refresh=True, timeout=0.5
-                    ):
-                        ready = True
-                        break
-                    await asyncio.sleep(0.5)
-                if not ready:
-                    self._show(
-                        Text(
-                            "Postgres container started, but port is not accepting connections yet.",
-                            style="#f9e2af",
-                        )
-                    )
-                    return
+            if not reachable and not await self._ensure_postgres_container(db_url, auto=auto):
+                return
 
             async with MachinaStore() as store:
                 await store.setup()
@@ -3738,10 +3726,7 @@ class MachinaTUI(App[None]):
             return round(clamped)
         # Never go backwards while a run is actively progressing
         goal = max(prev, min(99.0, clamped))
-        if goal - prev <= 0.2:
-            nxt = goal
-        else:
-            nxt = min(goal, prev + max(0.4, (goal - prev) * 0.25))
+        nxt = goal if goal - prev <= 0.2 else min(goal, prev + max(0.4, (goal - prev) * 0.25))
         self._display_pct[rid] = nxt
         return min(99, max(0, round(nxt)))
 

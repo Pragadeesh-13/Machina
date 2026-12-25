@@ -51,32 +51,28 @@ Real Machina TUI footage from `run-b5173651` (`slugify_title` feature, 2026-12-2
 
 *T2 verification/merge, completed overview, tab tour, and final summary · 10× speed, 15s.*
 
-## Benchmarks: Without Machina vs With Machina
+## Benchmarks: AI Slop Analytics — Without Machina vs With Machina
 
-Fresh **2026-12-25** runs on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) · **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`medium`) · Docker-only gates:
+Fresh **2026-12-25** large-feature benchmark: **3-subsystem Greeting Campaign Engine** (`template_engine.py` + `audience.py` + `campaign.py`, **1,000+ LOC**, 2-wave DAG `T1 ∥ T2 → T3`) on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) · **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`medium`), measured with **GitClear**, **SlopCodeBench**, **SonarQube**, and **`timefli.es` SLOP** metrics:
 
 <details open>
-<summary><strong>Benchmark charts (actual run percentages)</strong></summary>
+<summary><strong>AI Slop &amp; Quality Charts (1,000+ LOC feature · actual run percentages)</strong></summary>
 
-![Contract and holdout correctness](docs/evidence/graph-correctness.svg)
 ![AI slop reduction](docs/evidence/graph-slop-reduction.svg)
-![Test coverage depth](docs/evidence/graph-test-depth.svg)
-![Test-to-production ratio](docs/evidence/graph-simplicity.svg)
-![Unit test breadth](docs/evidence/graph-langgraph-test-depth.svg)
-![Delivery and verification gates](docs/evidence/graph-modularity.svg)
-![Orchestration speed (LangGraph vs LLM)](docs/evidence/graph-langgraph-speed.svg)
+![Peak complexity and nesting reduction](docs/evidence/graph-complexity-hygiene.svg)
+![Verified correctness and SLOP defect rate](docs/evidence/graph-slop-prompt-efficiency.svg)
+![Test coverage depth](docs/evidence/graph-test-coverage-depth.svg)
 
 </details>
 
-- **Contract & holdout correctness:** `0%` (`0/58`) → **`100%`** (`58/58` Docker `:ro` holdouts, `pass@1 = 100%`) on `run-bench-clean-v3` (**+100 pts**).
-- **Test-to-production ratio:** `51%` (`1.52×`) → **`99%`** (`2.98×`) on `run-bench-with-machina` (**+48 pts**), and `45%` (`0.89×`) → **`60%`** (`1.20×`) on `run-bench-clean-v3` (**+15 pts**).
-- **Unit test breadth:** `25%` (`8` tests / `10` funcs) → **`91%`** (`29` tests / `18` funcs, **3.6×**) with `34/34` Docker holdouts enforced.
-- **AI slop reduction (−59% avg):** **−48%** prod LOC bloat (`353` → `184` lines), **−63%** repeated code lines (`19` / `11.0%` → `7` / `7.8%`), **−67%** Ruff slop findings (`3` → `1`), `0%` redundant comments on both (`avg CC`: `3.69` / `16` funcs vs `6.67` / `6` funcs).
-- **Static code quality:** **100%** type annotations, **100%** docstrings, **0** strict Ruff issues (`E,F,W,I,B,UP,SIM,C90,PT`), avg McCabe CC `6.5`, max nesting `3` (template engine CC ≤ 6: `83%` vs `67%`).
-- **Delivery & verification gates:** `0%` (`0/4`) → **`100%`** (`4/4`: isolated worktrees, Docker `:ro` holdouts, clean merged commits, AC `report.md`).
-- **Deterministic LangGraph vs LLM-orchestrated:** **`129.3s` vs `322.2s`** (**−60% / 2.49× faster**, identical 92-line diff, `100%` clean failure escalation vs zombie `running` state).
+- **Code clone &amp; duplication slop (GitClear):** `19` → **`10` duplicate 3-line blocks** (**−47% clones**) and `108` → **`92` repeated lines** (**−15%**).
+- **Code bloat &amp; comment noise (SlopCodeBench):** `1,245` → **`1,021` prod lines** (**−18% LOC bloat**) and `8` (`0.8%`) → **`3` (`0.3%`) comment lines** (**−62% noise**).
+- **Peak complexity &amp; god functions (SonarQube):** peak McCabe CC `48` → **`31`** (**−35%**), max nesting `8` → **`6`** (**−25%**), largest function `157` → **`121` lines** (**−23%**).
+- **SLOP efficiency (`timefli.es`, 4 logical prompt lines):** **`0` → `255` verified LOC/SLOP** and **`24,000` → `0` defects/KSLOP** (**−100% defect elimination**).
+- **Independent verification &amp; lint gates:** `0%` (`0/95` holdouts, Ruff lint **failed**) → **`100%`** (`95/95` Docker `:ro` holdouts, Ruff lint **passed**, AC `report.md` generated).
+- **Test coverage depth:** `47` → **`105` unit tests** (**2.23×**) and `0.38×` → **`0.75×` test-to-prod ratio** (**+97%**, `766` vs `473` test lines).
 
-Full raw data & methodology: [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
+*(LangGraph vs LLM-orchestrated sprint speed benchmark: **`129.3s` vs `322.2s`**, **2.49× faster** — [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).)*
 
 ## Quick Start
 

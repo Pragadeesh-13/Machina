@@ -1,17 +1,21 @@
-﻿$ErrorActionPreference = "Stop"
+# Machina one-command installer for Windows (PowerShell)
+$ErrorActionPreference = "Stop"
 
 Write-Host ""
-Write-Host "  MACHINA — Installing CLI..." -ForegroundColor Magenta
+Write-Host "  MACHINA - Installing CLI..." -ForegroundColor Magenta
 Write-Host ""
 
-# 1. Ensure `uv` is installed (manages Python + isolated tool env automatically — no manual venv!)
+# 1. Ensure `uv` is installed (manages Python + isolated tool env automatically)
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv..." -ForegroundColor Cyan
     irm https://astral.sh/uv/install.ps1 | iex
     $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 }
 
-# 2. Install Machina globally in an isolated tool environment on PATH
+# 2. Stop any existing machina binary locks before upgrading
+Get-Process -Name "machina" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# 3. Install Machina globally in an isolated tool environment on PATH
 Write-Host "Installing Machina..." -ForegroundColor Cyan
 uv tool install --force --python ">=3.11" --from "git+https://github.com/Pragadeesh-13/Machina.git" machina
 if ($LASTEXITCODE -ne 0) {
@@ -25,6 +29,6 @@ if (($env:Path -split ";") -notcontains $localBin) {
 }
 
 Write-Host ""
-Write-Host "✓ Machina installed!" -ForegroundColor Green
+Write-Host "Machina installed!" -ForegroundColor Green
 Write-Host "  Run 'machina' inside any Git repository to start." -ForegroundColor White
 Write-Host ""

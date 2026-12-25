@@ -1573,3 +1573,128 @@ async def test_plan_approval_propose_changes_loops_back_to_planner(tmp_path: Pat
     final = await resume_t3_sprint(engine, run_id, {"approved": True}, runtime=rt)
     assert final["status"] == "completed"
     assert sorted(final["merged_tasks"]) == ["T1", "T2"]
+
+
+@pytest.mark.asyncio
+async def test_continue_completed_run_round_2_replans_confirms_and_completes(
+    tmp_path: Path,
+) -> None:
+    """Continuing a COMPLETED run into Round 2 uses :r2 thread IDs, resets tasks, pauses for Confirm, and completes."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    cp = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=cp, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run_id = "run-continue-r2"
+    rt = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_id)
+
+    # Round 1: plan -> confirm -> execute -> COMPLETED
+    r1_plan = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add multiply and square helpers",
+        auto_approve=False,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert r1_plan["interrupted"] is True
+    r1_done = await resume_t3_sprint(engine, run_id, {"approved": True}, runtime=rt)
+    assert r1_done["status"] == "completed"
+    assert sorted(r1_done["merged_tasks"]) == ["T1", "T2"]
+
+    run_after_r1 = await store.get_run(run_id)
+    assert run_after_r1 is not None
+    assert run_after_r1.status == RunStatus.COMPLETED
+    r1_branch = run_after_r1.integration_branch
+
+    # Simulate Round 2 continuation (same mutations TUI._continue_active_run performs)
+    m = dict(run_after_r1.baseline_metrics or {})
+    m["iteration"] = 2
+    m["user_approved"] = True  # Even if stale, submit_plan must clear it so Round 2 pauses
+    await store.update_run_metrics(run_id, m)
+    await store.update_run_status(run_id, RunStatus.PLANNING)
+
+    # Round 2: must re-plan with continuation prompt, reset tasks, and pause for human Confirm
+    r2_plan = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add docstrings to multiply and square",
+        auto_approve=False,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert r2_plan["interrupted"] is True
+    plan_dispatches = [d for d in rt.dispatches if d["title"].startswith("[plan:")]
+    assert len(plan_dispatches) == 2
+    assert "CONTINUATION (Round 2)" in plan_dispatches[1]["prompt"]
+    assert r1_branch in plan_dispatches[1]["prompt"]
+
+    # Confirm Round 2 -> must execute and complete on the same integration branch
+    r2_done = await resume_t3_sprint(engine, run_id, {"approved": True}, runtime=rt)
+    assert r2_done["status"] == "completed"
+    assert sorted(r2_done["merged_tasks"]) == ["T1", "T2"]
+    run_after_r2 = await store.get_run(run_id)
+    assert run_after_r2 is not None
+    assert run_after_r2.status == RunStatus.COMPLETED
+    assert run_after_r2.integration_branch == r1_branch
+
+
+@pytest.mark.asyncio
+async def test_fast_graph_continue_round_2_uses_iteration_thread_id(tmp_path: Path) -> None:
+    from machina.workers.t3_orchestrator import run_t3_fast
+
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    cp = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=cp)  # type: ignore[arg-type]
+    run_id = "run-fast-cont-r2"
+    dispatches: list[dict[str, Any]] = []
+
+    async def _disp(*, title: str, existing_thread_id: str | None = None, **_: Any) -> str:
+        dispatches.append({"title": title, "existing_thread_id": existing_thread_id})
+        return existing_thread_id or "thr-fast-r1"
+
+    async def _snap(tid: str) -> T3ThreadSnapshot:
+        return T3ThreadSnapshot(thread_id=tid, status="completed")
+
+    rt = T3ThreadRuntime(dispatch_fn=_disp, snapshot_fn=_snap)
+    r1 = await run_t3_fast(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Initial fast burst",
+        poll_interval=0.01,
+    )
+    assert r1["status"] == "completed"
+
+    run = await store.get_run(run_id)
+    assert run is not None
+    m = dict(run.baseline_metrics or {})
+    m["iteration"] = 2
+    await store.update_run_metrics(run_id, m)
+    await store.update_run_status(run_id, RunStatus.RUNNING)
+
+    r2 = await run_t3_fast(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Follow-up fast polish",
+        existing_thread_id=r1["thread_id"],
+        poll_interval=0.01,
+    )
+    assert r2["status"] == "completed"
+    assert len(dispatches) == 2
+    assert dispatches[1]["existing_thread_id"] == "thr-fast-r1"
+    run2 = await store.get_run(run_id)
+    assert run2 is not None and run2.status == RunStatus.COMPLETED
+
+

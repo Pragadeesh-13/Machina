@@ -161,8 +161,8 @@ class SprintGraphState(TypedDict, total=False):
     report_path: str | None
 
 
-def sprint_thread_id(run_id: str) -> str:
-    return f"sprint:{run_id}"
+def sprint_thread_id(run_id: str, iteration: int = 1) -> str:
+    return f"sprint:{run_id}:r{iteration}" if iteration > 1 else f"sprint:{run_id}"
 
 
 async def _maybe_sleep(seconds: float) -> None:
@@ -381,18 +381,36 @@ def build_sprint_graph(
             }
 
         title_prefix = f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
+        run_metrics = dict(run.baseline_metrics or {})
+        iteration = max(1, int(run_metrics.get("iteration") or 1))
+        existing_branch = (
+            run.integration_branch
+            if run.integration_branch and run.integration_branch not in ("pending", "fast")
+            else ""
+        )
+        existing_plan_tid = (
+            str(run_metrics.get("plan_thread_id") or "").strip() if iteration > 1 else ""
+        )
+        prev_plan_run_id = ""
+        if existing_plan_tid:
+            with contextlib.suppress(Exception):
+                prev_ps = await rt.snapshot(existing_plan_tid)
+                prev_plan_run_id = str(getattr(prev_ps, "latest_run_id", "") or "")
         prompt = build_plan_prompt(
             run_id=run_id,
             repo_path=str(repo_path),
             profile=run.profile.value,
             intent=intent,
             title=run.title,
+            iteration=iteration,
+            existing_branch=existing_branch,
         )
         try:
             dispatch = await rt.dispatch(
                 repo_path=repo_path,
                 title=title_prefix,
                 prompt_text=prompt,
+                existing_thread_id=existing_plan_tid or None,
                 provider=str(state.get("provider") or ""),
                 model=str(state.get("model") or ""),
                 thought_option_id=str(state.get("thought_option_id") or "thought_level"),
@@ -402,7 +420,7 @@ def build_sprint_graph(
             await _event(run_id, "orchestrator_plan_dispatch_failed", {"error": str(exc)})
             return {"status": "failed", "error": f"Planner dispatch failed: {exc}"}
 
-        plan_thread_id = str(dispatch.thread_id or "")
+        plan_thread_id = str(dispatch.thread_id or existing_plan_tid or "")
         if not plan_thread_id:
             return {"status": "failed", "error": "Planner dispatch returned no thread id."}
         await _set_metric(run_id, "plan_thread_id", plan_thread_id)
@@ -431,6 +449,7 @@ def build_sprint_graph(
                 poll_interval=poll_interval,
                 abort_check=lambda: _is_aborted(run_id),
                 reason="Machina run aborted during planning",
+                previous_run_id=prev_plan_run_id,
             )
         except T3ThreadCancelled as exc:
             await _set_worker(run_id, "planner", status="cancelled")
@@ -1329,7 +1348,59 @@ def build_sprint_graph(
                             },
                             task_id=task_id,
                         )
-                        if verdict == "holdout":
+                        if verdict == "planner":
+                            planner_hint = hint or "Clarify contract/plan scope for failing verification."
+                            latest_for_plan = await store.get_run(run_id)
+                            existing_plan_tid = str(
+                                ((latest_for_plan.baseline_metrics or {}).get("plan_thread_id"))
+                                if latest_for_plan is not None
+                                else ""
+                            ).strip()
+                            await _update_task_status(
+                                run_id,
+                                task_id,
+                                f"Code Review routed plan/contract issue to Planner: {planner_hint[:120]}",
+                            )
+                            if existing_plan_tid:
+                                prev_plan_run_id = ""
+                                with contextlib.suppress(Exception):
+                                    prev_p = await rt.snapshot(existing_plan_tid)
+                                    prev_plan_run_id = str(getattr(prev_p, "latest_run_id", "") or "")
+                                plan_clarify_prompt = (
+                                    f"Code Review flagged a plan/contract ambiguity on task `{task_id}` "
+                                    f"of run `{run_id}`:\n{planner_hint}\n\n"
+                                    "Reply concisely with the exact clarified contract/scope requirement "
+                                    "so Exec and Tester can align cleanly."
+                                )
+                                plan_disp = await rt.dispatch(
+                                    repo_path=repo_path,
+                                    title=f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}",
+                                    prompt_text=plan_clarify_prompt,
+                                    existing_thread_id=existing_plan_tid,
+                                    provider=provider,
+                                    model=model,
+                                    thought_option_id=thought_option_id,
+                                    thought_level=thought_level,
+                                )
+                                plan_tid = str(plan_disp.thread_id or existing_plan_tid)
+                                plan_snap = await rt.wait(
+                                    plan_tid,
+                                    timeout_seconds=timeout,
+                                    poll_interval=poll_interval,
+                                    abort_check=lambda: _is_aborted(run_id),
+                                    reason=f"Machina run aborted during plan clarification for {task_id}",
+                                    previous_run_id=prev_plan_run_id,
+                                )
+                                clarified = _extract_last_assistant_text(getattr(plan_snap, "raw", None))
+                                code_review_hint = clarified or planner_hint
+                            else:
+                                code_review_hint = planner_hint
+                            if "=== holdout" in trace and code_review_hint:
+                                hint = code_review_hint
+
+                        if verdict == "holdout" or (
+                            verdict == "planner" and "=== holdout" in trace and hint
+                        ):
                             repair_prompt = build_tester_repair_prompt(
                                 run_id=run_id,
                                 task_id=task_id,
@@ -1436,54 +1507,7 @@ def build_sprint_graph(
                                     verify_status = str(verify.get("status") or "")
                                     attempts_recorded = int(verify.get("attempts") or attempt)
                                     max_recorded = int(verify.get("max_retries") or max_retries)
-                        elif verdict == "planner":
-                            planner_hint = hint or "Clarify contract/plan scope for failing verification."
-                            latest_for_plan = await store.get_run(run_id)
-                            existing_plan_tid = str(
-                                ((latest_for_plan.baseline_metrics or {}).get("plan_thread_id"))
-                                if latest_for_plan is not None
-                                else ""
-                            ).strip()
-                            await _update_task_status(
-                                run_id,
-                                task_id,
-                                f"Code Review routed plan/contract issue to Planner: {planner_hint[:120]}",
-                            )
-                            if existing_plan_tid:
-                                prev_plan_run_id = ""
-                                with contextlib.suppress(Exception):
-                                    prev_p = await rt.snapshot(existing_plan_tid)
-                                    prev_plan_run_id = str(getattr(prev_p, "latest_run_id", "") or "")
-                                plan_clarify_prompt = (
-                                    f"Code Review flagged a plan/contract ambiguity on task `{task_id}` "
-                                    f"of run `{run_id}`:\n{planner_hint}\n\n"
-                                    "Reply concisely with the exact clarified contract/scope requirement "
-                                    "so Exec can fix the task cleanly."
-                                )
-                                plan_disp = await rt.dispatch(
-                                    repo_path=repo_path,
-                                    title=f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}",
-                                    prompt_text=plan_clarify_prompt,
-                                    existing_thread_id=existing_plan_tid,
-                                    provider=provider,
-                                    model=model,
-                                    thought_option_id=thought_option_id,
-                                    thought_level=thought_level,
-                                )
-                                plan_tid = str(plan_disp.thread_id or existing_plan_tid)
-                                plan_snap = await rt.wait(
-                                    plan_tid,
-                                    timeout_seconds=timeout,
-                                    poll_interval=poll_interval,
-                                    abort_check=lambda: _is_aborted(run_id),
-                                    reason=f"Machina run aborted during plan clarification for {task_id}",
-                                    previous_run_id=prev_plan_run_id,
-                                )
-                                clarified = _extract_last_assistant_text(getattr(plan_snap, "raw", None))
-                                code_review_hint = clarified or planner_hint
-                            else:
-                                code_review_hint = planner_hint
-                        elif hint:
+                        elif verdict != "planner" and hint:
                             code_review_hint = hint
                             await _update_task_status(
                                 run_id,
@@ -2243,7 +2267,9 @@ async def resume_sprint_graph(
     graph: Any,
     run_id: str,
     resume_value: Any,
+    *,
+    iteration: int = 1,
 ) -> dict[str, Any]:
     """Resume a paused sprint graph interrupt (`approval` / `escalation`)."""
-    config = {"configurable": {"thread_id": sprint_thread_id(run_id)}}
+    config = {"configurable": {"thread_id": sprint_thread_id(run_id, iteration)}}
     return await graph.ainvoke(Command(resume=resume_value), config=config)

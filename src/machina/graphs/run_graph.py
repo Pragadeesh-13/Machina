@@ -21,8 +21,8 @@ from machina.sandbox.docker_runner import DockerRunner
 from machina.sandbox.worktree import MergeConflictError, WorktreeManager
 
 
-def run_thread_id(run_id: str) -> str:
-    return f"run:{run_id}"
+def run_thread_id(run_id: str, iteration: int = 1) -> str:
+    return f"run:{run_id}:r{iteration}" if iteration > 1 else f"run:{run_id}"
 
 
 def build_run_graph(

@@ -164,6 +164,12 @@ class MachinaEngine:
             autonomous_implementer=autonomous_implementer,
         )
 
+    @staticmethod
+    def _run_iteration(run: RunRecord | None) -> int:
+        if run is None:
+            return 1
+        return max(1, int((run.baseline_metrics or {}).get("iteration") or 1))
+
     async def _mutate_metrics(
         self,
         run_id: str,
@@ -232,9 +238,14 @@ class MachinaEngine:
         cfg = load_config(repo_path)
         base_commit = await asyncio.to_thread(wm.resolve_base_commit, cfg.defaults.base_branch)
         branch_title = derived_title if derived_title != rid else (stories[0].title if stories else None)
+        prior_pr_merged = bool(
+            existing_before is not None
+            and (existing_before.baseline_metrics or {}).get("pr_merged")
+        )
         existing_branch = (
             existing_before.integration_branch
             if existing_before is not None
+            and not prior_pr_merged
             and existing_before.integration_branch
             and existing_before.integration_branch not in ("pending", "fast")
             and await asyncio.to_thread(wm.branch_exists, existing_before.integration_branch)
@@ -242,11 +253,17 @@ class MachinaEngine:
         )
         integration_branch = existing_branch or await asyncio.to_thread(
             wm.ensure_integration_branch,
-            rid,
+            (
+                f"{rid}-r{self._run_iteration(existing_before)}"
+                if prior_pr_merged and existing_before is not None
+                else rid
+            ),
             base_commit,
             title=branch_title,
             profile=profile.value,
         )
+        if prior_pr_merged and existing_before is not None and existing_before.pr_url:
+            await self.store.set_run_pr_url(rid, "")
 
         r_dir = run_dir(repo_path, rid)
         h_dir = holdouts_dir(repo_path, rid)
@@ -273,6 +290,15 @@ class MachinaEngine:
         )
         holdouts_map = dict(holdouts or {})
         h_dir_resolved = h_dir.resolve()
+        if existing_before is not None and not holdouts_map and h_dir.exists():
+            # Clear stale holdout files from a previous round when new holdouts are deferred.
+            import shutil as _shutil
+
+            for child in list(h_dir.iterdir()):
+                if child.is_dir():
+                    _shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
         for filename, content in holdouts_map.items():
             # Prevent path traversal outside holdouts/
             clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
@@ -345,8 +371,11 @@ class MachinaEngine:
                 upd_metrics["holdout_files"] = []
             if effective_title:
                 upd_metrics["title_generated"] = True
+            upd_metrics.pop("user_approved", None)
             upd_metrics.pop("planned_tasks", None)
             upd_metrics.pop("status_message", None)
+            if prior_pr_merged:
+                upd_metrics.pop("pr_merged", None)
 
         await self._mutate_metrics(rid, _apply_plan_ready)
         await self.record_run_output(
@@ -414,7 +443,11 @@ class MachinaEngine:
             await self.store.append_event(run_id, "plan_rejected", {})
         else:
             graph = self._run_graph()
-            config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+            config = {
+                "configurable": {
+                    "thread_id": run_thread_id(run_id, self._run_iteration(run))
+                }
+            }
             await graph.ainvoke(
                 {"run_id": run.id, "repo_path": run.repo_path},
                 config=config,
@@ -472,7 +505,11 @@ class MachinaEngine:
         )
 
         graph = self._task_graph()
-        config = {"configurable": {"thread_id": task_thread_id(run_id, target.id)}}
+        config = {
+            "configurable": {
+                "thread_id": task_thread_id(run_id, target.id, self._run_iteration(run))
+            }
+        }
         await graph.ainvoke(
             {
                 "run_id": run.id,
@@ -765,7 +802,11 @@ class MachinaEngine:
         )
         await self.update_task_status(run_id, task_id, start_msg)
         graph = self._task_graph()
-        config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
+        config = {
+            "configurable": {
+                "thread_id": task_thread_id(run_id, task_id, self._run_iteration(run))
+            }
+        }
         state = await graph.ainvoke(Command(resume={"action": "verify"}), config=config)
         passed = bool(state.get("dod_passed"))
         if passed:
@@ -890,7 +931,11 @@ class MachinaEngine:
             raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
         graph = self._task_graph()
-        config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
+        config = {
+            "configurable": {
+                "thread_id": task_thread_id(run_id, task_id, self._run_iteration(run))
+            }
+        }
         state = await graph.ainvoke(
             Command(resume={"action": action, "extra_retries": extra_retries}),
             config=config,
@@ -914,7 +959,11 @@ class MachinaEngine:
             raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
         graph = self._task_graph()
-        config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
+        config = {
+            "configurable": {
+                "thread_id": task_thread_id(run_id, task_id, self._run_iteration(run))
+            }
+        }
         await graph.ainvoke(
             Command(resume={"action": "release", "reason": reason}),
             config=config,
@@ -1036,7 +1085,11 @@ class MachinaEngine:
             )
 
             graph = self._run_graph()
-            config = {"configurable": {"thread_id": run_thread_id(run_id)}}
+            config = {
+                "configurable": {
+                    "thread_id": run_thread_id(run_id, self._run_iteration(run))
+                }
+            }
             await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
 
             refreshed_run = await self.store.get_run(run_id)

@@ -33,12 +33,23 @@ def build_plan_prompt(
     profile: str,
     intent: str,
     title: str = "",
+    iteration: int = 1,
+    existing_branch: str = "",
 ) -> str:
     """Prompt for the Planner T3 thread: submit one complete plan for `run_id`."""
     title_note = f"Suggested title: {title}\n" if title else ""
+    continuation_note = (
+        f"CONTINUATION (Round {iteration}): This run already completed an earlier round"
+        + (f" on branch `{existing_branch}`" if existing_branch else "")
+        + ". Plan ONLY the new follow-up changes requested below on top of the existing work "
+        "(do not re-plan already completed tasks).\n\n"
+        if iteration > 1
+        else ""
+    )
     return (
         f"You are Machina's Planner worker for pre-created run `{run_id}` "
         f"(`{profile}`) in `{repo_path}`.\n\n"
+        f"{continuation_note}"
         f"User request:\n{intent}\n\n"
         f"{title_note}"
         "FIRST STEP: immediately call "

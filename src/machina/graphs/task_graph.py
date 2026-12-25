@@ -22,8 +22,12 @@ from machina.sandbox.worktree import WorktreeManager
 ImplementerFn = Callable[[TaskGraphState], Awaitable[None]]
 
 
-def task_thread_id(run_id: str, task_id: str) -> str:
-    return f"task:{run_id}:{task_id}"
+def task_thread_id(run_id: str, task_id: str, iteration: int = 1) -> str:
+    return (
+        f"task:{run_id}:{task_id}:r{iteration}"
+        if iteration > 1
+        else f"task:{run_id}:{task_id}"
+    )
 
 
 def build_task_graph(

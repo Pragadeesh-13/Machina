@@ -333,6 +333,12 @@ class MachinaStore:
             description = EXCLUDED.description,
             depends_on_json = EXCLUDED.depends_on_json,
             allowed_files_json = EXCLUDED.allowed_files_json,
+            status = EXCLUDED.status,
+            attempts = 0,
+            branch_name = NULL,
+            worktree_path = NULL,
+            status_message = '',
+            started_at = NULL,
             max_retries = EXCLUDED.max_retries,
             updated_at = NOW()
         RETURNING *

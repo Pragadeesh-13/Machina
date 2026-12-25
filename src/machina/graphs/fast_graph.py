@@ -40,8 +40,8 @@ class FastGraphState(TypedDict, total=False):
     error: str
 
 
-def fast_thread_id(run_id: str) -> str:
-    return f"fast:{run_id}"
+def fast_thread_id(run_id: str, iteration: int = 1) -> str:
+    return f"fast:{run_id}" if iteration <= 1 else f"fast:{run_id}:r{iteration}"
 
 
 def build_fast_graph(

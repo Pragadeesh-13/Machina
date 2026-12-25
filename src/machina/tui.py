@@ -2784,8 +2784,11 @@ class MachinaTUI(App[None]):
                             "Run aborted — read-only (use /new or + New Run for a fresh run)"
                         )
                     elif self._is_fast_run(active):
+                        next_round = (
+                            max(1, int((active.baseline_metrics or {}).get("iteration") or 1)) + 1
+                        )
                         prompt.placeholder = (
-                            "⚡ Continue this fast run… (or /new for a fresh run)"
+                            f"⚡ Continue this fast run (Round {next_round}) — or /new for a fresh run"
                         )
                     elif active.status in (
                         RunStatus.PLANNING,
@@ -2796,8 +2799,11 @@ class MachinaTUI(App[None]):
                             "Type changes to revise Stories / ACs / DoR, or click Confirm…"
                         )
                     else:
+                        next_round = (
+                            max(1, int((active.baseline_metrics or {}).get("iteration") or 1)) + 1
+                        )
                         prompt.placeholder = (
-                            "Continue this run (revises plan & ACs)… (or /new for a fresh run)"
+                            f"Continue this run (Round {next_round}) — or /new for a fresh run"
                         )
 
     def _open_new_run_page(self) -> None:
@@ -3464,6 +3470,10 @@ class MachinaTUI(App[None]):
                 )
                 txt.append("  ", style="#52525b")
                 txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
+                r_iter = max(1, int((r.baseline_metrics or {}).get("iteration") or 1))
+                if r_iter > 1:
+                    txt.append(" · ", style="#52525b")
+                    txt.append(f"R{r_iter}", style="bold #22d3ee")
                 if is_fast:
                     txt.append(" · ", style="#52525b")
                     txt.append("fast", style="#fbbf24")
@@ -3707,6 +3717,9 @@ class MachinaTUI(App[None]):
             held = prev if prev is not None else clamped
             self._display_pct[rid] = held
             return round(held)
+        if active.status == RunStatus.PLANNING and prev is not None and prev >= 99.0:
+            # Continued run re-entered planning from a completed 100% state: reset bar cleanly.
+            prev = None
         if prev is None:
             self._display_pct[rid] = clamped
             return round(clamped)
@@ -3722,7 +3735,14 @@ class MachinaTUI(App[None]):
     def _pipeline_stages(self, active: RunRecord) -> tuple[int, list[tuple[str, str]]]:
         """Return (overall_pct, [(stage_label, state)]) where state is done|active|fail|pending."""
         now_utc = datetime.now(UTC)
+        metrics_for_clock = active.baseline_metrics or {}
         created = active.created_at or now_utc
+        if (
+            int(metrics_for_clock.get("iteration") or 1) > 1
+            and metrics_for_clock.get("round_started_at")
+        ):
+            with contextlib.suppress(ValueError, TypeError):
+                created = datetime.fromisoformat(str(metrics_for_clock["round_started_at"]))
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
         elapsed_s = max(0.0, (now_utc - created).total_seconds())
@@ -3744,10 +3764,16 @@ class MachinaTUI(App[None]):
                     ("DONE", "pending"),
                 ]
             metrics = active.baseline_metrics or {}
+            raw_turns = [t for t in (metrics.get("turns") or []) if isinstance(t, dict)]
+            last_div = -1
+            for i, t in enumerate(raw_turns):
+                if str(t.get("role") or "").lower() == "divider":
+                    last_div = i
+            round_turns = raw_turns[last_div + 1 :] if last_div >= 0 else raw_turns
             turns = [
                 t
-                for t in (metrics.get("turns") or [])
-                if isinstance(t, dict) and str(t.get("role") or "").lower() == "status"
+                for t in round_turns
+                if str(t.get("role") or "").lower() == "status"
             ]
             done_turns = sum(
                 1 for t in turns if str(t.get("text") or "").lstrip().startswith("✓") or "✓" in str(t.get("text") or "")
@@ -4944,6 +4970,19 @@ class MachinaTUI(App[None]):
             agent_raw = str(turn.get("agent") or "").strip().lower()
             files_changed = turn.get("files_changed")
 
+            if role == "divider":
+                section = None
+                current_task_id = None
+                if blocks:
+                    blocks.append(Text(""))
+                blocks.append(
+                    Rule(
+                        title=f" {text or 'New Round'} ",
+                        style="#22d3ee",
+                    )
+                )
+                continue
+
             if role == "abort":
                 section = None
                 current_task_id = None
@@ -6004,6 +6043,10 @@ class MachinaTUI(App[None]):
             )
         else:
             title_line.append(run_heading, style="bold #f4f4f5")
+        iteration = max(1, int(metrics.get("iteration") or 1))
+        if iteration > 1:
+            title_line.append("  ·  ", style="#52525b")
+            title_line.append(f"Round {iteration}", style="bold #22d3ee")
         if is_fast:
             title_line.append("  ·  ", style="#52525b")
             title_line.append("FAST", style="bold #fbbf24")
@@ -6017,8 +6060,12 @@ class MachinaTUI(App[None]):
             avail_w = 100
         bar_w = max(16, min(40, avail_w - 16))
         filled = max(0, min(bar_w, round(bar_w * (pct / 100.0))))
+        elapsed_start = active.created_at
+        if iteration > 1 and metrics.get("round_started_at"):
+            with contextlib.suppress(ValueError, TypeError):
+                elapsed_start = datetime.fromisoformat(str(metrics["round_started_at"]))
         run_elapsed = self._format_elapsed(
-            active.created_at,
+            elapsed_start,
             active.updated_at if self._is_completed_run(active) else None,
         )
         bar_line = Text(no_wrap=True)
@@ -8634,6 +8681,51 @@ class MachinaTUI(App[None]):
                         ttl=6.0,
                     )
                     return
+            else:
+                # Reopen existing Fast Mode run for a new continuation round.
+                existing_fast = next((r for r in self.runs if r.id == rid), None)
+                m = dict((existing_fast.baseline_metrics or {}) if existing_fast else {})
+                next_iter = max(1, int(m.get("iteration") or 1)) + 1
+                m["iteration"] = next_iter
+                m["round_started_at"] = datetime.now(UTC).isoformat()
+                m["mode"] = "fast"
+                m["orchestrator_mode"] = "t3_langgraph_fast"
+                for _stale_key in (
+                    "orchestrator_workers",
+                    "orchestrator_state",
+                    "orchestrator_status",
+                    "orchestrator_status_seq",
+                    "worker_status_seq",
+                    "holdouts_workers",
+                    "holdouts_status",
+                    "planning_workers",
+                    "planned_tasks",
+                    "fast_workers",
+                    "fast_status",
+                    "status_message",
+                ):
+                    m.pop(_stale_key, None)
+                turns = list(m.get("turns") or [])
+                turns.append({"role": "divider", "text": f"Round {next_iter}"})
+                if intent:
+                    turns.append({"role": "user", "text": intent})
+                m["turns"] = turns[-120:]
+                self._display_pct.pop(rid, None)
+
+                async def _reopen_fast(
+                    s: MachinaStore, rid_val: str = rid, m_val: dict[str, Any] = m
+                ) -> None:
+                    await s.update_run_metrics(rid_val, m_val)
+                    await s.update_run_status(rid_val, RunStatus.RUNNING)
+                    await s.append_event(
+                        rid_val,
+                        "fast_burst_continued",
+                        {"iteration": next_iter, "profile": profile.value},
+                    )
+
+                with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
+                    await self._with_store(_reopen_fast)
+                    await self._refresh_state(force=True)
             self._new_run_page = False
             self.active_run_id = rid
             self.active_stories = []
@@ -8940,9 +9032,16 @@ class MachinaTUI(App[None]):
         from machina.graphs.sprint_graph import build_sprint_graph
 
         async def _check(s: MachinaStore) -> bool:
+            run = await s.get_run(run_id)
+            iteration = max(
+                1,
+                int(((run.baseline_metrics or {}).get("iteration") or 1) if run else 1),
+            )
             eng = MachinaEngine(s)
             graph = build_sprint_graph(s, eng.checkpointer)
-            snap = await graph.aget_state({"configurable": {"thread_id": sprint_thread_id(run_id)}})
+            snap = await graph.aget_state(
+                {"configurable": {"thread_id": sprint_thread_id(run_id, iteration)}}
+            )
             return bool(getattr(snap, "next", None))
 
         try:
@@ -9192,9 +9291,42 @@ class MachinaTUI(App[None]):
             return
 
         metrics = dict(active.baseline_metrics or {})
+        next_iteration = max(1, int(metrics.get("iteration") or 1)) + 1
+        metrics["iteration"] = next_iteration
+        metrics["round_started_at"] = datetime.now(UTC).isoformat()
+        for _stale_key in (
+            "user_approved",
+            "orchestrator_tester_done",
+            "orchestrator_tester_ok",
+            "holdouts_status",
+            "holdouts_ready_tasks",
+            "holdouts_by_task",
+            "holdout_files",
+            "holdouts_workers",
+            "planning_workers",
+            "plan_pipeline",
+            "planned_tasks",
+            "orchestrator_workers",
+            "demo_recording",
+            "demo_status",
+            "pr_creating",
+            "pr_status",
+            "status_message",
+            "plan_status",
+        ):
+            metrics.pop(_stale_key, None)
+
         turns = list(metrics.get("turns") or [])
+        turns.append({"role": "divider", "text": f"Round {next_iteration}"})
         turns.append({"role": "user", "text": follow_up})
-        metrics["turns"] = turns[-30:]
+        metrics["turns"] = turns[-120:]
+
+        # Reset UI progress & stale diff/PR caches for the new round
+        self._display_pct.pop(active.id, None)
+        for _dk in [k for k in self._diff_cache if k[0] == active.id]:
+            self._diff_cache.pop(_dk, None)
+        if active.pr_url:
+            self._pr_details_cache.pop(active.pr_url, None)
 
         async def _reopen_for_plan(
             s: MachinaStore, rid_val: str = active.id, m_val: dict[str, Any] = metrics

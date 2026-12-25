@@ -146,7 +146,9 @@ async def run_t3_sprint(
         "poll_interval": float(poll_interval),
         "max_parallel": max_parallel,
     }
-    config = {"configurable": {"thread_id": sprint_thread_id(run_id)}}
+    run_now = await engine.store.get_run(run_id)
+    iteration = max(1, int(((run_now.baseline_metrics or {}).get("iteration") or 1) if run_now else 1))
+    config = {"configurable": {"thread_id": sprint_thread_id(run_id, iteration)}}
     try:
         state = await graph.ainvoke(initial, config=config)
     except BaseException:
@@ -178,10 +180,12 @@ async def resume_t3_sprint(
     )
     # Only fill timing defaults on resume; persistent checkpoint state keeps the rest.
     del timeout_seconds, poll_interval
+    run_now = await engine.store.get_run(run_id)
+    iteration = max(1, int(((run_now.baseline_metrics or {}).get("iteration") or 1) if run_now else 1))
     try:
         state = await graph.ainvoke(
             Command(resume=resume_value),
-            config={"configurable": {"thread_id": sprint_thread_id(run_id)}},
+            config={"configurable": {"thread_id": sprint_thread_id(run_id, iteration)}},
         )
     except BaseException:
         if hasattr(rt, "interrupt_active"):
@@ -294,10 +298,15 @@ async def run_t3_fast(
         "timeout_seconds": float(timeout_seconds),
         "poll_interval": float(poll_interval),
     }
+    existing_run = await engine.store.get_run(run_id)
+    iteration = max(
+        1,
+        int(((existing_run.baseline_metrics or {}).get("iteration") or 1) if existing_run else 1),
+    )
     try:
         state = await graph.ainvoke(
             initial,
-            config={"configurable": {"thread_id": fast_thread_id(run_id)}},
+            config={"configurable": {"thread_id": fast_thread_id(run_id, iteration)}},
         )
     except BaseException:
         if hasattr(rt, "interrupt_active"):

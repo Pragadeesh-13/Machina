@@ -370,6 +370,45 @@ def open_github_pr(
     if push_proc.returncode != 0:
         return None
 
+    # On continued runs (Round 2+), if an OPEN PR already exists for this branch,
+    # update its description with the new report instead of failing `gh pr create`.
+    try:
+        view_proc = subprocess.run(
+            ["gh", "pr", "view", integration_branch, "--json", "url,state"],
+            cwd=repo_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if view_proc.returncode == 0 and view_proc.stdout.strip():
+            import json as _json
+
+            existing_pr = _json.loads(view_proc.stdout)
+            if (
+                isinstance(existing_pr, dict)
+                and str(existing_pr.get("state") or "").upper() == "OPEN"
+                and existing_pr.get("url")
+            ):
+                existing_url = str(existing_pr["url"]).strip()
+                subprocess.run(
+                    ["gh", "pr", "edit", existing_url, "--body-file", str(report_path)],
+                    cwd=repo_path,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                )
+                return existing_url
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
     try:
         pr_proc = subprocess.run(
             [

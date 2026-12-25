@@ -3807,5 +3807,173 @@ async def test_tui_multiline_paste_preserves_all_lines_and_bullets(tmp_path: Pat
     assert turns and turns[0]["text"] == multiline
 
 
+@pytest.mark.asyncio
+async def test_tui_continue_completed_run_ui_and_state_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continuing a COMPLETED run increments iteration, clears stale metrics, resets progress, and renders Round 2 UI."""
+    from datetime import UTC, datetime, timedelta
+
+    from rich.console import Console
+
+    store = InMemoryStore()
+    now = datetime.now(UTC)
+    run = await store.create_run(
+        RunRecord(
+            id="run-cont-ui",
+            title="Polish composer",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="feat/polish-composer",
+            status=RunStatus.COMPLETED,
+            created_at=now - timedelta(minutes=5),
+            updated_at=now,
+            baseline_metrics={
+                "user_approved": True,
+                "holdouts_status": "ready",
+                "holdouts_ready_tasks": ["T1"],
+                "orchestrator_tester_done": True,
+                "planning_workers": {"t1": {"status": "done"}},
+                "turns": [
+                    {"role": "user", "text": "Initial prompt"},
+                    {"role": "assistant", "text": "Round 1 done", "agent": "executor"},
+                ],
+            },
+        )
+    )
+    from machina.models import TaskSpec
+
+    await store.create_tasks(
+        run.id,
+        [TaskSpec(id="T1", title="Initial task")],
+    )
+    await store.update_task(run.id, "T1", status=TaskStatus.MERGED)
+
+    launched: list[dict[str, object]] = []
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+
+    def _fake_launch(run_id: str, **kwargs: object) -> None:
+        launched.append({"run_id": run_id, **kwargs})
+
+    monkeypatch.setattr(app, "_launch_langgraph_sprint", _fake_launch)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        app._display_pct[run.id] = 100.0
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        prompt = app.query_one("#prompt-input", Input)
+        assert "Round 2" in prompt.placeholder
+
+        # Continue the completed run
+        await app._continue_active_run(app._active_run(), "Add keyboard shortcut")  # type: ignore[arg-type]
+        await pilot.pause()
+
+        assert len(launched) == 1
+        assert launched[0]["run_id"] == run.id
+        assert launched[0]["auto_approve"] is False
+
+        updated = await store.get_run(run.id)
+        assert updated is not None
+        assert updated.status == RunStatus.PLANNING
+        m = updated.baseline_metrics or {}
+        assert m["iteration"] == 2
+        assert m.get("round_started_at")
+        assert "user_approved" not in m
+        assert "holdouts_status" not in m
+        assert "orchestrator_tester_done" not in m
+        assert "planning_workers" not in m
+        assert any(t.get("role") == "divider" and t.get("text") == "Round 2" for t in m["turns"])
+        assert app._display_pct.get(run.id, 0.0) < 100.0
+
+        c = Console(record=True, width=120)
+        c.print(app.query_one("#live-board", Static).content)
+        board_text = c.export_text()
+        assert "Round 2" in board_text
+
+        c_sb = Console(record=True, width=40)
+        c_sb.print(app.query_one("#sidebar-content", Static).content)
+        assert "R2" in c_sb.export_text()
+
+
+@pytest.mark.asyncio
+async def test_tui_continue_completed_fast_run_reopens_and_renders_round_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continuing a COMPLETED Fast Mode run reopens RUNNING, increments iteration, resets progress, and renders Round 2."""
+    from datetime import UTC, datetime, timedelta
+
+    from rich.console import Console
+
+    store = InMemoryStore()
+    now = datetime.now(UTC)
+    run = await store.create_run(
+        RunRecord(
+            id="run-fast-ui-r2",
+            title="Quick polish",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="HEAD",
+            integration_branch="fast",
+            status=RunStatus.COMPLETED,
+            created_at=now - timedelta(minutes=2),
+            updated_at=now,
+            baseline_metrics={
+                "mode": "fast",
+                "orchestrator_mode": "t3_langgraph_fast",
+                "t3_thread_id": "thr-fast-saved",
+                "orchestrator_workers": {"fast": {"status": "completed"}},
+                "turns": [{"role": "user", "text": "Initial fast request"}],
+            },
+        )
+    )
+
+    launched_fast: list[dict[str, object]] = []
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+
+    def _fake_launch_fast(run_id: str, **kwargs: object) -> None:
+        launched_fast.append({"run_id": run_id, **kwargs})
+
+    monkeypatch.setattr(app, "_launch_langgraph_fast", _fake_launch_fast)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        app._display_pct[run.id] = 100.0
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        prompt = app.query_one("#prompt-input", Input)
+        assert "Round 2" in prompt.placeholder
+
+        await app._continue_active_run(app._active_run(), "Add subtle border glow")  # type: ignore[arg-type]
+        await pilot.pause()
+
+        assert len(launched_fast) == 1
+        assert launched_fast[0]["run_id"] == run.id
+        assert launched_fast[0]["existing_thread_id"] == "thr-fast-saved"
+
+        updated = await store.get_run(run.id)
+        assert updated is not None
+        assert updated.status == RunStatus.RUNNING
+        m = updated.baseline_metrics or {}
+        assert m["iteration"] == 2
+        assert m.get("round_started_at")
+        assert "orchestrator_workers" not in m
+        assert any(t.get("role") == "divider" and t.get("text") == "Round 2" for t in m["turns"])
+        assert app._display_pct.get(run.id, 0.0) < 100.0
+
+        c = Console(record=True, width=120)
+        c.print(app.query_one("#live-board", Static).content)
+        assert "Round 2" in c.export_text()
+
+
+
+
 
 

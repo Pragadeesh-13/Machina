@@ -3756,4 +3756,45 @@ def test_dynamic_smooth_progress_is_monotonic_and_eased() -> None:
     assert f_done == 100
 
 
+@pytest.mark.asyncio
+async def test_tui_multiline_paste_preserves_all_lines_and_bullets(tmp_path: Path) -> None:
+    from textual import events
+
+    store = InMemoryStore()
+    launched_intents: list[str] = []
+
+    async def _fake_plan_launcher(repo: str, title: str, msg: str) -> str:
+        del repo, title
+        launched_intents.append(msg)
+        return "thread-ml-1"
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        t3_launcher=_fake_plan_launcher,
+    )
+    multiline = (
+        "Build HR analytics dashboard:\n"
+        "- Attrition rate by department\n"
+        "- Overtime vs satisfaction breakdown\n"
+        "- Export CSV summary"
+    )
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input", Input)
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt.post_message(events.Paste(multiline))
+        await pilot.pause()
+        assert "4 lines" in prompt.value
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+    assert len(store.runs) == 1
+    run = next(iter(store.runs.values()))
+    turns = (run.baseline_metrics or {}).get("turns") or []
+    assert turns and turns[0]["text"] == multiline
+
+
+
 

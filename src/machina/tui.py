@@ -285,6 +285,59 @@ def _looks_like_explicit_image_path(raw: str) -> bool:
     return False
 
 
+class _PromptInput(Input):
+    """Single-line prompt Input that preserves full multi-line pastes (bullets, newlines, code)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._pasted_blocks: dict[str, str] = {}
+        self._paste_seq: int = 0
+
+    def _on_paste(self, event: events.Paste) -> None:
+        raw = event.text or ""
+        if not raw:
+            event.prevent_default()
+            event.stop()
+            return
+        normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in normalized:
+            super()._on_paste(event)
+            return
+        lines = normalized.split("\n")
+        non_empty = [ln.strip() for ln in lines if ln.strip()]
+        preview = (
+            (non_empty[0][:28] + "…")
+            if non_empty and len(non_empty[0]) > 28
+            else (non_empty[0] if non_empty else "")
+        )
+        self._paste_seq += 1
+        token = (
+            f"[Pasted #{self._paste_seq} · {len(lines)} lines: {preview}]"
+            if preview
+            else f"[Pasted #{self._paste_seq} · {len(lines)} lines]"
+        )
+        self._pasted_blocks[token] = normalized
+        selection = self.selection
+        if selection.is_empty:
+            self.insert_text_at_cursor(token)
+        else:
+            self.replace(token, *selection)
+        event.prevent_default()
+        event.stop()
+
+    def expand_pasted(self, text: str | None = None) -> str:
+        """Expand any multi-line paste tokens back to the exact original multi-line text."""
+        out = self.value if text is None else text
+        for token, content in self._pasted_blocks.items():
+            if token in out:
+                out = out.replace(token, content)
+        return out
+
+    def clear_pasted(self) -> None:
+        self._pasted_blocks.clear()
+        self._paste_seq = 0
+
+
 class MachinaTUI(App[None]):
     """Clean, anchored interactive Terminal UI for Machina."""
 
@@ -1237,7 +1290,7 @@ class MachinaTUI(App[None]):
             with Horizontal(id="prompt-box"):
                 yield Static("+ ", id="prompt-attach")
                 yield Static("▶ ", id="prompt-send")
-                yield Input(
+                yield _PromptInput(
                     placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
                     id="prompt-input",
                     select_on_focus=False,
@@ -8980,7 +9033,12 @@ class MachinaTUI(App[None]):
         if event.input.id == "tp-exec-input":
             self._apply_t3_thread("exec", event.value.strip() or None)
             return
-        raw = event.value.strip()
+        display_value = event.value
+        raw = (
+            event.input.expand_pasted(display_value).strip()
+            if isinstance(event.input, _PromptInput)
+            else display_value.strip()
+        )
         if self._slash_matches and raw.startswith("/") and " " not in raw:
             cmd, _, needs_args = self._slash_matches[self._slash_idx]
             self._hide_slash_menu()
@@ -8989,11 +9047,15 @@ class MachinaTUI(App[None]):
                 event.input.cursor_position = len(event.input.value)
                 return
             event.input.value = ""
+            if isinstance(event.input, _PromptInput):
+                event.input.clear_pasted()
             await self._handle_slash_command(cmd)
             return
         self._hide_slash_menu()
         event.input.value = ""
         if not raw:
+            if isinstance(event.input, _PromptInput):
+                event.input.clear_pasted()
             active_now = self._active_run()
             if (
                 not self._new_run_page
@@ -9015,23 +9077,31 @@ class MachinaTUI(App[None]):
             or ("/" not in first_token[1:] and not is_probably_image_path(raw))
         )
         if is_slash_cmd:
+            if isinstance(event.input, _PromptInput):
+                event.input.clear_pasted()
             await self._handle_slash_command(raw)
         elif is_probably_image_path(raw) and (
             await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
             or _looks_like_explicit_image_path(raw)
         ):
+            if isinstance(event.input, _PromptInput):
+                event.input.clear_pasted()
             return
         elif not self._new_run_page and (active_run := self._active_run()) is not None:
+            if isinstance(event.input, _PromptInput):
+                event.input.clear_pasted()
             if self._pending_plan_revision_run_id == active_run.id:
                 await self._submit_plan_revision(active_run, raw)
             else:
                 await self._continue_active_run(active_run, raw)
         elif self._selected_profile is not None:
+            if isinstance(event.input, _PromptInput):
+                event.input.clear_pasted()
             await self._start_guided_run(self._selected_profile, raw)
         else:
             self._set_guided_profile(RunProfile.FEATURE)
-            event.input.value = raw
-            event.input.cursor_position = len(raw)
+            event.input.value = display_value
+            event.input.cursor_position = len(display_value)
             msg = Text()
             msg.append("▶ ", style=_BRAND_PURPLE)
             msg.append("Pick ", style="#a1a1aa")

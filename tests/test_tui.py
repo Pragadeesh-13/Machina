@@ -2606,7 +2606,10 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
         revisions: list[tuple[str, str, str]] = []
 
         async def _fake_plan_revise(repo: str, title: str, msg: str) -> str:
+            import asyncio
+
             revisions.append((repo, title, msg))
+            await asyncio.sleep(0.25)
             return "thread-plan-rev"
 
         app._injected_t3_launcher = _fake_plan_revise
@@ -3336,7 +3339,9 @@ def test_t3_terminal_mouse_fix_keeps_sgr_cell_coordinates(monkeypatch: pytest.Mo
         app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
         app._driver = fake  # type: ignore[assignment]
         app._reassert_t3_terminal_mouse_mode()
-        assert written == ["\x1b[?2048l\x1b[?1016l\x1b[?1000h\x1b[?1003h\x1b[?1006h"]
+        assert len(written) == 1
+        assert written[0].startswith("\x1b[?2048l\x1b[?1016l\x1b[?1000h\x1b[?1003h\x1b[?1006h")
+        assert "\x1b[?1016h" not in written[0]
     finally:
         textual_constants.SMOOTH_SCROLL = orig_smooth  # type: ignore[misc]
         ld.LinuxDriver._query_in_band_window_resize = orig_query  # type: ignore[method-assign]

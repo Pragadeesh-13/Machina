@@ -158,7 +158,7 @@ def test_record_run_demos_uses_exec_thread_with_selected_model(
     monkeypatch.setattr(
         demos.shutil,
         "which",
-        lambda name: "/usr/bin/t3" if name == "t3" else real_which(name),
+        lambda name: f"/usr/bin/{name}" if name in ("t3", "ffmpeg") else real_which(name),
     )
 
     results = record_run_demos(

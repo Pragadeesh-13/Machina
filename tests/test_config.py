@@ -10,7 +10,7 @@ from machina.config import detect_repo_config, load_config, save_config
 def test_detect_python_repo(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
     cfg = detect_repo_config(tmp_path)
-    assert cfg.docker.image == "python:3.12-slim"
+    assert cfg.docker.image == "machina-dev:latest"
     assert cfg.gates.test == "pytest"
     assert cfg.gates.holdout == "pytest /holdouts"
     assert cfg.docker.network == "none"

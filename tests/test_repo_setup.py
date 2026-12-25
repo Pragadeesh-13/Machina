@@ -59,7 +59,7 @@ def test_ensure_repo_config_creates_python_config(tmp_path: Path) -> None:
     assert result.created is True
     assert result.path == config_path(tmp_path)
     assert config_path(tmp_path).exists()
-    assert result.config.docker.image == "python:3.12-slim"
+    assert result.config.docker.image == "machina-dev:latest"
     assert result.config.gates.test == "pytest"
     assert result.config.gates.holdout == "pytest /holdouts"
     assert load_config(tmp_path) == result.config

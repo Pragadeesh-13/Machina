@@ -448,6 +448,10 @@ class MachinaEngine:
             else ""
         )
         stories = await self.store.list_stories(run_id)
+        story_summary = [
+            f"{story.id}: {story.title} — {story.story_text}"
+            for story in stories
+        ]
         ac_summary = [
             f"{ac.id}: Given {ac.given}, When {ac.when}, Then {ac.then}"
             for story in stories
@@ -463,6 +467,7 @@ class MachinaEngine:
             "branch_name": updated.branch_name,
             "worktree_path": updated.worktree_path,
             "contract": contract_text,
+            "stories": story_summary,
             "acceptance_criteria": ac_summary,
             "max_retries": updated.max_retries,
         }

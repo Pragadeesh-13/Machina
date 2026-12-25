@@ -60,6 +60,7 @@ def build_tester_prompt(
     holdouts_dir: str,
     tasks: list[dict[str, Any]],
     contract: str = "",
+    stories: list[str] | None = None,
     acceptance_criteria: list[str] | None = None,
 ) -> str:
     """Prompt for the Tester T3 thread: write hidden holdout tests without touching code."""
@@ -71,6 +72,12 @@ def build_tester_prompt(
             f"depends_on={task.get('depends_on') or []})"
         )
     tasks_text = "\n".join(task_lines) or "- (all tasks in machina_status)"
+    story_lines = [str(s) for s in (stories or []) if str(s).strip()]
+    stories_block = (
+        "User stories:\n" + "\n".join(f"- {s}" for s in story_lines) + "\n\n"
+        if story_lines
+        else ""
+    )
     ac_lines = list(acceptance_criteria or [])
     ac_text = "\n".join(f"- {ac}" for ac in ac_lines) or "- See .machina/runs/<run_id>/stories.yaml"
     contract_block = contract.strip() or "(see contract.md in the run directory)"
@@ -80,6 +87,7 @@ def build_tester_prompt(
         "edit application code, worktrees, or commits. Your only job is to write hidden, "
         "behavioral holdout tests that verify the acceptance criteria.\n\n"
         f"Tasks in this run:\n{tasks_text}\n\n"
+        f"{stories_block}"
         f"Acceptance criteria:\n{ac_text}\n\n"
         f"Interface contract:\n{contract_block}\n\n"
         f"Write each holdout file directly inside `{holdouts_dir}` (for example "
@@ -121,6 +129,12 @@ def build_task_prompt(
     task_id = str(brief.get("task_id") or "")
     worktree_path = str(brief.get("worktree_path") or "")
     allowed_files = brief.get("allowed_files") or []
+    story_lines = [str(s) for s in (brief.get("stories") or []) if str(s).strip()]
+    stories_block = (
+        "User stories:\n" + "\n".join(f"- {s}" for s in story_lines) + "\n\n"
+        if story_lines
+        else ""
+    )
     ac_lines = [str(ac) for ac in (brief.get("acceptance_criteria") or [])]
     ac_text = "\n".join(f"- {ac}" for ac in ac_lines) or "- See plan documents"
     contract = str(brief.get("contract") or "").strip() or "(see contract.md)"
@@ -144,6 +158,7 @@ def build_task_prompt(
         f"Allowed files: {allowed_files}\n\n"
         f"Interface contract (implement every signature, edge case, and error type exactly):\n"
         f"{contract}\n\n"
+        f"{stories_block}"
         f"Acceptance criteria:\n{ac_text}\n\n"
         f"Work ONLY inside this isolated git worktree: `{worktree_path}`\n"
         "Rules:\n"
@@ -213,4 +228,57 @@ def build_tester_repair_prompt(
         f"- After updating the holdout file(s), call `machina_submit_holdouts(run_id=\"{run_id}\", "
         f"task_id=\"{task_id}\", holdouts={{...}})` if available (Machina also rescans disk).\n"
         "- Reply with the updated file list and stop."
+    )
+
+
+def build_slop_reviewer_prompt(
+    *,
+    run_id: str,
+    task_id: str,
+    worktree_path: str,
+    allowed_files: list[str],
+    contract: str,
+    slop_summary: str,
+) -> str:
+    """Prompt for the read-only Slop Reviewer after a task passes Docker DoD + holdouts."""
+    return (
+        f"You are Machina's read-only Slop Reviewer for task `{task_id}` of run `{run_id}`.\n\n"
+        "The Exec worker's implementation ALREADY PASSED all Docker DoD and hidden holdout tests, "
+        "but Machina's deterministic static slop gate flagged structural issues.\n\n"
+        f"Task worktree (read-only): `{worktree_path}`\n"
+        f"Allowed files: {allowed_files}\n\n"
+        f"Interface contract (must NOT be broken):\n{contract.strip() or '(see contract.md)'}\n\n"
+        f"Deterministic static slop findings:\n{slop_summary.strip()}\n\n"
+        "Rules:\n"
+        "- READ-ONLY: do NOT edit any files or run git commands.\n"
+        "- NEVER read or inspect `.machina/runs/<run_id>/holdouts/`.\n"
+        "- Inspect the flagged files in the worktree and produce a concise, surgical refactoring "
+        "checklist for the Exec worker (exact file paths, function names, helpers to extract, "
+        "nesting to flatten, duplicate blocks to deduplicate, dead helpers or lint slop to remove).\n"
+        "- Preserve all public signatures, edge-case behaviors, and error types from the contract.\n"
+        "- Reply with ONLY the concise bulleted refactoring checklist."
+    )
+
+
+def build_slop_cleanup_prompt(
+    *,
+    run_id: str,
+    task_id: str,
+    worktree_path: str,
+    allowed_files: list[str],
+    reviewer_feedback: str,
+) -> str:
+    """Prompt for Exec's single bounded post-green refactoring pass from the Slop Reviewer."""
+    return (
+        f"Post-green Slop Cleanup Pass for task `{task_id}` of run `{run_id}`.\n\n"
+        "Your implementation already passed Docker DoD + holdouts. Apply the read-only Slop "
+        "Reviewer's refactoring suggestions below inside your isolated worktree without changing "
+        "any public signatures, edge-case behavior, or error types:\n\n"
+        f"Worktree: `{worktree_path}` (allowed_files={allowed_files})\n\n"
+        f"Slop Reviewer checklist:\n{reviewer_feedback.strip()}\n\n"
+        "Rules:\n"
+        "- Edit ONLY within `allowed_files` inside the worktree.\n"
+        "- Do NOT call `machina_verify_task` or `machina_merge_task` — Machina will automatically "
+        "re-verify in Docker and keep this cleanup only if all tests stay green and slop drops.\n"
+        "- Reply with a brief summary of the refactors applied and stop."
     )

@@ -19,7 +19,7 @@
 
   <!-- Header -->
   <text class="title" x="28" y="36">Verified correctness &amp; SLOP defect rate</text>
-  <text class="sub" x="28" y="55">95 Docker :ro holdouts + Ruff gate · 4 logical SLOP lines (96 → 0 defects)</text>
+  <text class="sub" x="28" y="55">59 Docker :ro holdouts + Ruff gate · 4 logical SLOP lines (60 → 0 defects)</text>
 
   <!-- Delta badge -->
   <rect class="badge-bg" x="424" y="20" width="90" height="26" rx="13"/>
@@ -49,8 +49,8 @@
   <circle cx="405" cy="95.0" r="5.5" fill="#a78bfa" stroke="#f4f4f5" stroke-width="1.4"/>
 
   <!-- Value labels -->
-  <text class="val-b" x="145" y="280.0" text-anchor="middle">0% (0/95 · lint fail)</text>
-  <text class="val-m" x="405" y="83.0" text-anchor="middle">100% (95/95 · 0 defects)</text>
+  <text class="val-b" x="145" y="280.0" text-anchor="middle">0% (0/59 · lint fail)</text>
+  <text class="val-m" x="405" y="83.0" text-anchor="middle">100% (59/59 · 0 defects)</text>
 
   <!-- X-axis labels -->
   <text class="xlab" x="145" y="324" text-anchor="middle">Without Machina</text>

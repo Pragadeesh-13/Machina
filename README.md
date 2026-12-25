@@ -65,12 +65,12 @@ Fresh **2026-12-25** large-feature benchmark: **3-subsystem Greeting Campaign En
 
 </details>
 
-- **Code clone &amp; duplication slop (GitClear):** `19` → **`10` duplicate 3-line blocks** (**−47% clones**) and `108` → **`92` repeated lines** (**−15%**).
-- **Code bloat &amp; comment noise (SlopCodeBench):** `1,245` → **`1,021` prod lines** (**−18% LOC bloat**) and `8` (`0.8%`) → **`3` (`0.3%`) comment lines** (**−62% noise**).
-- **Peak complexity &amp; god functions (SonarQube):** peak McCabe CC `48` → **`31`** (**−35%**), max nesting `8` → **`6`** (**−25%**), largest function `157` → **`121` lines** (**−23%**).
-- **SLOP efficiency (`timefli.es`, 4 logical prompt lines):** **`0` → `255` verified LOC/SLOP** and **`24,000` → `0` defects/KSLOP** (**−100% defect elimination**).
-- **Independent verification &amp; lint gates:** `0%` (`0/95` holdouts, Ruff lint **failed**) → **`100%`** (`95/95` Docker `:ro` holdouts, Ruff lint **passed**, AC `report.md` generated).
-- **Test coverage depth:** `47` → **`105` unit tests** (**2.23×**) and `0.38×` → **`0.75×` test-to-prod ratio** (**+97%**, `766` vs `473` test lines).
+- **Post-green Slop Gate &amp; Reviewer:** triggered on all 3 tasks (`T1: 30→2`, `T2: 11→2`, `T3: 9→2`), cutting internal slop score by **−88%** with zero test regressions.
+- **Clone &amp; static slop (GitClear / Ruff):** `17` (`4.4%`) → **`3` (`0.8%`) duplicate 3-line blocks** (**−82%**), `9` → **`0` Ruff slop findings** (**−100%**), `10` (`0.9%`) → **`0` comment noise lines** (**−100%**).
+- **Complexity &amp; god functions (SonarQube):** peak McCabe CC `26` → **`12`** (**−54%**), peak Cognitive CC `36` → **`20`** (avg `5.95` → **`4.39`**, **−26%**), god functions (&gt; 50 LOC) `6` (max `165`) → **`1` (max `60`, −64%)**, max nesting `5` → **`4`**.
+- **SLOP efficiency (`timefli.es`, 4 logical prompt lines):** **`0` → `320` verified LOC/SLOP** and **`15,000` → `0` defects/KSLOP** (**−100% defect elimination**).
+- **Independent verification &amp; lint gates:** `0%` (`0/59` holdouts, Ruff lint **failed**) → **`100%`** (`59/59` Docker `:ro` holdouts, Ruff lint **passed**, AC `report.md` generated).
+- **Test coverage depth:** `41` → **`131` unit tests** (**3.2×**) and `0.30×` → **`0.72×` test-to-prod ratio** (**2.4×**, `920` vs `416` test lines).
 
 *(LangGraph vs LLM-orchestrated sprint speed benchmark: **`129.3s` vs `322.2s`**, **2.49× faster** — [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).)*
 

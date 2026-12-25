@@ -1265,3 +1265,130 @@ async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passe
     assert len(t1_execs) == 2
     events = [ev.event_type for ev in store.events.get(run_id, [])]
     assert "orchestrator_tester_repaired" in events
+
+
+def test_slop_gate_detects_deep_nesting_zombies_and_clones(tmp_path: Path) -> None:
+    from machina.gates.slop import analyze_worktree_slop
+
+    sloppy = (
+        "def _unused_zombie(x):\n"
+        "    return x + 1\n\n"
+        "def process(a, b, c, d, e):\n"
+        "    if a:\n"
+        "        if b:\n"
+        "            if c:\n"
+        "                if d:\n"
+        "                    if e:\n"
+        "                        return a * b\n"
+        "    return 0\n"
+    )
+    (tmp_path / "mod.py").write_text(sloppy, encoding="utf-8")
+    rep = analyze_worktree_slop(tmp_path, ["mod.py"], run_ruff=False)
+    assert rep.triggered is True
+    assert rep.score > 0
+    assert rep.metrics["max_nesting"] == 5
+    assert rep.metrics["zombie_count"] == 1
+
+    clean = "def process(a: int, b: int) -> int:\n    return a * b\n"
+    (tmp_path / "mod.py").write_text(clean, encoding="utf-8")
+    rep_clean = analyze_worktree_slop(tmp_path, ["mod.py"], run_ruff=False)
+    assert rep_clean.triggered is False
+    assert rep_clean.score == 0
+
+
+@pytest.mark.asyncio
+async def test_slop_reviewer_cleans_up_and_reverts_when_broken(tmp_path: Path) -> None:
+    """Slop Gate accepts cleanup when tests pass & slop drops, and reverts if cleanup breaks tests."""
+    # Case 1: Slop Reviewer -> Exec refactors -> stays green & score drops -> accepted
+    repo1 = tmp_path / "r1"
+    repo1.mkdir()
+    _init_repo(repo1)
+    store1 = InMemoryStore()
+    cp1 = MemorySaver()
+    engine1 = MachinaEngine(store1, checkpointer=cp1, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run1 = "run-slop-accept"
+
+    sloppy_app = (
+        "def _dead_helper():\n    return 1\n\n"
+        "def multiply(a, b):\n"
+        "    if True:\n"
+        "        if True:\n"
+        "            if True:\n"
+        "                if True:\n"
+        "                    if True:\n"
+        "                        return a * b\n"
+        "    return 0\n"
+    )
+    clean_app = "def multiply(a, b):\n    return a * b\n"
+
+    class _SlopRuntime(ScriptedT3Runtime):
+        def __init__(self, *args: Any, break_on_cleanup: bool = False, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.break_on_cleanup = break_on_cleanup
+
+        async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
+            snap = await super().wait(thread_id, **kwargs)
+            if "slop-review" in thread_id:
+                return T3ThreadSnapshot(
+                    thread_id=thread_id,
+                    status="completed",
+                    raw={
+                        "messages": [
+                            {
+                                "role": "assistant",
+                                "text": "- Remove `_dead_helper` and flatten nested `if` blocks in `multiply`.",
+                            }
+                        ]
+                    },
+                )
+            return snap
+
+    def exec_accept(tid: str, wt: Path, attempt: int) -> None:
+        if tid == "T1":
+            (wt / "app.py").write_text(sloppy_app if attempt == 1 else clean_app, encoding="utf-8")
+        else:
+            (wt / "util.py").write_text("def square(x):\n    return x * x\n", encoding="utf-8")
+
+    await engine1.submit_plan(**_plan_kwargs(repo1, run1))
+    await engine1.approve_run(run1, approved=True)
+    await engine1.submit_holdouts(run1, {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"})
+    rt1 = _SlopRuntime(engine1, repo_path=repo1, run_id=run1, on_exec=exec_accept)
+    res1 = await run_t3_sprint(
+        engine1, run1, runtime=rt1, repo_path=repo1, auto_approve=True, timeout_seconds=10, poll_interval=0.01
+    )
+    assert res1["status"] == "completed"
+    ev1 = [ev.event_type for ev in store1.events.get(run1, [])]
+    assert "orchestrator_slop_reviewer_dispatched" in ev1
+    assert "orchestrator_slop_cleaned" in ev1
+    # Verify stories were inlined into Exec brief
+    t1_first_prompt = next(d["prompt"] for d in rt1.dispatches if d["title"].startswith("[exec T1]"))
+    assert "User stories:" in t1_first_prompt
+    assert "S1: Math helpers" in t1_first_prompt
+
+    # Case 2: Slop cleanup breaks tests -> deterministic rollback to green snapshot & still merges!
+    repo2 = tmp_path / "r2"
+    repo2.mkdir()
+    _init_repo(repo2)
+    store2 = InMemoryStore()
+    cp2 = MemorySaver()
+    engine2 = MachinaEngine(store2, checkpointer=cp2, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run2 = "run-slop-revert"
+
+    def exec_break(tid: str, wt: Path, attempt: int) -> None:
+        if tid == "T1":
+            broken = "def multiply(a, b):\n    return 999\n"
+            (wt / "app.py").write_text(sloppy_app if attempt == 1 else broken, encoding="utf-8")
+        else:
+            (wt / "util.py").write_text("def square(x):\n    return x * x\n", encoding="utf-8")
+
+    await engine2.submit_plan(**_plan_kwargs(repo2, run2))
+    await engine2.approve_run(run2, approved=True)
+    await engine2.submit_holdouts(run2, {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"})
+    rt2 = _SlopRuntime(engine2, repo_path=repo2, run_id=run2, on_exec=exec_break)
+    res2 = await run_t3_sprint(
+        engine2, run2, runtime=rt2, repo_path=repo2, auto_approve=True, timeout_seconds=10, poll_interval=0.01
+    )
+    assert res2["status"] == "completed"
+    assert sorted(res2["merged_tasks"]) == ["T1", "T2"]
+    ev2 = [ev.event_type for ev in store2.events.get(run2, [])]
+    assert "orchestrator_slop_reverted" in ev2

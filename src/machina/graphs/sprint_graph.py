@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import operator
+import re
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
@@ -44,10 +46,75 @@ from machina.t3_runtime import (
     T3ThreadTimeout,
 )
 from machina.workers.t3_prompts import (
+    build_arbiter_prompt,
     build_plan_prompt,
     build_task_prompt,
     build_tester_prompt,
+    build_tester_repair_prompt,
 )
+
+
+def _is_holdout_only_failure(trace: str) -> bool:
+    """Return True when lint/typecheck/unit tests passed and only holdouts failed."""
+    text = trace or ""
+    if "=== holdout" not in text:
+        return False
+    return not any(
+        marker in text for marker in ("=== lint", "=== typecheck", "=== test ")
+    )
+
+
+def _extract_last_assistant_text(raw: dict[str, Any] | None) -> str:
+    if not isinstance(raw, dict):
+        return ""
+    messages = raw.get("messages")
+    if not isinstance(messages, list):
+        return ""
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role and role != "assistant":
+            continue
+        text = msg.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts = [
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("text")
+            ]
+            joined = "\n".join(parts).strip()
+            if joined:
+                return joined
+    return ""
+
+
+def _parse_arbiter_verdict(snapshot: Any) -> tuple[str, str]:
+    """Parse `{\"verdict\": \"code\"|\"holdout\", \"hint\": \"...\"}` from an Arbiter snapshot."""
+    raw = getattr(snapshot, "raw", None)
+    text = _extract_last_assistant_text(raw)
+    if not text and isinstance(raw, dict) and raw.get("verdict"):
+        verdict = str(raw.get("verdict") or "code").strip().lower()
+        return ("holdout" if verdict == "holdout" else "code", str(raw.get("hint") or "").strip())
+    if text:
+        candidates = [text]
+        for match in re.finditer(r"\{[^{}]*\"verdict\"[^{}]*\}", text, flags=re.DOTALL):
+            candidates.insert(0, match.group(0))
+        for cand in candidates:
+            try:
+                parsed = json.loads(cand)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("verdict"):
+                verdict = str(parsed.get("verdict") or "code").strip().lower()
+                hint = str(parsed.get("hint") or "").strip()
+                return ("holdout" if verdict == "holdout" else "code", hint)
+    return ("code", "")
 
 
 class SprintGraphState(TypedDict, total=False):
@@ -103,6 +170,7 @@ def build_sprint_graph(
     rt = runtime or T3ThreadRuntime()
     engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=docker_runner)
     merge_gate_lock = asyncio.Lock()
+    metrics_lock = asyncio.Lock()
 
     async def _event(
         run_id: str,
@@ -126,27 +194,33 @@ def build_sprint_graph(
         worker_key: str,
         **fields: Any,
     ) -> dict[str, Any]:
-        run = await store.get_run(run_id)
-        if run is None:
-            return {}
-        metrics = dict(run.baseline_metrics or {})
-        workers = dict(metrics.get("orchestrator_workers") or {})
-        current = dict(workers.get(worker_key) or {})
-        current.update(fields)
-        workers[worker_key] = current
-        metrics["orchestrator_workers"] = workers
-        metrics["orchestrator_mode"] = "t3_langgraph"
-        await store.update_run_metrics(run_id, metrics)
-        return current
+        async with metrics_lock:
+            run = await store.get_run(run_id)
+            if run is None:
+                return {}
+            metrics = dict(run.baseline_metrics or {})
+            workers = dict(metrics.get("orchestrator_workers") or {})
+            current = dict(workers.get(worker_key) or {})
+            current.update(fields)
+            workers[worker_key] = current
+            metrics["orchestrator_workers"] = workers
+            metrics["orchestrator_mode"] = "t3_langgraph"
+            await store.update_run_metrics(run_id, metrics)
+            return current
 
     async def _set_metric(run_id: str, key: str, value: Any) -> None:
-        run = await store.get_run(run_id)
-        if run is None:
-            return
-        metrics = dict(run.baseline_metrics or {})
-        metrics[key] = value
-        metrics["orchestrator_mode"] = "t3_langgraph"
-        await store.update_run_metrics(run_id, metrics)
+        async with metrics_lock:
+            run = await store.get_run(run_id)
+            if run is None:
+                return
+            metrics = dict(run.baseline_metrics or {})
+            metrics[key] = value
+            metrics["orchestrator_mode"] = "t3_langgraph"
+            await store.update_run_metrics(run_id, metrics)
+
+    async def _update_task_status(run_id: str, task_id: str, message: str) -> None:
+        async with metrics_lock:
+            await engine.update_task_status(run_id, task_id, message)
 
     async def _mark_task_failed(
         run_id: str,
@@ -266,21 +340,24 @@ def build_sprint_graph(
             )
             run = await store.get_run(run_id)
         assert run is not None
+        if engine._is_run_aborted(run):
+            return {"status": "aborted"}
 
         tasks = await store.list_tasks(run_id)
-        if tasks or run.status in (
+        intent_text = str(state.get("intent") or "").strip()
+        if run.status in (
             RunStatus.AWAITING_APPROVAL,
             RunStatus.RUNNING,
             RunStatus.INTEGRATING,
             RunStatus.COMPLETED,
-        ):
+        ) or (tasks and not intent_text):
             return {
                 "repo_path": str(repo_path),
                 "profile": run.profile.value,
                 "plan_status": run.status.value,
             }
 
-        intent = str(state.get("intent") or "").strip()
+        intent = intent_text
         if not intent:
             return {
                 "status": "failed",
@@ -584,7 +661,8 @@ def build_sprint_graph(
                 if not matched:
                     matched = dict(files)
                 try:
-                    res = await engine.submit_holdouts(run_id, matched, task_id=task.id)
+                    async with metrics_lock:
+                        res = await engine.submit_holdouts(run_id, matched, task_id=task.id)
                     if task.id in (res.get("ready_tasks") or []):
                         submitted_tasks.append(task.id)
                 except Exception as exc:  # noqa: BLE001
@@ -686,7 +764,7 @@ def build_sprint_graph(
             attempts=0,
             thread_ids=[],
         )
-        await engine.update_task_status(
+        await _update_task_status(
             run_id, task_id, "Orchestrator claimed task and prepared isolated worktree."
         )
         await _event(
@@ -704,6 +782,9 @@ def build_sprint_graph(
         thread_id = ""
         thread_ids: list[str] = []
         trace = ""
+        arbiter_hint = ""
+        consecutive_holdout_failures = 0
+        arbiter_used = False
         attempt = 0
         max_retries = max(1, int(task.max_retries or 3))
 
@@ -731,7 +812,9 @@ def build_sprint_graph(
                 attempt=attempt,
                 max_retries=max_retries,
                 sanitized_trace=trace,
+                arbiter_hint=arbiter_hint,
             )
+            arbiter_hint = ""
             previous_run_id = ""
             if thread_id:
                 try:
@@ -800,7 +883,7 @@ def build_sprint_graph(
                 attempts=attempt,
             )
             await _set_metric(run_id, "exec_thread_id", thread_ids[0])
-            await engine.update_task_status(
+            await _update_task_status(
                 run_id,
                 task_id,
                 f"T3 Exec worker running on attempt {attempt}/{max_retries} (thread {thread_id}).",
@@ -984,6 +1067,162 @@ def build_sprint_graph(
                 },
                 task_id=task_id,
             )
+
+            if _is_holdout_only_failure(trace):
+                consecutive_holdout_failures += 1
+            else:
+                consecutive_holdout_failures = 0
+
+            if consecutive_holdout_failures >= 2 and not arbiter_used:
+                arbiter_used = True
+                arbiter_prompt = build_arbiter_prompt(
+                    run_id=run_id,
+                    task_id=task_id,
+                    worktree_path=worktree_path,
+                    holdouts_dir=str(holdouts_dir(repo_path, run_id)),
+                    allowed_files=list(brief.get("allowed_files") or []),
+                    contract=str(brief.get("contract") or ""),
+                    sanitized_trace=trace,
+                )
+                try:
+                    arb_disp = await rt.dispatch(
+                        repo_path=repo_path,
+                        title=f"[arbiter {task_id}] {(run.title or run_id)[:36]}",
+                        prompt_text=arbiter_prompt,
+                        provider=provider,
+                        model=model,
+                        thought_option_id=thought_option_id,
+                        thought_level=thought_level,
+                    )
+                    arb_tid = str(arb_disp.thread_id or "")
+                    if arb_tid:
+                        await _set_worker(
+                            run_id,
+                            f"arbiter:{task_id}",
+                            role="arbiter",
+                            task_id=task_id,
+                            thread_id=arb_tid,
+                            status="running",
+                        )
+                        await _event(
+                            run_id,
+                            "orchestrator_arbiter_dispatched",
+                            {"thread_id": arb_tid, "attempt": attempt},
+                            task_id=task_id,
+                        )
+                        arb_snap = await rt.wait(
+                            arb_tid,
+                            timeout_seconds=timeout,
+                            poll_interval=poll_interval,
+                            abort_check=lambda: _is_aborted(run_id),
+                            reason=f"Machina run aborted during arbiter for {task_id}",
+                        )
+                        verdict, hint = _parse_arbiter_verdict(arb_snap)
+                        await _set_worker(
+                            run_id,
+                            f"arbiter:{task_id}",
+                            status=arb_snap.status,
+                            verdict=verdict,
+                            hint=hint[:400],
+                        )
+                        await _event(
+                            run_id,
+                            "orchestrator_arbiter_verdict",
+                            {
+                                "thread_id": arb_tid,
+                                "verdict": verdict,
+                                "hint": hint[:400],
+                            },
+                            task_id=task_id,
+                        )
+                        if verdict == "holdout":
+                            repair_prompt = build_tester_repair_prompt(
+                                run_id=run_id,
+                                task_id=task_id,
+                                holdouts_dir=str(holdouts_dir(repo_path, run_id)),
+                                contract=str(brief.get("contract") or ""),
+                                arbiter_hint=hint,
+                            )
+                            rep_disp = await rt.dispatch(
+                                repo_path=repo_path,
+                                title=f"[tester-repair {task_id}] {(run.title or run_id)[:30]}",
+                                prompt_text=repair_prompt,
+                                provider=provider,
+                                model=model,
+                                thought_option_id=thought_option_id,
+                                thought_level=thought_level,
+                            )
+                            rep_tid = str(rep_disp.thread_id or "")
+                            if rep_tid:
+                                await _set_worker(
+                                    run_id,
+                                    f"tester-repair:{task_id}",
+                                    role="tester",
+                                    task_id=task_id,
+                                    thread_id=rep_tid,
+                                    status="running",
+                                )
+                                rep_snap = await rt.wait(
+                                    rep_tid,
+                                    timeout_seconds=timeout,
+                                    poll_interval=poll_interval,
+                                    abort_check=lambda: _is_aborted(run_id),
+                                    reason=f"Machina run aborted during holdout repair for {task_id}",
+                                )
+                                await _set_worker(
+                                    run_id,
+                                    f"tester-repair:{task_id}",
+                                    status=rep_snap.status,
+                                )
+                                repaired_files = await _read_holdout_files(repo_path, run_id)
+                                if rep_snap.is_success and repaired_files:
+                                    matched = {
+                                        name: content
+                                        for name, content in repaired_files.items()
+                                        if task_id.lower() in name.lower()
+                                    } or dict(repaired_files)
+                                    async with metrics_lock:
+                                        await engine.submit_holdouts(
+                                            run_id, matched, task_id=task_id
+                                        )
+                                    await _event(
+                                        run_id,
+                                        "orchestrator_tester_repaired",
+                                        {
+                                            "thread_id": rep_tid,
+                                            "files": sorted(matched),
+                                        },
+                                        task_id=task_id,
+                                    )
+                                    if (
+                                        verify_status == TaskStatus.ESCALATED.value
+                                        or attempts_recorded >= max_recorded
+                                    ):
+                                        await engine.resume_escalated_task(
+                                            run_id,
+                                            task_id,
+                                            action="grant_retries",
+                                            extra_retries=1,
+                                        )
+                                    verify = await engine.verify_task(run_id, task_id)
+                                    if verify.get("passed"):
+                                        break
+                                    trace = str(verify.get("sanitized_trace") or "")
+                                    verify_status = str(verify.get("status") or "")
+                                    attempts_recorded = int(verify.get("attempts") or attempt)
+                                    max_recorded = int(verify.get("max_retries") or max_retries)
+                        elif hint:
+                            arbiter_hint = hint
+                except (T3ThreadCancelled, T3ThreadTimeout):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    await _event(
+                        run_id,
+                        "orchestrator_arbiter_failed",
+                        {"error": str(exc)[:400]},
+                        task_id=task_id,
+                    )
+
             if (
                 verify_status == TaskStatus.ESCALATED.value
                 or attempts_recorded >= max_recorded
@@ -1014,7 +1253,7 @@ def build_sprint_graph(
                         }
                     ],
                 }
-            await engine.update_task_status(
+            await _update_task_status(
                 run_id,
                 task_id,
                 f"Verification failed (attempt {attempt}/{max_retries}) — retrying with T3 worker.",
@@ -1244,7 +1483,7 @@ def build_sprint_graph(
                         task_id=task_id,
                     )
             if retried:
-                return {"retry_task_ids": retried, "status": ""}
+                return {"retry_task_ids": retried, "status": "", "error": ""}
         return {"status": "failed", "error": "Escalated task(s) were not retried."}
 
     def route_after_escalation(state: SprintGraphState) -> str:
@@ -1274,6 +1513,7 @@ def build_sprint_graph(
             )
         return {
             "status": status,
+            "error": "" if run.status == RunStatus.COMPLETED else str(state.get("error") or ""),
             "pr_url": run.pr_url,
             "report_path": str(report_file) if report_file.exists() else None,
         }

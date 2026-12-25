@@ -364,9 +364,9 @@ def run_autonomous(
         str,
         typer.Option(
             "--engine",
-            help="Execution backend: openai (built-in LLM loop) or t3 (deterministic LangGraph-orchestrated T3 threads).",
+            help="Execution backend: t3 (deterministic LangGraph-orchestrated T3 threads) or openai (built-in LLM loop).",
         ),
-    ] = "openai",
+    ] = "t3",
     provider: Annotated[
         str,
         typer.Option("--provider", help="T3 provider instance id (engine=t3; defaults to repo config)."),
@@ -400,6 +400,8 @@ def run_autonomous(
 
     async def _run() -> dict[str, object]:
         async with MachinaStore() as store:
+            if engine_name == "t3":
+                await store.setup()
             engine_obj = MachinaEngine(store)
             if engine_name == "t3":
                 return await run_t3_sprint(
@@ -425,6 +427,8 @@ def run_autonomous(
         )
         if res.get("error"):
             console.print(f"[red]{res['error']}[/red]")
+        if res.get("status") in ("failed", "aborted"):
+            raise typer.Exit(code=1)
         return
     console.print(
         f"[green]Autonomous sprint finished[/green] run={run_id} status={res['status']} "

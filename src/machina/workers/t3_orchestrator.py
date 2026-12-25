@@ -208,6 +208,15 @@ async def summarize_sprint_state(
     status = str(data.get("status") or (run.status.value if run else "unknown"))
     if interrupts and status not in ("failed", "aborted", "completed"):
         status = "interrupted"
+    if tasks:
+        merged_tasks = [t.id for t in tasks if t.status.value == "merged"]
+        escalated_tasks = [t.id for t in tasks if t.status.value == "escalated"]
+        failed_tasks = [t.id for t in tasks if t.status.value == "failed"]
+    else:
+        merged_tasks = [str(t) for t in (data.get("merged_task_ids") or []) if str(t)]
+        escalated_tasks = [str(t) for t in (data.get("escalated_task_ids") or []) if str(t)]
+        failed_tasks = [str(t) for t in (data.get("failed_task_ids") or []) if str(t)]
+
     summary = {
         "run_id": run_id,
         "status": status,
@@ -220,21 +229,12 @@ async def summarize_sprint_state(
         ),
         "orchestrator_workers": workers if isinstance(workers, dict) else {},
         "task_results": list(data.get("task_results") or []),
-        "merged_tasks": [
-            str(t) for t in (data.get("merged_task_ids") or []) if str(t)
-        ]
-        or [t.id for t in tasks if t.status.value == "merged"],
-        "escalated_tasks": [
-            str(t) for t in (data.get("escalated_task_ids") or []) if str(t)
-        ]
-        or [t.id for t in tasks if t.status.value == "escalated"],
-        "failed_tasks": [
-            str(t) for t in (data.get("failed_task_ids") or []) if str(t)
-        ]
-        or [t.id for t in tasks if t.status.value == "failed"],
+        "merged_tasks": merged_tasks,
+        "escalated_tasks": escalated_tasks,
+        "failed_tasks": failed_tasks,
         "pr_url": (run.pr_url if run else None) or data.get("pr_url"),
         "report_path": data.get("report_path"),
-        "error": str(data.get("error") or ""),
+        "error": "" if status == "completed" else str(data.get("error") or ""),
         "wave_index": int(data.get("wave_index") or 0),
     }
     return summary

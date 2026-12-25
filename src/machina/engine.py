@@ -588,6 +588,11 @@ class MachinaEngine:
         if task_id and str(task_id).strip():
             clean_tid = str(task_id).strip()
             ready_set.add(clean_tid)
+            by_task = dict(metrics.get("holdouts_by_task") or {})
+            existing = {str(f) for f in (by_task.get(clean_tid) or []) if str(f)}
+            existing.update(written)
+            by_task[clean_tid] = sorted(existing)
+            metrics["holdouts_by_task"] = by_task
         else:
             ready_set.update(all_task_ids)
         files_set = {str(f) for f in (metrics.get("holdout_files") or []) if str(f)}
@@ -854,6 +859,18 @@ class MachinaEngine:
 
             if run_integration_check:
                 cfg = load_config(repo_path)
+                all_tasks_now = await self.store.list_tasks(run_id)
+                merged_or_current = {
+                    t.id for t in all_tasks_now if t.status == TaskStatus.MERGED
+                } | {task_id}
+                all_task_ids_now = {t.id for t in all_tasks_now}
+                # Scope intermediate integration checks to tasks merged so far;
+                # once all tasks are merged, pass None to run the entire holdouts dir.
+                int_holdout_scope = (
+                    None
+                    if all_task_ids_now and all_task_ids_now.issubset(merged_or_current)
+                    else merged_or_current
+                )
                 int_branch, int_wt = wm.create_worktree(
                     run_id, f"_int_{task_id}", run.integration_branch
                 )
@@ -868,6 +885,7 @@ class MachinaEngine:
                         config=cfg,
                         baseline_metrics=run.baseline_metrics,
                         gate_type=GateType.INTEGRATION,
+                        holdout_task_ids=int_holdout_scope,
                         docker_runner=self.docker_runner,
                         worktree_manager=wm,
                     )

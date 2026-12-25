@@ -71,8 +71,14 @@ from machina.sandbox.docker_runner import (
     probe_postgres_ready,
 )
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
+from machina.t3_runtime import T3ThreadRuntime
 from machina.t3_threads import interrupt_t3_threads
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
+from machina.workers.t3_orchestrator import (
+    resume_t3_sprint,
+    run_t3_sprint,
+    sprint_thread_id,
+)
 
 LOGO_FULL = [
     "███╗   ███╗ █████╗  ██████╗██╗  ██╗██╗███╗   ██╗ █████╗ ",
@@ -1047,6 +1053,7 @@ class MachinaTUI(App[None]):
         store: MachinaStore | None = None,
         planner: LLMPlanner | None = None,
         t3_launcher: Any = None,
+        t3_runtime: Any = None,
         t3_catalog: list[T3ProviderOption] | None = None,
     ) -> None:
         super().__init__()
@@ -1055,10 +1062,11 @@ class MachinaTUI(App[None]):
         self._managed_store: MachinaStore | None = None
         self._injected_planner = planner
         self._injected_t3_launcher = t3_launcher
+        self._injected_t3_runtime = t3_runtime
         self._injected_t3_catalog = t3_catalog
         self._t3_catalog: list[T3ProviderOption] = []
         self._visible_model_options: list[tuple[T3ProviderOption, T3ModelOption]] = []
-        self._exec_dispatch_inflight: set[str] = set()
+        self._orchestrator_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pr_details_cache: dict[str, tuple[float, dict[str, Any] | None, str]] = {}
         self._refresh_lock = asyncio.Lock()
         self._revealed_turns: dict[str, int] = {}
@@ -1337,6 +1345,8 @@ class MachinaTUI(App[None]):
             )
 
     async def on_unmount(self) -> None:
+        for rid in list(self._orchestrator_tasks):
+            self._cancel_orchestrator_task(rid)
         with contextlib.suppress(Exception):
             self._driver.write("\x1b[?25h\x1b[0 q")
         await self._close_managed_store()
@@ -2472,23 +2482,10 @@ class MachinaTUI(App[None]):
                     ttl=3.0,
                 )
                 return True
-            await self._confirm_plan_and_dispatch_exec(active)
+            await self._confirm_plan_via_langgraph(active)
             return True
         if widget_id == "act-reject":
-            try:
-                async def _reject(s: MachinaStore) -> dict[str, Any]:
-                    return await MachinaEngine(s).approve_run(active.id, approved=False)
-
-                res = await self._with_store(_reject)
-                await self._refresh_state()
-                self._show(
-                    Text(
-                        f"✗ Rejected {active.title or active.id} · {res['status']}",
-                        style="#f38ba8",
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._show(Text(f"Reject failed: {exc}", style="#f38ba8"))
+            await self._reject_plan_via_langgraph(active)
             return True
         if widget_id == "act-open-pr":
             await self._open_pr_in_browser(active)
@@ -2514,7 +2511,9 @@ class MachinaTUI(App[None]):
                 "act-manual-fix": "manual_fix",
                 "act-abort": "abort",
             }
-            await self._handle_slash_command(f"/resume {task_id} {action_map[widget_id]}")
+            await self._resume_escalation_via_langgraph(
+                active, task_id, action=action_map[widget_id]
+            )
             return True
         return False
 
@@ -3849,6 +3848,7 @@ class MachinaTUI(App[None]):
                     )
 
         try:
+            self._cancel_orchestrator_task(run.id)
             thread_ids = self._interruptible_thread_ids(run)
             self._retire_aborted_threads(thread_ids)
             interrupt_task = (
@@ -3947,9 +3947,9 @@ class MachinaTUI(App[None]):
                 {"message": "User aborted run"},
             )
 
+        self._cancel_orchestrator_task(run.id)
         thread_ids = self._interruptible_thread_ids(run)
         self._retire_aborted_threads(thread_ids)
-        self._exec_dispatch_inflight.discard(run.id)
         try:
             coros: list[Any] = [self._with_store(_abort)]
             if thread_ids:
@@ -7399,7 +7399,6 @@ class MachinaTUI(App[None]):
     async def _refresh_state(self, force: bool = False) -> None:
         async with self._refresh_lock:
             await self._refresh_state_locked(force)
-        await self._maybe_auto_dispatch_executor()
 
     async def _refresh_state_locked(self, force: bool = False) -> None:
         self._refresh_gen += 1
@@ -7475,29 +7474,6 @@ class MachinaTUI(App[None]):
 
         self._update_sidebar(force=force)
         self._render_live_board(force=force)
-
-    async def _maybe_auto_dispatch_executor(self) -> None:
-        """After Confirm unlocks Wave 0, automatically dispatch the Executor with no extra click."""
-        if self._new_run_page:
-            return
-        active = self._active_run()
-        if active is None or self._is_fast_run(active):
-            return
-        if active.status != RunStatus.RUNNING:
-            return
-        if active.id in self._exec_dispatch_inflight:
-            return
-        metrics = active.baseline_metrics or {}
-        if metrics.get("exec_status") or metrics.get("exec_thread_id"):
-            return
-        ready_ids = [t.id for t in self.active_tasks if t.status == TaskStatus.READY]
-        if not ready_ids:
-            return
-        self._exec_dispatch_inflight.add(active.id)
-        try:
-            await self._dispatch_exec_for_run(active, ready_ids)
-        finally:
-            self._exec_dispatch_inflight.discard(active.id)
 
     def _show(self, content: Text | str, *, ttl: float | None = None) -> None:
         self._show_gen += 1
@@ -7591,82 +7567,6 @@ class MachinaTUI(App[None]):
             self._show(
                 Text(f"✓ Detached {selector} ({len(updated)} remaining).", style="#a6e3a1")
             )
-
-    def _build_handoff_prompt(
-        self, profile: RunProfile, intent: str, review_docs_text: str = ""
-    ) -> str:
-        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
-        if review_docs_text.strip():
-            return (
-                f"Execute the approved `{profile.value}` run in `{self.repo_path}` "
-                "using the registered `machina` MCP server.\n\n"
-                f"Request: {formatted_intent}\n\n"
-                "IMPORTANT: The user already reviewed and approved the DoR, DoD, and "
-                "Acceptance Criteria below in the planning phase. Do NOT re-plan from "
-                "scratch and do NOT ask the user to approve DoR again.\n\n"
-                "Follow these steps strictly:\n"
-                "1. Register the pre-approved stories/ACs/tasks below via "
-                "`machina_submit_plan(...)`.\n"
-                "2. Implement each task inside its isolated worktree (`machina_claim_task`), "
-                "streaming brief progress via `machina_report_status`.\n"
-                "3. Verify each task against the approved DoD & holdout tests "
-                "(`machina_verify_task`) and integrate (`machina_merge_task`).\n"
-                "4. Send your final summary via `machina_log_output` in clean Markdown "
-                "(headings, bullet lists, inline code, verification results, PR link) "
-                "— never a dense single paragraph.\n\n"
-                f"{review_docs_text.strip()}"
-            )
-        return (
-            f"Use the registered `machina` MCP server to execute a `{profile.value}` run "
-            f"in `{self.repo_path}`.\n\n"
-            f"Request: {formatted_intent}\n\n"
-            "Follow all Machina stages strictly:\n"
-            "1. Call `machina_submit_plan` with user stories, Given/When/Then ACs, contract, "
-            "task DAG, and hidden holdout tests.\n"
-            "2. Stop after submitting and let the user review the plan and click Confirm in "
-            "Machina; only then continue.\n"
-            "3. For each ready task: `machina_claim_task`, stream concise progress via "
-            "`machina_report_status`, implement inside the isolated worktree, verify with "
-            "`machina_verify_task`, and merge with `machina_merge_task`.\n"
-            "4. Send your final summary via `machina_log_output` in clean Markdown "
-            "(headings, bullet lists, inline code, verification results, PR link) "
-            "— never a dense single paragraph."
-        )
-
-    async def _show_handoff(
-        self,
-        profile: RunProfile,
-        intent: str,
-        review_docs_text: str = "",
-        *,
-        continue_run_id: str | None = None,
-        auto_send: bool = False,
-    ) -> None:
-        prompt_text = self._build_handoff_prompt(
-            profile, intent, review_docs_text=review_docs_text
-        )
-        self._pending_handoff = (profile, intent, prompt_text)
-        self._pending_handoff_fast = False
-        self._pending_handoff_run_id = continue_run_id
-        self._planning_in_progress = False
-        self._plan_started_at = None
-        self._attached_images.clear()
-        await self._refresh_attachments_bar()
-        self._set_guided_profile(None)
-        self.query_one("#ho-thread", Input).value = self._t3_exec_thread_id
-        if auto_send:
-            await self._handle_handoff_action("ho-send-t3")
-            return
-        hdr = (
-            f"Continue {continue_run_id} · {profile.value} · {self.repo_path.name}"
-            if continue_run_id
-            else f"Ready prompt · {profile.value} · {self.repo_path.name}"
-        )
-        self.query_one("#handoff-title", Static).update(hdr)
-        self.query_one("#handoff-prompt", Static).update(Text(prompt_text))
-        self.query_one("#handoff-box", Vertical).display = True
-        self._update_agent_thread_status()
-        self._render_live_board(force=True)
 
     def _hide_handoff(self) -> None:
         self._pending_handoff = None
@@ -8047,451 +7947,304 @@ class MachinaTUI(App[None]):
             ttl=4.5,
         )
 
-    async def _dispatch_plan_for_run(
-        self,
-        run: RunRecord,
-        intent: str,
-        *,
-        is_revision: bool = False,
-    ) -> None:
-        """Dispatch the Planning Agent on the Plan thread to populate/revise a real run."""
-        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
-        self._attached_images.clear()
-        await self._refresh_attachments_bar()
+    def _cancel_orchestrator_task(self, run_id: str) -> None:
+        task = self._orchestrator_tasks.pop(run_id, None)
+        if task is not None and not task.done():
+            task.cancel()
 
-        repo = run.repo_path or str(self.repo_path)
-        title = (
-            f"[revise] {(run.title or run.id)[:44]}"
-            if is_revision
-            else f"[plan:{run.profile.value}] {(run.title or run.id)[:40]}"
+    def _resolve_tui_t3_options(self) -> tuple[str, str, str, str | None]:
+        try:
+            prov = self.query_one("#ho-provider", Input).value.strip() or self._t3_provider.strip()
+            model = self.query_one("#ho-model", Input).value.strip() or self._t3_model.strip()
+        except Exception:  # noqa: BLE001
+            prov = self._t3_provider.strip()
+            model = self._t3_model.strip()
+        think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+        return prov, model, think_option_id, think_value
+
+    def _schedule_orchestrator_refresh(self) -> None:
+        if not self.is_mounted:
+            return
+        with contextlib.suppress(Exception):
+            asyncio.get_running_loop().create_task(self._refresh_state(force=True))
+
+    def _launch_langgraph_sprint(
+        self,
+        run_id: str,
+        *,
+        repo_path: str | Path | None = None,
+        profile: str | None = None,
+        intent: str = "",
+        title: str = "",
+        auto_approve: bool = False,
+        resume_value: Any | None = None,
+    ) -> asyncio.Task[Any]:
+        """Run or resume the deterministic LangGraph sprint orchestrator in the background."""
+        existing = self._orchestrator_tasks.get(run_id)
+        if existing is not None and not existing.done():
+            if resume_value is None:
+                return existing
+            existing.cancel()
+
+        prov, model, think_option_id, think_value = self._resolve_tui_t3_options()
+        repo = str(Path(repo_path or self.repo_path).resolve())
+
+        def _on_event(event_type: str, payload: dict[str, Any], _task_id: str | None) -> None:
+            if event_type == "orchestrator_plan_dispatched":
+                tid = str(payload.get("thread_id") or "")
+                if tid:
+                    self._persist_t3_thread("plan", tid)
+            elif event_type == "orchestrator_worker_dispatched":
+                tid = str(payload.get("thread_id") or "")
+                if tid:
+                    self._persist_t3_thread("exec", tid)
+            self._schedule_orchestrator_refresh()
+
+        async def _runner() -> dict[str, Any]:
+            if resume_value is None and not auto_approve:
+                self._planning_in_progress = True
+                self._plan_started_at = time.monotonic()
+                self._update_agent_thread_status()
+                self._show(
+                    Text("✦ LangGraph orchestrator started — planning…", style="bold #c4b5fd"),
+                    ttl=4.5,
+                )
+            try:
+                rt = self._injected_t3_runtime or T3ThreadRuntime()
+
+                async def _exec(s: MachinaStore) -> dict[str, Any]:
+                    engine_obj = MachinaEngine(s)
+                    if resume_value is not None:
+                        return await resume_t3_sprint(
+                            engine_obj,
+                            run_id,
+                            resume_value,
+                            runtime=rt,
+                            event_callback=_on_event,
+                        )
+                    return await run_t3_sprint(
+                        engine_obj,
+                        run_id,
+                        runtime=rt,
+                        repo_path=repo,
+                        profile=profile,
+                        intent=intent,
+                        title=title,
+                        provider=prov,
+                        model=model,
+                        thought_option_id=think_option_id,
+                        thought_level=think_value,
+                        auto_approve=auto_approve,
+                        human_escalation=True,
+                        event_callback=_on_event,
+                    )
+
+                res = await self._with_store(_exec)
+                self._planning_in_progress = False
+                self._plan_started_at = None
+                self._update_agent_thread_status()
+                with contextlib.suppress(Exception):
+                    await self._refresh_state(force=True)
+                status = str(res.get("status") or "")
+                if res.get("interrupted"):
+                    payloads = res.get("interrupt_payloads") or []
+                    kind = payloads[0].get("type") if payloads and isinstance(payloads[0], dict) else ""
+                    if kind == "await_plan_approval":
+                        self._show(
+                            Text("✓ Plan ready — click Confirm or Reject.", style="#a6e3a1"),
+                            ttl=6.0,
+                        )
+                    elif kind == "task_escalation":
+                        esc = ", ".join(res.get("escalated_tasks") or []) or "task"
+                        self._show(
+                            Text(
+                                f"⚠ Escalated ({esc}) — click Grant +2 Retries or Abort.",
+                                style="#fbbf24",
+                            ),
+                            ttl=8.0,
+                        )
+                elif status == "completed":
+                    self._show(
+                        Text(f"✓ Sprint completed: {title or run_id}", style="#a6e3a1"),
+                        ttl=6.0,
+                    )
+                elif status == "failed":
+                    err = str(res.get("error") or "orchestration failed")
+                    self._show(Text(f"✗ Sprint failed: {err}", style="#f38ba8"), ttl=8.0)
+                return res
+            except asyncio.CancelledError:
+                self._planning_in_progress = False
+                self._plan_started_at = None
+                self._update_agent_thread_status()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._planning_in_progress = False
+                self._plan_started_at = None
+                self._update_agent_thread_status()
+                self._show(Text(f"✗ LangGraph orchestrator error: {exc}", style="#f38ba8"), ttl=8.0)
+                return {"run_id": run_id, "status": "failed", "error": str(exc)}
+            finally:
+                if self._orchestrator_tasks.get(run_id) is asyncio.current_task():
+                    self._orchestrator_tasks.pop(run_id, None)
+
+        task = asyncio.create_task(_runner())
+        self._orchestrator_tasks[run_id] = task
+        return task
+
+    async def _has_sprint_interrupt(self, run_id: str) -> bool:
+        from machina.graphs.sprint_graph import build_sprint_graph
+
+        async def _check(s: MachinaStore) -> bool:
+            graph = build_sprint_graph(s, s.checkpointer())
+            snap = await graph.aget_state({"configurable": {"thread_id": sprint_thread_id(run_id)}})
+            return bool(getattr(snap, "next", None))
+
+        try:
+            return bool(await self._with_store(_check))
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _confirm_plan_via_langgraph(self, active: RunRecord) -> None:
+        """Confirm the plan and run the deterministic LangGraph sprint."""
+        run_label = active.title or active.id
+        has_interrupt = await self._has_sprint_interrupt(active.id)
+        self._show(
+            Text(
+                f"✓ Confirmed {run_label} — starting LangGraph sprint (Tester ∥ Exec)…",
+                style="#a6e3a1",
+            ),
+            ttl=4.5,
         )
-        if is_revision:
-            prompt_text = (
-                f"Revise the plan for Machina run `{run.id}` (`{run.profile.value}`) in `{repo}`.\n\n"
-                f"User revision request: {formatted_intent}\n\n"
-                "Stream ONE milestone at a time in this exact order using "
-                f'`machina_fast_status(run_id="{run.id}", message="...")`; wait for each call '
-                "to finish before starting the next phase, and never combine phases in one update:\n"
-                '  1. "Drafting user stories…"\n'
-                '  2. "Drafting acceptance criteria…"\n'
-                '  3. "Drafting Definition of Ready & Definition of Done…"\n'
-                '  4. "Building task DAG…"\n'
-                '  5. "Writing hidden holdout tests…"\n'
-                "Send a concise `machina_fast_status` update before every major step — never sit "
-                "silent for long stretches; these updates appear live in the Planner Conversation.\n"
-                "PLANNING FAN-OUT / FAN-IN: when your provider can spawn child subagents, "
-                "orchestrate them under THIS SAME plan thread (never launch separate top-level "
-                "threads). First as lead refresh the high-level story list + AC-ID boundaries; then "
-                "FAN OUT independent subsets — per-story Given/When/Then AC drafting, contract "
-                "sections, request-specific DoR/DoD items, and (once ACs are finalized) hidden "
-                "holdout tests per AC batch — using "
-                f'`machina_fast_status(run_id="{run.id}", message="...", worker="<label>")` for '
-                "each subagent's live progress (e.g. worker='story S1', worker='contract', "
-                "worker='holdouts AC-1..AC-3') and worker='lead' for wave start/fan-in updates. "
-                "Wait for all children, FAN IN and reconcile their outputs yourself, enforce exact "
-                "1-to-1 holdout coverage for every finalized acceptance criterion, then submit ONE "
-                "plan. Fall back to doing these steps sequentially yourself if child subagents are "
-                "unavailable.\n"
-                "As soon as each task is drafted, call "
-                f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
-                'description="...", depends_on=[...], allowed_files=[...], '
-                'message="Planning T1: ...")` via the `machina` MCP server, one task at a time '
-                "before drafting the next, so Machina shows every task progressively.\n"
-                "Update the user stories, Given/When/Then Acceptance Criteria, contract, "
-                "request-specific Definition of Ready and Definition of Done items, and task DAG "
-                "based on this feedback (OMIT `holdouts` — the Tester agent writes them on this "
-                "warm Plan thread after the user approves). Keep the DAG as wide as "
-                "possible without shared-file conflicts: independent tasks with non-overlapping "
-                "allowed_files should have no depends_on so they run as parallel subagents; "
-                "add depends_on only for real ordering/shared-file constraints. Then call "
-                f'`machina_submit_plan(run_id="{run.id}", ...)` via the `machina` MCP server.\n'
-                "Stop after submitting the updated plan — do NOT run any checks or implement "
-                "code; Machina will show the updated plan for the user to review and Confirm."
+        if has_interrupt:
+            self._launch_langgraph_sprint(
+                active.id,
+                repo_path=active.repo_path or str(self.repo_path),
+                profile=active.profile.value,
+                title=active.title,
+                resume_value={"approved": True},
             )
         else:
-            prompt_text = (
-                f"Plan Machina run `{run.id}` (`{run.profile.value}`) in `{repo}`.\n\n"
-                f"Request: {formatted_intent}\n\n"
-                "FIRST STEP (spawn a tiny dedicated Title subagent immediately in parallel): "
-                "have the Title subagent ONLY rephrase the user request into a short 3-6 word "
-                f'title and call `machina_set_title(run_id="{run.id}", title="...")` right away '
-                "while you begin planning — do not block on it.\n\n"
-                "Stream ONE milestone at a time in this exact order using "
-                f'`machina_fast_status(run_id="{run.id}", message="...")`; wait for each call '
-                "to finish before starting the next phase, and never combine phases in one update:\n"
-                '  1. "Drafting user stories…"\n'
-                '  2. "Drafting acceptance criteria…"\n'
-                '  3. "Drafting Definition of Ready & Definition of Done…"\n'
-                '  4. "Building task DAG…"\n'
-                '  5. "Writing hidden holdout tests…"\n'
-                '  6. "Submitting plan for review…"\n'
-                "Send a concise `machina_fast_status` update before every major step — never sit "
-                "silent for long stretches; these updates appear live in the Planner Conversation.\n"
-                "STREAMING PLANNING PIPELINE (Plan thread — do NOT write holdouts yet):\n"
-                "Run ONE focused agent per stage as a streaming assembly line under THIS SAME "
-                "plan thread (never launch separate top-level threads). As soon as the Story "
-                "agent finishes ONE story (e.g. Story A), immediately hand Story A to the single "
-                "AC agent while the Story agent continues writing Story B; as soon as ACs for A "
-                "are ready, hand them to the DoR/DoD agent, then to the Contract & DAG agent. "
-                "Do NOT wait for all stories to finish before starting ACs. Stream live progress "
-                f'with `machina_fast_status(run_id="{run.id}", message="...", worker="<role>")` '
-                "using worker='Story', worker='AC', worker='DoR/DoD', worker='Contract/DAG', and "
-                "worker='lead'. The AC agent MUST always name the exact AC ID and Story in its "
-                'status updates (e.g. "Writing AC-01 for Story A", "Writing AC-02 for Story B"). '
-                "Fall back to sequential steps if child subagents are unavailable.\n"
-                "As soon as each task is drafted, call "
-                f'`machina_plan_task(run_id="{run.id}", task_id="T1", title="...", '
-                'description="...", depends_on=[...], allowed_files=[...], '
-                'message="Planning T1: ...")` via the `machina` MCP server, one task at a time '
-                "before drafting the next, so Machina shows every task progressively.\n"
-                "Produce:\n"
-                "- User stories with Given/When/Then Acceptance Criteria.\n"
-                "- Interface contract and task DAG. Split the work into as many tasks as needed "
-                "(T1..Tn) — never collapse multi-area or multi-story work into one catch-all task.\n"
-                "- Prefer WIDE PARALLEL WAVES: when parts of the request touch different files "
-                "or modules and have no real ordering dependency, make them sibling tasks with "
-                "no `depends_on` between them and non-overlapping `allowed_files` so the "
-                "executor can run them simultaneously with parallel subagents. Only add "
-                "`depends_on` when a task truly needs another task's output, a shared-file "
-                "change, or a later integration step; if tasks must edit the same file, "
-                "serialize them explicitly in the dependency chain. Maximize independent "
-                "READY tasks in Wave 0 wherever the request can be split cleanly across files.\n"
-                "- Request-specific `definition_of_ready` and `definition_of_done` lists: each item "
-                "must name concrete behaviors, AC IDs, files, commands, or checks for THIS request "
-                "(no generic boilerplate). Pass both lists to `machina_submit_plan`.\n"
-                "- OMIT `holdouts` when calling `machina_submit_plan` — after the user approves "
-                "the plan, Machina will resume THIS SAME warm Plan thread as the Tester agent to "
-                "write hidden holdouts in parallel with Exec.\n"
-                "Then call "
-                f'`machina_submit_plan(run_id="{run.id}", title="<short 3-6 word title>", ...)` '
-                "via the `machina` MCP server.\n"
-                "Stop after submitting the plan — do NOT run any automated checks or start "
-                "implementing code; Machina will show the plan for the user to review and Confirm."
+            self._launch_langgraph_sprint(
+                active.id,
+                repo_path=active.repo_path or str(self.repo_path),
+                profile=active.profile.value,
+                title=active.title,
+                auto_approve=True,
             )
 
-        existing_plan_tid = self._t3_plan_thread_id or None
+    async def _reject_plan_via_langgraph(self, active: RunRecord) -> None:
+        """Reject the plan via LangGraph interrupt (or direct engine fallback)."""
+        self._cancel_orchestrator_task(active.id)
         try:
-            prov = self.query_one("#ho-provider", Input).value.strip() or self._t3_provider.strip()
-            model = self.query_one("#ho-model", Input).value.strip() or self._t3_model.strip()
-        except Exception:  # noqa: BLE001
-            prov = self._t3_provider.strip()
-            model = self._t3_model.strip()
-        dispatch_prov = prov
-        dispatch_model = model
-        if existing_plan_tid and self._t3_selection_auto:
-            dispatch_prov = ""
-            dispatch_model = ""
-
-        self._planning_in_progress = True
-        self._plan_started_at = time.monotonic()
-        self._update_agent_thread_status()
-        status_lbl = (
-            "Dispatching planning agent (revising)…"
-            if is_revision
-            else "Dispatching planning agent…"
-        )
-        self._show(Text(f"✦ {status_lbl}", style="bold #c4b5fd"), ttl=4.5)
-
-        async def _set_plan_meta(plan_status: str, plan_tid: str | None = None, log_ev: bool = False) -> None:
-            async def _upd(s: MachinaStore) -> None:
-                cur = await s.get_run(run.id)
-                if cur is None:
-                    return
-                m = dict(cur.baseline_metrics or {})
-                m["plan_status"] = plan_status
-                if plan_tid:
-                    m["plan_thread_id"] = plan_tid
-                await s.update_run_metrics(run.id, m)
-                if log_ev:
-                    await s.append_event(
-                        run.id,
-                        "plan_dispatched",
-                        {"thread_id": plan_tid or "", "is_revision": is_revision},
-                    )
-
-            with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
-                await self._with_store(_upd)
-                await self._refresh_state(force=True)
-
-        await _set_plan_meta(status_lbl)
-
-        try:
-            if self._injected_t3_launcher is not None:
-                thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
+            has_interrupt = await self._has_sprint_interrupt(active.id)
+            if has_interrupt:
+                task = self._launch_langgraph_sprint(
+                    active.id,
+                    repo_path=active.repo_path or str(self.repo_path),
+                    profile=active.profile.value,
+                    title=active.title,
+                    resume_value={"approved": False},
+                )
+                await task
             else:
-                think_option_id, think_value = self._thinking_dispatch_option(
-                    dispatch_prov, dispatch_model
-                )
-                result = await asyncio.to_thread(
-                    dispatch_t3_prompt,
-                    repo_path=repo,
-                    title=title,
-                    prompt_text=prompt_text,
-                    existing_thread_id=existing_plan_tid,
-                    provider=dispatch_prov,
-                    model=dispatch_model,
-                    thought_option_id=think_option_id,
-                    thought_level=think_value,
-                    timeout=30,
-                    which_fn=shutil.which,
-                    run_fn=subprocess.run,
-                )
-                thread_id = result.thread_id
-            if thread_id:
-                self._persist_t3_thread("plan", str(thread_id))
-            dispatched_msg = (
-                "Planning agent dispatched — revising plan…"
-                if is_revision
-                else "Planning agent dispatched — starting plan…"
-            )
-            await _set_plan_meta(dispatched_msg, str(thread_id or ""), log_ev=True)
-        except Exception as exc:  # noqa: BLE001
-            await _set_plan_meta(f"✗ Planning dispatch failed: {exc}")
-            self._show(Text(f"✗ Could not launch planning agent: {exc}", style="#f38ba8"))
-        finally:
-            self._planning_in_progress = False
-            self._plan_started_at = None
-            self._update_agent_thread_status()
+                async def _reject(s: MachinaStore) -> dict[str, Any]:
+                    return await MachinaEngine(s).approve_run(active.id, approved=False)
 
-    async def _confirm_plan_and_dispatch_exec(self, active: RunRecord) -> None:
-        """Approve the confirmed plan, unlock Wave 0, and dispatch Exec ∥ Tester in parallel."""
-        self._exec_dispatch_inflight.add(active.id)
-        try:
-            async def _approve(s: MachinaStore) -> dict[str, Any]:
-                return await MachinaEngine(s).approve_run(active.id, approved=True)
-
-            res = await self._with_store(_approve)
+                await self._with_store(_reject)
             await self._refresh_state(force=True)
-            ready_ids = [str(t) for t in (res.get("ready_tasks") or [])]
-            run_label = active.title or active.id
             self._show(
-                Text(
-                    f"✓ Confirmed {run_label} — launching Exec thread & Tester agent in parallel…",
-                    style="#a6e3a1",
-                ),
-                ttl=4.5,
-            )
-            await asyncio.gather(
-                self._dispatch_exec_for_run(active, ready_ids),
-                self._dispatch_tester_for_run(active),
-                return_exceptions=True,
+                Text(f"✗ Rejected {active.title or active.id} · aborted", style="#f38ba8")
             )
         except Exception as exc:  # noqa: BLE001
-            self._show(Text(f"Confirm failed: {exc}", style="#f38ba8"))
-        finally:
-            self._exec_dispatch_inflight.discard(active.id)
+            self._show(Text(f"Reject failed: {exc}", style="#f38ba8"))
 
-    async def _dispatch_tester_for_run(self, active: RunRecord) -> None:
-        """Resume the warm Plan thread as the Tester agent to write holdouts in parallel with Exec."""
-        metrics = dict(active.baseline_metrics or {})
-        if str(metrics.get("holdouts_status") or "").strip().lower() == "ready":
-            return
-        repo = active.repo_path or str(self.repo_path)
-        run_label = active.title or active.id
-        task_ids = [t.id for t in self.active_tasks] or []
-        task_list = ", ".join(task_ids) if task_ids else "all tasks in `machina_status`"
-        plan_tid = str(metrics.get("plan_thread_id") or self._t3_plan_thread_id or "").strip() or None
-        title = f"[tester] {run_label[:46]}"
-        prompt_text = (
-            f"The user has APPROVED Machina run `{active.id}` ({run_label}) in `{repo}`.\n\n"
-            "You are continuing on the WARM Plan thread as the **Tester Agent**. "
-            "The Exec Agent is ALREADY coding in parallel on a separate thread — do NOT edit "
-            "application code and do NOT touch task worktrees.\n\n"
-            f"Write hidden holdout tests for: {task_list}\n\n"
-            "1. FAN OUT parallel child subagents under THIS SAME Plan thread (one per task "
-            "or AC batch) so holdout writing finishes as fast as possible.\n"
-            "2. As each task's holdout tests are finished, immediately call:\n"
-            f'   `machina_submit_holdouts(run_id="{active.id}", task_id="T…", holdouts={{...}})`\n'
-            "   so the Exec Agent's `machina_verify_task` gate unlocks for that task right away "
-            "without waiting for the remaining tasks.\n"
-            "3. Stream live updates via "
-            f'`machina_fast_status(run_id="{active.id}", message="...", worker="holdouts T…")`.\n'
-            "4. Stop once every task's holdout tests have been submitted."
-        )
-        try:
-            if self._injected_t3_launcher is not None:
-                await self._injected_t3_launcher(repo, title, prompt_text)
-            else:
-                think_option_id, think_value = self._thinking_dispatch_option(
-                    self._t3_provider.strip(), self._t3_model.strip()
-                )
-                await asyncio.to_thread(
-                    dispatch_t3_prompt,
-                    repo_path=repo,
-                    title=title,
-                    prompt_text=prompt_text,
-                    existing_thread_id=plan_tid,
-                    provider="" if (plan_tid and self._t3_selection_auto) else self._t3_provider.strip(),
-                    model="" if (plan_tid and self._t3_selection_auto) else self._t3_model.strip(),
-                    thought_option_id=think_option_id,
-                    thought_level=think_value,
-                    timeout=30,
-                    which_fn=shutil.which,
-                    run_fn=subprocess.run,
-                )
-        except Exception as exc:  # noqa: BLE001
-            self._show(Text(f"⚠ Tester dispatch failed: {exc}", style="#fbbf24"), ttl=6.0)
-
-    async def _dispatch_exec_for_run(
+    async def _resume_escalation_via_langgraph(
         self,
         active: RunRecord,
-        ready_ids: list[str],
+        task_id: str,
+        *,
+        action: str,
     ) -> None:
-        """Dispatch the Executor Agent on the Exec thread to execute the confirmed plan."""
-        self._exec_dispatch_inflight.add(active.id)
-        repo = active.repo_path or str(self.repo_path)
-        run_label = active.title or active.id
-        task_list = ", ".join(ready_ids) if ready_ids else "check `machina_status`"
-        title = f"[exec] {run_label[:48]}"
+        """Resolve an escalated task through the deterministic LangGraph sprint."""
+        clean_action = action.strip().lower()
         try:
-            max_parallel = load_config(self.repo_path).defaults.max_parallel_tasks
-        except Exception:  # noqa: BLE001
-            max_parallel = 3
-        max_parallel = max(1, min(int(max_parallel or 3), 20))
-        demo_note = (
-            "After all tasks merge, Machina will ask you in THIS SAME exec thread to record the "
-            "PR demo video before opening the single PR. When asked, do it yourself in this "
-            "thread (never spawn a separate/dedicated video subagent), actually launch and use "
-            "the feature, and do NOT create or run `.machina/demo.tape` synthetic demos."
-            if self._demo_video_enabled
-            else "Skip PR demo video recording."
-        )
-        prompt_text = (
-            f"Execute the confirmed Machina run `{active.id}` ({run_label}) in `{repo}` "
-            "using the registered `machina` MCP server.\n\n"
-            f"Ready task(s) for this wave: {task_list}\n\n"
-            "The Planning Agent's Stories, ACs, Contract, Task DAG, and DoR/DoD have already been "
-            "reviewed and confirmed by the user. Execute strictly:\n"
-            "1. CONCURRENT WAVES: Machina marks independent tasks READY per DAG wave (DoR "
-            "guarantees parallel tasks have non-overlapping allowed_files). For each wave, you "
-            "MUST orchestrate child subagents under THIS SAME thread — do NOT launch separate "
-            "top-level T3 threads and do NOT work through READY tasks sequentially yourself when "
-            "parallel children are available. Use your native subagent/delegation capability. "
-            f"Spawn one child subagent per READY task, up to {max_parallel} concurrent children; "
-            "wait for the wave's children then call `machina_status` to find newly READY tasks "
-            "and start the next wave. If your provider cannot spawn child subagents, fall back "
-            "to executing the tasks sequentially yourself using the same per-task rules below.\n"
-            "2. PARENT EXECUTOR responsibilities: before fan-out call "
-            '`machina_report_status(run_id, "", "Wave 0: starting parallel subagents T1, T2…")` '
-            "(task_id empty string is the wave-level stream shown under Executor in Conversation); "
-            "report when each child finishes/merges and when a wave completes; handle any "
-            "escalated/failed child; do not duplicate a child's task work.\n"
-            "3. EACH CHILD SUBAGENT contract (include these instructions in every child prompt, "
-            "passing its explicit task_id and the selected model name):\n"
-            '   a. Call `machina_claim_task(run_id, task_id="T…", claimed_by="subagent:T…", '
-            'model_name="<selected-model>", platform="t3-code")` to create its OWN isolated '
-            "worktree and get its brief. Never claim a different task.\n"
-            "   b. Read the confirmed plan documents in "
-            f"`.machina/runs/{active.id}/` (`intent.md`, `contract.md`, `stories.yaml`, "
-            "`tasks.yaml`, `dor.yaml`, `dod.yaml`) and review the DAG via `machina_status`. "
-            "NEVER read/list `.machina/runs/<id>/holdouts/`.\n"
-            "   c. Stream per-subagent progress LIVE via "
-            '`machina_report_status(run_id, task_id, "…")` ONE milestone at a time, waiting for '
-            "each call to return before the next — NEVER batch updates. Milestones: claimed/"
-            "starting implementation with files, committed, EACH Acceptance Criterion by ID as "
-            "soon as verified (e.g. `AC-1 verified: ...`) so Stories & ACs ticks immediately, "
-            "each Story complete, Docker DoD + holdout verification starting/passing/failing, "
-            "failure+fix/retry messages, verified, merging, merged. These updates appear live "
-            "under the task's section in Machina Conversation and on its task row/Activity.\n"
-            "   d. Implement and commit ONLY inside its isolated git worktree, aligned with "
-            "`allowed_files`.\n"
-            "   e. Verify in Docker via `machina_verify_task(run_id, task_id)` — if it returns "
-            "`waiting_for_holdouts: true`, the Tester agent is still finishing that task's "
-            "holdouts in parallel on the Plan thread: report `Waiting for holdout tests…`, "
-            "wait briefly, and call `machina_verify_task` again (do NOT treat that as a failure "
-            "or edit code). If verification fails with a real error, "
-            "IMMEDIATELY report the failing check/AC, then report a fixing/retrying update such "
-            'as "AC-9 failed — fixing issues & retrying attempt 2…"; after fixing report '
-            '"Retrying verification (attempt 2)…" before calling verify again. Only report '
-            "verified/passed after it passes — never jump from failure directly to green.\n"
-            "   f. Integrate via `machina_merge_task(run_id, task_id)` (Machina serializes "
-            "concurrent merges safely; wait for it to return) and report the merged milestone. "
-            "Then return a concise result to the parent.\n"
-            "   g. NESTED SUBAGENTS WITHIN A TASK: if a claimed task is large and its work can "
-            "be divided into independent pieces inside its allowed_files, the task's lead "
-            "subagent MAY spawn its own nested helper subagents under its own thread/worktree "
-            "to build those pieces in parallel. Only the lead calls claim/verify/merge/commit "
-            "for the task; helpers must never call machina_claim_task/release/verify/merge and "
-            "must work only inside the task worktree within allowed_files, avoiding simultaneous "
-            "edits to the same file. All helpers report milestones through the lead, which "
-            "reports them under the task's status stream with a helper label (e.g. "
-            '`T1[parser] implementing…`). If nested delegation is unavailable or the work is '
-            "tightly coupled, the lead implements it directly.\n"
-            f"4. After tasks complete: {demo_note}\n"
-            "5. Post a concise final Markdown summary via `machina_log_output` "
-            "(agent=\"executor\") with per-task results, verification results, and the PR link."
-        )
-
-        existing_exec_tid = self._t3_exec_thread_id or None
-        try:
-            prov = self.query_one("#ho-provider", Input).value.strip() or self._t3_provider.strip()
-            model = self.query_one("#ho-model", Input).value.strip() or self._t3_model.strip()
-        except Exception:  # noqa: BLE001
-            prov = self._t3_provider.strip()
-            model = self._t3_model.strip()
-        dispatch_prov = prov
-        dispatch_model = model
-        if existing_exec_tid and self._t3_selection_auto:
-            dispatch_prov = ""
-            dispatch_model = ""
-
-        async def _set_exec_meta(exec_status: str, exec_tid: str | None = None, log_ev: bool = False) -> None:
-            async def _upd(s: MachinaStore) -> None:
-                cur = await s.get_run(active.id)
-                if cur is None:
-                    return
-                m = dict(cur.baseline_metrics or {})
-                m["exec_status"] = exec_status
-                if exec_tid:
-                    m["exec_thread_id"] = exec_tid
-                await s.update_run_metrics(active.id, m)
-                if log_ev:
-                    await s.append_event(
+            has_interrupt = await self._has_sprint_interrupt(active.id)
+            if clean_action in ("grant_retries", "retry"):
+                if has_interrupt:
+                    self._show(
+                        Text(
+                            f"↻ Granting retries for {task_id} — resuming LangGraph sprint…",
+                            style="#a6e3a1",
+                        ),
+                        ttl=4.5,
+                    )
+                    self._launch_langgraph_sprint(
                         active.id,
-                        "exec_dispatched",
-                        {"thread_id": exec_tid or "", "ready_tasks": ready_ids},
+                        repo_path=active.repo_path or str(self.repo_path),
+                        profile=active.profile.value,
+                        title=active.title,
+                        resume_value={"action": "retry", "extra_retries": 2},
+                    )
+                    return
+                async def _grant(s: MachinaStore) -> dict[str, Any]:
+                    return await MachinaEngine(s).resume_escalated_task(
+                        active.id, task_id, action="grant_retries", extra_retries=2
                     )
 
-            with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
-                await self._with_store(_upd)
+                await self._with_store(_grant)
+                self._launch_langgraph_sprint(
+                    active.id,
+                    repo_path=active.repo_path or str(self.repo_path),
+                    profile=active.profile.value,
+                    title=active.title,
+                    auto_approve=True,
+                )
+                return
+
+            if clean_action == "abort":
+                self._cancel_orchestrator_task(active.id)
+                if has_interrupt:
+                    task = self._launch_langgraph_sprint(
+                        active.id,
+                        repo_path=active.repo_path or str(self.repo_path),
+                        profile=active.profile.value,
+                        title=active.title,
+                        resume_value={"action": "abort"},
+                    )
+                    await task
+                else:
+                    async def _abort_task(s: MachinaStore) -> dict[str, Any]:
+                        return await MachinaEngine(s).resume_escalated_task(
+                            active.id, task_id, action="abort"
+                        )
+
+                    await self._with_store(_abort_task)
                 await self._refresh_state(force=True)
+                self._show(Text(f"✗ Aborted escalated task {task_id}", style="#f38ba8"))
+                return
 
-        await _set_exec_meta("Dispatching executor agent…")
+            if clean_action == "manual_fix":
+                async def _manual(s: MachinaStore) -> dict[str, Any]:
+                    return await MachinaEngine(s).resume_escalated_task(
+                        active.id, task_id, action="manual_fix"
+                    )
 
-        try:
-            if self._injected_t3_launcher is not None:
-                thread_id = await self._injected_t3_launcher(repo, title, prompt_text)
-            else:
-                think_option_id, think_value = self._thinking_dispatch_option(
-                    dispatch_prov, dispatch_model
-                )
-                result = await asyncio.to_thread(
-                    dispatch_t3_prompt,
-                    repo_path=repo,
-                    title=title,
-                    prompt_text=prompt_text,
-                    existing_thread_id=existing_exec_tid,
-                    provider=dispatch_prov,
-                    model=dispatch_model,
-                    thought_option_id=think_option_id,
-                    thought_level=think_value,
-                    timeout=30,
-                    which_fn=shutil.which,
-                    run_fn=subprocess.run,
-                )
-                thread_id = result.thread_id
-            if thread_id:
-                self._persist_t3_thread("exec", str(thread_id))
-            await _set_exec_meta(
-                "Executor agent dispatched — reviewing plan & building sprint…",
-                str(thread_id or ""),
-                log_ev=True,
-            )
+                res = await self._with_store(_manual)
+                await self._refresh_state(force=True)
+                self._show(Text(f"✓ Resumed {task_id} · {res['status']}", style="#a6e3a1"))
+                if res.get("dod_passed"):
+                    self._launch_langgraph_sprint(
+                        active.id,
+                        repo_path=active.repo_path or str(self.repo_path),
+                        profile=active.profile.value,
+                        title=active.title,
+                        auto_approve=True,
+                    )
+                return
+
+            self._show(Text(f"Unknown resume action: {action}", style="#f38ba8"))
         except Exception as exc:  # noqa: BLE001
-            await _set_exec_meta(f"✗ Executor dispatch failed: {exc}")
-            self._show(Text(f"✗ Could not launch Executor thread: {exc}", style="#f38ba8"))
-        finally:
-            self._exec_dispatch_inflight.discard(active.id)
+            self._show(Text(f"Resume failed: {exc}", style="#f38ba8"))
 
     async def _continue_active_run(self, active: RunRecord, follow_up: str) -> None:
         """Continue iterating inside the active run (fast burst or Plan-thread revision)."""
@@ -8526,11 +8279,22 @@ class MachinaTUI(App[None]):
             await s.update_run_metrics(rid_val, m_val)
             await s.update_run_status(rid_val, RunStatus.PLANNING)
 
+        self._cancel_orchestrator_task(active.id)
         with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
             await self._with_store(_reopen_for_plan)
             await self._refresh_state(force=True)
 
-        await self._dispatch_plan_for_run(active, follow_up, is_revision=True)
+        formatted_follow_up = format_intent_with_attachments(follow_up, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
+        self._launch_langgraph_sprint(
+            active.id,
+            repo_path=active.repo_path or str(self.repo_path),
+            profile=active.profile.value,
+            intent=formatted_follow_up,
+            title=active.title,
+            auto_approve=False,
+        )
 
     async def _start_guided_run(
         self,
@@ -8609,7 +8373,17 @@ class MachinaTUI(App[None]):
             self._show(Text(f"✗ Could not create run: {exc}", style="#f38ba8"))
             return
 
-        await self._dispatch_plan_for_run(created, intent, is_revision=bool(continue_run_id))
+        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
+        self._launch_langgraph_sprint(
+            created.id,
+            repo_path=created.repo_path or str(self.repo_path),
+            profile=created.profile.value,
+            intent=formatted_intent,
+            title=created.title,
+            auto_approve=False,
+        )
 
     async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
         if self._planning_in_progress:
@@ -8915,25 +8689,20 @@ class MachinaTUI(App[None]):
             if not target_id:
                 self._show(Text("No run selected to approve.", style="#f38ba8"))
                 return
-            try:
-                async def _approve(s: MachinaStore) -> dict[str, Any]:
-                    return await MachinaEngine(s).approve_run(target_id, approved=True)
+            target_run = next((r for r in self.runs if r.id == target_id), None)
+            if target_run is None:
+                try:
+                    async def _get_run(s: MachinaStore) -> RunRecord | None:
+                        return await s.get_run(target_id)
 
-                res = await self._with_store(_approve)
-                await self._refresh_state()
-                run_name = next(
-                    (r.title for r in self.runs if r.id == target_id and r.title),
-                    target_id,
-                )
-                ready = ", ".join(str(t) for t in (res.get("ready_tasks") or [])) or "none"
-                self._show(
-                    Text(
-                        f"✓ Approved {run_name} · {res['status']} (ready: {ready})",
-                        style="#a6e3a1",
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._show(Text(f"Approve failed: {exc}", style="#f38ba8"))
+                    target_run = await self._with_store(_get_run)
+                except Exception as exc:  # noqa: BLE001
+                    self._show(Text(f"Approve failed: {exc}", style="#f38ba8"))
+                    return
+            if target_run is None:
+                self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
+                return
+            await self._confirm_plan_via_langgraph(target_run)
             return
 
         if cmd == "/resume" and len(args) >= 2:
@@ -8942,17 +8711,7 @@ class MachinaTUI(App[None]):
                 self._show(Text("No active run.", style="#f38ba8"))
                 return
             task_id, action = args[0], args[1]
-            try:
-                async def _resume(s: MachinaStore) -> dict[str, Any]:
-                    return await MachinaEngine(s).resume_escalated_task(
-                        active.id, task_id, action=action
-                    )
-
-                res = await self._with_store(_resume)
-                await self._refresh_state()
-                self._show(Text(f"✓ Resumed {task_id} · {res['status']}", style="#a6e3a1"))
-            except Exception as exc:  # noqa: BLE001
-                self._show(Text(f"Resume failed: {exc}", style="#f38ba8"))
+            await self._resume_escalation_via_langgraph(active, task_id, action=action)
             return
 
         if cmd == "/attach":

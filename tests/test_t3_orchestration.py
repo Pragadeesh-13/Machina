@@ -6,7 +6,7 @@ import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -670,3 +670,598 @@ async def test_t3_runtime_fake_approval_run_with_holdouts_ready(tmp_path: Path) 
     assert summary["status"] == "completed"
     assert summary["tester_thread_id"] == ""
     assert not any(d["title"].startswith("[tester]") for d in runtime.dispatches)
+
+
+@pytest.mark.asyncio
+async def test_t3_sprint_escalation_retry_clears_stale_escalated_and_error(
+    tmp_path: Path,
+) -> None:
+    """Resuming an escalated task with retry clears stale escalated_tasks and error on success."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run_id = "run-t3-esc-retry"
+
+    def fail_twice_then_pass(task_id: str, worktree: Path, attempt: int) -> None:
+        if task_id == "T1":
+            code = (
+                "def multiply(a, b):\n    return 0\n"
+                if attempt <= 2
+                else "def multiply(a, b):\n    return a * b\n"
+            )
+            (worktree / "app.py").write_text(code, encoding="utf-8")
+        else:
+            (worktree / "util.py").write_text(
+                "def square(x):\n    return x * x\n", encoding="utf-8"
+            )
+
+    runtime = ScriptedT3Runtime(
+        engine, repo_path=tmp_path, run_id=run_id, on_exec=fail_twice_then_pass
+    )
+    await engine.submit_plan(**_plan_kwargs(tmp_path, run_id, max_retries_t1=2))
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"},
+    )
+
+    paused = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=runtime,
+        repo_path=tmp_path,
+        profile="feature",
+        auto_approve=True,
+        human_escalation=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert paused["interrupted"] is True
+    assert paused["interrupt_payloads"][0]["type"] == "task_escalation"
+
+    resumed = await resume_t3_sprint(
+        engine, run_id, {"action": "retry"}, runtime=runtime
+    )
+    assert resumed["status"] == "completed"
+    assert resumed["run_status"] == "completed"
+    assert sorted(resumed["merged_tasks"]) == ["T1", "T2"]
+    assert resumed["escalated_tasks"] == []
+    assert resumed["failed_tasks"] == []
+    assert resumed["error"] == ""
+
+
+@pytest.mark.asyncio
+async def test_t3_sprint_serializes_concurrent_metrics_updates(tmp_path: Path) -> None:
+    """Parallel run_task + finish_tester waves do not clobber baseline_metrics."""
+    import asyncio
+
+    class _YieldingStore(InMemoryStore):
+        async def get_run(self, run_id: str) -> Any:
+            await asyncio.sleep(0.005)
+            return await super().get_run(run_id)
+
+        async def update_run_metrics(self, run_id: str, metrics: dict[str, Any]) -> None:
+            await asyncio.sleep(0.005)
+            await super().update_run_metrics(run_id, metrics)
+
+    _init_repo(tmp_path)
+    store = _YieldingStore()
+    checkpointer = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run_id = "run-t3-metrics-lock"
+    runtime = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_id)
+
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=runtime,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add multiply and square helpers",
+        auto_approve=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+        max_parallel=2,
+    )
+    assert summary["status"] == "completed"
+    run = await store.get_run(run_id)
+    assert run is not None
+    metrics = run.baseline_metrics
+    assert set(metrics.get("holdouts_ready_tasks") or []) == {"T1", "T2"}
+    assert metrics.get("orchestrator_tester_done") is True
+    assert metrics.get("orchestrator_tester_ok") is True
+    workers = metrics.get("orchestrator_workers") or {}
+    assert workers["T1"]["status"] == "merged"
+    assert workers["T2"]["status"] == "merged"
+    assert workers["tester"]["status"] == "completed"
+
+
+def test_cli_run_t3_engine_calls_setup_and_exits_nonzero_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    import machina.cli as cli_mod
+
+    setup_called = False
+
+    class _FakeStoreCtx:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def setup(self) -> None:
+            nonlocal setup_called
+            setup_called = True
+
+        def checkpointer(self) -> MemorySaver:
+            return MemorySaver()
+
+    async def _fake_run_t3_sprint(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "failed",
+            "error": "worker timed out",
+            "orchestrator_workers": {},
+            "task_results": [],
+            "pr_url": None,
+        }
+
+    monkeypatch.setattr(cli_mod, "MachinaStore", _FakeStoreCtx)
+    monkeypatch.setattr(cli_mod, "run_t3_sprint", _fake_run_t3_sprint)
+
+    runner = CliRunner()
+    result = runner.invoke(cli_mod.app, ["run", "run-fail-1", "--engine", "t3"])
+    assert setup_called is True
+    assert result.exit_code == 1
+    assert "worker timed out" in result.stdout
+
+
+def test_dod_scopes_holdouts_per_task_and_runs_all_on_final_integration(tmp_path: Path) -> None:
+    from machina.gates.dod import evaluate_dod
+    from machina.models import GateType, TaskRecord
+
+    _init_repo(tmp_path)
+    run_id = "run-scoped-h"
+    hdir = holdouts_dir(tmp_path, run_id)
+    hdir.mkdir(parents=True, exist_ok=True)
+    (hdir / "conftest.py").write_text("# shared fixture\n", encoding="utf-8")
+    (hdir / "test_t1_acceptance.py").write_text("def test_t1(): assert True\n", encoding="utf-8")
+    (hdir / "test_t2_acceptance.py").write_text("def test_t2(): assert True\n", encoding="utf-8")
+
+    seen_files: list[list[str]] = []
+
+    class _CapturingDocker(DockerRunner):
+        def __init__(self) -> None:
+            super().__init__(DockerConfig())
+
+        def run_command(  # type: ignore[override]
+            self,
+            *,
+            name: str,
+            command: str,
+            worktree_path: Path,
+            holdouts_path: Path | None = None,
+            setup_commands: list[str] | None = None,
+            timeout_seconds: int | None = None,
+            extra_env: dict[str, str] | None = None,
+        ) -> CheckResult:
+            if name == "holdout" and holdouts_path is not None:
+                seen_files.append(sorted(p.name for p in holdouts_path.rglob("*") if p.is_file()))
+            return CheckResult(name=name, command=command, exit_code=0, passed=True, duration_ms=1)
+
+    t1 = TaskRecord(id="T1", run_id=run_id, title="Task 1", allowed_files=["app.py"])
+    cfg = MachinaConfig(gates=GateCommands(test="pytest", holdout="pytest /holdouts"))
+    metrics = {"holdouts_by_task": {"T1": ["test_t1_acceptance.py"], "T2": ["test_t2_acceptance.py"]}}
+
+    # Per-task DoD mounts only conftest.py + T1's holdouts
+    gate_dod = evaluate_dod(
+        run_id=run_id,
+        repo_path=tmp_path,
+        profile=RunProfile.FEATURE,
+        base_ref="HEAD",
+        task=t1,
+        worktree_path=tmp_path,
+        config=cfg,
+        baseline_metrics=metrics,
+        gate_type=GateType.DOD,
+        docker_runner=_CapturingDocker(),
+    )
+    assert gate_dod.passed is True
+    assert seen_files[-1] == ["conftest.py", "test_t1_acceptance.py"]
+    # Ephemeral scoped dir is cleaned up
+    assert not list(hdir.parent.glob(".holdouts_scope_*"))
+
+    # Final integration mounts ALL holdouts
+    gate_int = evaluate_dod(
+        run_id=run_id,
+        repo_path=tmp_path,
+        profile=RunProfile.FEATURE,
+        base_ref="HEAD",
+        task=t1,
+        worktree_path=tmp_path,
+        config=cfg,
+        baseline_metrics=metrics,
+        gate_type=GateType.INTEGRATION,
+        docker_runner=_CapturingDocker(),
+    )
+    assert gate_int.passed is True
+    assert seen_files[-1] == ["conftest.py", "test_t1_acceptance.py", "test_t2_acceptance.py"]
+
+
+@pytest.mark.asyncio
+async def test_tui_terminal_buttons_drive_langgraph_approve_and_reject(tmp_path: Path) -> None:
+    """TUI Confirm (`act-approve`) and Reject (`act-reject`) buttons drive LangGraph sprints."""
+    import asyncio
+
+    from machina.tui import MachinaTUI
+
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    store.checkpointer = lambda: checkpointer  # type: ignore[method-assign]
+    runner = _TaskAwareDockerRunner()
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=runner)  # type: ignore[arg-type]
+
+    # 1. Plan -> pause at approval -> click Confirm (`act-approve`) -> completes green
+    run_ok = "run-tui-approve"
+    rt_ok = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_ok)
+    orig_init = MachinaEngine.__init__
+
+    def _patched_engine_init(self: Any, s: Any, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("docker_runner", runner)
+        orig_init(self, s, *args, **kwargs)
+
+    MachinaEngine.__init__ = _patched_engine_init  # type: ignore[method-assign]
+    try:
+        app = MachinaTUI(repo_path=tmp_path, store=store, t3_runtime=rt_ok)  # type: ignore[arg-type]
+        async with app.run_test() as pilot:
+            plan_task = app._launch_langgraph_sprint(
+                run_ok,
+                repo_path=tmp_path,
+                profile="feature",
+                intent="Add multiply and square helpers",
+                title="Math helpers",
+                auto_approve=False,
+            )
+            paused = await plan_task
+            assert paused["interrupted"] is True
+            assert paused["interrupt_payloads"][0]["type"] == "await_plan_approval"
+
+            app._new_run_page = False
+            app.active_run_id = run_ok
+            await app._refresh_state(force=True)
+            await pilot.pause()
+
+            # Trigger the Confirm terminal button handler
+            handled = await app._run_contextual_action("act-approve")
+            assert handled is True
+            exec_task = app._orchestrator_tasks.get(run_ok)
+            assert exec_task is not None
+            res = await exec_task
+            assert res["status"] == "completed"
+            assert sorted(res["merged_tasks"]) == ["T1", "T2"]
+
+            # 2. Plan -> pause at approval -> click Reject (`act-reject`) -> aborts cleanly
+            run_rej = "run-tui-reject"
+            rt_rej = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_rej)
+            app._injected_t3_runtime = rt_rej
+            rej_plan = await app._launch_langgraph_sprint(
+                run_rej,
+                repo_path=tmp_path,
+                profile="feature",
+                intent="Add multiply and square helpers",
+                title="Reject me",
+                auto_approve=False,
+            )
+            assert rej_plan["interrupted"] is True
+            app._new_run_page = False
+            app.active_run_id = run_rej
+            await app._refresh_state(force=True)
+            await pilot.pause()
+
+            handled_rej = await app._run_contextual_action("act-reject")
+            assert handled_rej is True
+            await asyncio.sleep(0)
+            rej_run = await store.get_run(run_rej)
+            assert rej_run is not None and rej_run.status == RunStatus.ABORTED
+    finally:
+        MachinaEngine.__init__ = orig_init  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_tui_escalation_grant_retries_button_resumes_langgraph(tmp_path: Path) -> None:
+    """Clicking `act-grant-retries` in TUI resumes LangGraph escalation_gate and merges."""
+    from machina.tui import MachinaTUI
+
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    store.checkpointer = lambda: checkpointer  # type: ignore[method-assign]
+    runner = _TaskAwareDockerRunner()
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=runner)  # type: ignore[arg-type]
+    run_id = "run-tui-esc"
+
+    def fail_twice_then_pass(task_id: str, worktree: Path, attempt: int) -> None:
+        if task_id == "T1":
+            code = (
+                "def multiply(a, b):\n    return 0\n"
+                if attempt <= 2
+                else "def multiply(a, b):\n    return a * b\n"
+            )
+            (worktree / "app.py").write_text(code, encoding="utf-8")
+        else:
+            (worktree / "util.py").write_text(
+                "def square(x):\n    return x * x\n", encoding="utf-8"
+            )
+
+    rt = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_id, on_exec=fail_twice_then_pass)
+    await engine.submit_plan(**_plan_kwargs(tmp_path, run_id, max_retries_t1=2))
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"},
+    )
+
+    orig_init = MachinaEngine.__init__
+
+    def _patched_engine_init(self: Any, s: Any, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("docker_runner", runner)
+        orig_init(self, s, *args, **kwargs)
+
+    MachinaEngine.__init__ = _patched_engine_init  # type: ignore[method-assign]
+    try:
+        app = MachinaTUI(repo_path=tmp_path, store=store, t3_runtime=rt)  # type: ignore[arg-type]
+        async with app.run_test() as pilot:
+            paused = await app._launch_langgraph_sprint(
+                run_id,
+                repo_path=tmp_path,
+                profile="feature",
+                auto_approve=True,
+            )
+            assert paused["interrupted"] is True
+            assert paused["interrupt_payloads"][0]["type"] == "task_escalation"
+
+            app._new_run_page = False
+            app.active_run_id = run_id
+            await app._refresh_state(force=True)
+            await pilot.pause()
+
+            handled = await app._run_contextual_action("act-grant-retries")
+            assert handled is True
+            resumed_task = app._orchestrator_tasks.get(run_id)
+            assert resumed_task is not None
+            res = await resumed_task
+            assert res["status"] == "completed"
+            assert sorted(res["merged_tasks"]) == ["T1", "T2"]
+            assert res["escalated_tasks"] == []
+            assert res["error"] == ""
+    finally:
+        MachinaEngine.__init__ = orig_init  # type: ignore[method-assign]
+
+
+def test_prompts_enforce_tighter_contract_and_arbiter_guidance() -> None:
+    from machina.workers.t3_prompts import (
+        build_arbiter_prompt,
+        build_plan_prompt,
+        build_task_prompt,
+        build_tester_prompt,
+    )
+
+    plan = build_plan_prompt(
+        run_id="run-1", repo_path="/repo", profile="feature", intent="Add helper"
+    )
+    assert "Edge-case & boundary table" in plan
+    assert "Error types & conditions" in plan
+    assert "Exact signature" in plan
+
+    tester = build_tester_prompt(
+        run_id="run-1", repo_path="/repo", holdouts_dir="/h", tasks=[{"id": "T1", "title": "x"}]
+    )
+    assert "single source of truth" in tester
+    assert "Do NOT invent stricter assertions outside the contract" in tester
+
+    exec_prompt = build_task_prompt(
+        run_id="run-1",
+        brief={"task_id": "T1", "title": "x", "worktree_path": "/wt", "allowed_files": ["a.py"]},
+        attempt=3,
+        max_retries=3,
+        sanitized_trace="=== holdout (exit 1) ===\nAssertionError",
+        arbiter_hint="Return product a * b for negative inputs too.",
+    )
+    assert "Neutral Arbiter contract hint:" in exec_prompt
+    assert "Return product a * b" in exec_prompt
+
+    arb = build_arbiter_prompt(
+        run_id="run-1",
+        task_id="T1",
+        worktree_path="/wt",
+        holdouts_dir="/h",
+        allowed_files=["a.py"],
+        contract="multiply(a, b) -> int",
+        sanitized_trace="=== holdout (exit 1) ===",
+    )
+    assert "READ-ONLY" in arb
+    assert '"verdict": "code" | "holdout"' in arb
+
+
+@pytest.mark.asyncio
+async def test_neutral_arbiter_code_verdict_injects_contract_hint_into_exec_retry(
+    tmp_path: Path,
+) -> None:
+    """After 2 consecutive holdout-only failures, Arbiter verdict='code' injects a hint for attempt 3."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run_id = "run-arb-code"
+
+    class _ArbiterCodeRuntime(ScriptedT3Runtime):
+        async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
+            snap = await super().wait(thread_id, **kwargs)
+            if "arbiter" in thread_id:
+                return T3ThreadSnapshot(
+                    thread_id=thread_id,
+                    status="completed",
+                    raw={
+                        "messages": [
+                            {
+                                "role": "assistant",
+                                "text": '{"verdict": "code", "hint": "multiply must return a * b per contract"}',
+                            }
+                        ]
+                    },
+                )
+            return snap
+
+    def fail_twice_then_fix(task_id: str, worktree: Path, attempt: int) -> None:
+        if task_id == "T1":
+            code = (
+                "def multiply(a, b):\n    return a + b\n"
+                if attempt <= 2
+                else "def multiply(a, b):\n    return a * b\n"
+            )
+            (worktree / "app.py").write_text(code, encoding="utf-8")
+        else:
+            (worktree / "util.py").write_text(
+                "def square(x):\n    return x * x\n", encoding="utf-8"
+            )
+
+    plan = _plan_kwargs(tmp_path, run_id, max_retries_t1=3)
+    await engine.submit_plan(**plan)
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"},
+    )
+    rt = _ArbiterCodeRuntime(
+        engine, repo_path=tmp_path, run_id=run_id, on_exec=fail_twice_then_fix
+    )
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        auto_approve=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert summary["status"] == "completed"
+    assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
+    assert any(d["title"].startswith("[arbiter T1]") for d in rt.dispatches)
+    t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
+    assert len(t1_execs) == 3
+    assert "Neutral Arbiter contract hint:" in t1_execs[2]["prompt"]
+    assert "multiply must return a * b per contract" in t1_execs[2]["prompt"]
+    events = [ev.event_type for ev in store.events.get(run_id, [])]
+    assert "orchestrator_arbiter_verdict" in events
+
+
+@pytest.mark.asyncio
+async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passes(
+    tmp_path: Path,
+) -> None:
+    """When Arbiter rules verdict='holdout', Tester repairs the holdout and T1 merges without another Exec retry."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    run_id = "run-arb-holdout"
+
+    class _HoldoutAwareDocker(DockerRunner):
+        def __init__(self) -> None:
+            super().__init__(DockerConfig())
+
+        def run_command(  # type: ignore[override]
+            self,
+            *,
+            name: str,
+            command: str,
+            worktree_path: Path,
+            holdouts_path: Path | None = None,
+            setup_commands: list[str] | None = None,
+            timeout_seconds: int | None = None,
+            extra_env: dict[str, str] | None = None,
+        ) -> CheckResult:
+            if name == "holdout" and holdouts_path is not None:
+                h_text = "\n".join(
+                    p.read_text(encoding="utf-8")
+                    for p in holdouts_path.rglob("*.py")
+                )
+                ok = "BUGGY_HOLDOUT" not in h_text
+                return CheckResult(
+                    name=name,
+                    command=command,
+                    exit_code=0 if ok else 1,
+                    passed=ok,
+                    stdout="" if ok else "AssertionError: buggy holdout expectation",
+                    duration_ms=5,
+                )
+            return CheckResult(name=name, command=command, exit_code=0, passed=True, duration_ms=5)
+
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_HoldoutAwareDocker())  # type: ignore[arg-type]
+
+    class _ArbiterHoldoutRuntime(ScriptedT3Runtime):
+        async def dispatch(self, *, title: str, **kwargs: Any) -> T3DispatchResult:
+            res = await super().dispatch(title=title, **kwargs)
+            if title.startswith("[tester-repair T1]"):
+                hdir = holdouts_dir(self.repo_path, self.run_id)
+                (hdir / "test_t1_acceptance.py").write_text(
+                    "def test_multiply():\n    assert True  # REPAIRED\n",
+                    encoding="utf-8",
+                )
+            return res
+
+        async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
+            snap = await super().wait(thread_id, **kwargs)
+            if "arbiter" in thread_id:
+                return T3ThreadSnapshot(
+                    thread_id=thread_id,
+                    status="completed",
+                    raw={
+                        "messages": [
+                            {
+                                "role": "assistant",
+                                "text": '{"verdict": "holdout", "hint": "Holdout contradicts contract"}',
+                            }
+                        ]
+                    },
+                )
+            return snap
+
+    plan = _plan_kwargs(tmp_path, run_id, max_retries_t1=3)
+    await engine.submit_plan(**plan)
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t1_acceptance.py": "BUGGY_HOLDOUT = True\n"},
+        task_id="T1",
+    )
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t2_acceptance.py": "def test_sq(): assert True\n"},
+        task_id="T2",
+    )
+
+    rt = _ArbiterHoldoutRuntime(engine, repo_path=tmp_path, run_id=run_id)
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        auto_approve=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert summary["status"] == "completed"
+    assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
+    assert any(d["title"].startswith("[arbiter T1]") for d in rt.dispatches)
+    assert any(d["title"].startswith("[tester-repair T1]") for d in rt.dispatches)
+    # T1 did NOT need a 3rd Exec attempt because repairing the holdout made verification pass immediately.
+    t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
+    assert len(t1_execs) == 2
+    events = [ev.event_type for ev in store.events.get(run_id, [])]
+    assert "orchestrator_tester_repaired" in events

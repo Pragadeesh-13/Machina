@@ -29,7 +29,12 @@ def build_plan_prompt(
         "plan. Do not implement application code or run Docker gates.\n\n"
         "Required deliverables passed to `machina_submit_plan`:\n"
         "- `stories`: user stories with Given/When/Then acceptance criteria.\n"
-        "- `contract`: exact interface contract (signatures, types, APIs, error shapes).\n"
+        "- `contract`: exact, unambiguous interface contract that BOTH Tester and Exec treat "
+        "as the single source of truth. For every public function/method/endpoint, include:\n"
+        "  1. Exact signature (module path, symbol name, parameter names/defaults/types, return type).\n"
+        "  2. Edge-case & boundary table (empty/whitespace input, 0/negative/max values, None/invalid inputs, exact expected return value).\n"
+        "  3. Error types & conditions (exact exception class or HTTP status + payload, and exact trigger condition).\n"
+        "  4. Invariants / non-goals (what existing behavior must remain unchanged).\n"
         "- `tasks`: task DAG with non-overlapping `allowed_files`; parallelize independent "
         "tasks (no `depends_on` between tasks that touch different files) and use `depends_on` "
         "only for true ordering constraints. For small changes, prefer one focused task that "
@@ -86,11 +91,14 @@ def build_tester_prompt(
         "`/workspace` and `/workspace/src` on `sys.path`). Do not depend on hidden state or "
         "network access; assert real behavior from the request/contract, not implementation "
         "details.\n\n"
-        "IMPORTANT: holdout tests focus on product behavior/contract, not on files created "
-        "by another task. Each holdout file may be executed against every task worktree, so "
-        "do NOT assert that another task's test files exist or inspect Machina internals. "
-        "Work directly from the acceptance criteria and contract; do not read `machina` "
-        "source code to design the tests. Keep it concise and finish promptly.\n\n"
+        "IMPORTANT: treat the Interface Contract (signatures, edge-case table, and error types) "
+        "as the single source of truth. Do NOT invent stricter assertions outside the contract "
+        "(e.g. unrequested exception messages or internal helper names). Holdout tests focus on "
+        "product behavior/contract, not on files created by another task. Each holdout file may "
+        "be executed against every task worktree, so do NOT assert that another task's test files "
+        "exist or inspect Machina internals. Work directly from the acceptance criteria and "
+        "contract; do not read `machina` source code to design the tests. Keep it concise and "
+        "finish promptly.\n\n"
         "After writing the files, also call "
         f"`machina_submit_holdouts(run_id=\"{run_id}\", task_id=\"T1\", holdouts={{...}})` "
         "per task if the Machina MCP server is available. Even if that tool is unavailable, "
@@ -107,6 +115,7 @@ def build_task_prompt(
     attempt: int,
     max_retries: int,
     sanitized_trace: str = "",
+    arbiter_hint: str = "",
 ) -> str:
     """Prompt for an Exec T3 worker: implement one task inside its isolated worktree."""
     task_id = str(brief.get("task_id") or "")
@@ -117,17 +126,24 @@ def build_task_prompt(
     contract = str(brief.get("contract") or "").strip() or "(see contract.md)"
     retry_block = ""
     if attempt > 1 or sanitized_trace:
+        hint_section = (
+            f"\nNeutral Arbiter contract hint:\n{arbiter_hint.strip()}\n"
+            if arbiter_hint.strip()
+            else ""
+        )
         retry_block = (
             f"\n\nRETRY ATTEMPT {attempt}/{max_retries}. Previous Docker DoD verification "
             "FAILED. Fix the root cause of every failure below, then finish:\n"
             f"{sanitized_trace.strip()}\n"
+            f"{hint_section}"
         )
     return (
         f"You are Machina's Exec worker for task `{task_id}` of run `{run_id}`.\n\n"
         f"Task title: {brief.get('title', '')}\n"
         f"Task description: {brief.get('description', '')}\n"
         f"Allowed files: {allowed_files}\n\n"
-        f"Interface contract:\n{contract}\n\n"
+        f"Interface contract (implement every signature, edge case, and error type exactly):\n"
+        f"{contract}\n\n"
         f"Acceptance criteria:\n{ac_text}\n\n"
         f"Work ONLY inside this isolated git worktree: `{worktree_path}`\n"
         "Rules:\n"
@@ -139,4 +155,62 @@ def build_task_prompt(
         "`machina_release_task` — the deterministic orchestrator owns those gates.\n"
         "- When finished, reply with a concise list of changed files and what was implemented."
         f"{retry_block}"
+    )
+
+
+def build_arbiter_prompt(
+    *,
+    run_id: str,
+    task_id: str,
+    worktree_path: str,
+    holdouts_dir: str,
+    allowed_files: list[str],
+    contract: str,
+    sanitized_trace: str,
+) -> str:
+    """Prompt for the read-only Neutral Arbiter when Exec fails holdouts twice in a row."""
+    return (
+        f"You are Machina's read-only Neutral Arbiter for task `{task_id}` of run `{run_id}`.\n\n"
+        "The Exec worker passed lint and unit tests, but failed hidden holdout tests TWICE in a row. "
+        "Your job is to inspect BOTH the task worktree and the holdout tests against the Interface "
+        "Contract and decide objectively which side violates the contract.\n\n"
+        f"Task worktree (read-only): `{worktree_path}` (allowed_files={allowed_files})\n"
+        f"Holdouts directory (read-only): `{holdouts_dir}`\n\n"
+        f"Interface contract (single source of truth):\n{contract.strip() or '(see contract.md)'}\n\n"
+        f"Sanitized holdout failure trace:\n{sanitized_trace.strip()}\n\n"
+        "Rules:\n"
+        "- READ-ONLY: do NOT edit any files in the worktree or holdouts directory.\n"
+        "- Compare the contract, Exec's implementation, and the failing holdout test.\n"
+        "- If Exec's code violates the contract (wrong signature, missing edge case, wrong error type), "
+        "set verdict='code' and write a concise contract-level hint for Exec. NEVER quote holdout "
+        "file names, test names, or test source code in the hint.\n"
+        "- If the holdout test contradicts the contract or asserts behavior not required by the "
+        "contract, set verdict='holdout' and explain exactly what the Tester must fix in the holdout.\n\n"
+        "Reply with ONLY a JSON object:\n"
+        '{"verdict": "code" | "holdout", "hint": "<concise guidance>"}'
+    )
+
+
+def build_tester_repair_prompt(
+    *,
+    run_id: str,
+    task_id: str,
+    holdouts_dir: str,
+    contract: str,
+    arbiter_hint: str,
+) -> str:
+    """Prompt for Tester to fix a holdout test that the Neutral Arbiter found contradicts the contract."""
+    return (
+        f"You are Machina's Tester worker repairing holdout tests for task `{task_id}` "
+        f"of run `{run_id}`.\n\n"
+        "A Neutral Arbiter determined that the current holdout test contradicts the Interface "
+        "Contract (or asserts unrequested behavior). Update ONLY the holdout test file(s) for "
+        f"`{task_id}` inside `{holdouts_dir}` so they strictly match the contract.\n\n"
+        f"Interface contract:\n{contract.strip() or '(see contract.md)'}\n\n"
+        f"Arbiter finding:\n{arbiter_hint.strip()}\n\n"
+        "Rules:\n"
+        "- Edit ONLY files inside the holdouts directory; never touch application code or worktrees.\n"
+        f"- After updating the holdout file(s), call `machina_submit_holdouts(run_id=\"{run_id}\", "
+        f"task_id=\"{task_id}\", holdouts={{...}})` if available (Machina also rescans disk).\n"
+        "- Reply with the updated file list and stop."
     )

@@ -107,6 +107,21 @@ Exact usage on `gemini-4-helium` (`t3 usage tokens` + `transcript.jsonl`, 2026-1
 | Cache hit rate | 91.6% | **96.9%** | **+5.3 pts** |
 | First-call context load (cold → warm) | 16,831 uncached | **2,819 uncached** | **−83.3%** |
 
+### 4. Fresh LangGraph Run: Without Machina vs With Machina (2026-12-25)
+
+Head-to-head on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) using **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`gemini-helium`, `thought_level=medium`) on a 2-module feature (`extract_initials` + `build_handle`), both graded in Docker against the same 34-case independent hidden holdout suite:
+
+| Metric | Without Machina (raw T3 thread) | With Machina (LangGraph `run-bench-with-machina`) | Delta |
+| :--- | :---: | :---: | :---: |
+| Independent hidden holdouts (34 cases, Docker `:ro`) | **34/34** (graded post-hoc) | **34/34** (enforced gate, `pass@1 = 100%`) | Enforced in Docker |
+| Unit tests written & passing | **8** (8 test functions) | **29** (18 test functions) | **3.6× more test cases** |
+| Lint (`ruff check --ignore EXE002 .`) | Passed | Passed | Parity |
+| Isolated worktrees + clean integration commits | None (untracked working-tree edits) | **2 isolated worktrees → clean merged branch** | Full isolation |
+| AC traceability report (`report.md`) | None | **Generated** | Audit proof |
+| End-to-end wall time | 40.2s *(raw edit only, no plan/gates)* | **124.4s** *(full Plan → Tester ∥ 2 Exec → Docker DoD → merge)* | +84s for full factory gates |
+
+On the same provider/model (`run-cmp2-langgraph` vs `run-cmp2-llm`, 2-module `format_salutation` + `format_badge` task), **deterministic LangGraph orchestration was 2.49× faster** than LLM-orchestrated MCP execution (**129.3s vs 322.2s**) with identical 92-line diff quality, 100% `pass@1`, native `orchestrator_workers` telemetry, and zero zombie-run risk. Full data: [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
+
 ## Quick Start
 
 Requirements: Python **3.11+**, Git, Docker. Existing PostgreSQL can be supplied via `MACHINA_DATABASE_URL`.
@@ -200,6 +215,7 @@ Request
 - [Interfaces & workflows](system_artifacts/03-interfaces-and-workflows.md)
 - [Roadmap & decisions](system_artifacts/04-roadmap-and-decisions.md)
 - [T3-driven LangGraph orchestration](docs/t3-langgraph-orchestration.md)
+- [LangGraph vs LLM-orchestrated benchmark](docs/t3-langgraph-benchmark.md)
 - [Code quality benchmark (without vs with Machina)](docs/evidence/code-quality-benchmark.md)
 - [Thread-reuse token & cost evidence](docs/evidence/README.md)
 - [T3 Code / MCP playbook](skills/SKILL.md)

@@ -1,0 +1,340 @@
+"""One-command zero-friction setup for Machina (`machina setup`).
+
+Handles:
+1. Checking local prerequisites (Git, Docker, T3 Code CLI).
+2. Bootstrapping local PostgreSQL (`machina-postgres`) and initializing schemas.
+3. Building the offline Python verification image (`machina-dev:latest`) with pytest/ruff/mypy.
+4. Auto-registering Machina's local MCP server in T3 Code via `t3_mcp_server_update`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from machina.config import DockerConfig
+from machina.db.store import get_database_url
+from machina.postgres_bootstrap import start_postgres_service
+from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError, probe_postgres_ready
+
+DEFAULT_SANDBOX_IMAGE = "machina-dev:latest"
+
+_EMBEDDED_DOCKERFILE = """\
+FROM python:3.12-slim
+
+ENV PIP_NO_CACHE_DIR=1 \\
+    PYTHONDONTWRITEBYTECODE=1 \\
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends git \\
+    && rm -rf /var/lib/apt/lists/* \\
+    && pip install --upgrade pip \\
+    && pip install pytest pytest-asyncio ruff mypy
+
+WORKDIR /workspace
+"""
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """Outcome of one setup step."""
+
+    name: str
+    ok: bool
+    status: str  # "ok" | "skipped" | "warn" | "failed"
+    detail: str
+
+
+def find_t3_binary() -> str | None:
+    """Locate the `t3` CLI executable on PATH or in `~/.t3/bin`."""
+    direct = shutil.which("t3")
+    if direct:
+        return direct
+    home = Path.home()
+    candidates = [
+        home / ".t3" / "bin" / "t3.cmd",
+        home / ".t3" / "bin" / "t3.exe",
+        home / ".t3" / "bin" / "t3",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def docker_image_exists(image: str = DEFAULT_SANDBOX_IMAGE) -> bool:
+    """Return True if *image* is already present in the local Docker daemon."""
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def build_dev_sandbox_image(
+    *,
+    image: str = DEFAULT_SANDBOX_IMAGE,
+    rebuild: bool = False,
+    repo_root: Path | None = None,
+) -> StepResult:
+    """Build the default offline Python verification Docker image if missing."""
+    if not rebuild and docker_image_exists(image):
+        return StepResult("Sandbox image", True, "skipped", f"{image} already present")
+
+    dockerfile_path: Path | None = None
+    if repo_root is not None:
+        candidate = repo_root / "docker" / "Dockerfile.dev"
+        if candidate.exists():
+            dockerfile_path = candidate
+    if dockerfile_path is None:
+        pkg_candidate = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.dev"
+        if pkg_candidate.exists():
+            dockerfile_path = pkg_candidate
+
+    try:
+        if dockerfile_path is not None:
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "build",
+                    "-t",
+                    image,
+                    "-f",
+                    str(dockerfile_path),
+                    str(dockerfile_path.parent),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=300,
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="machina-docker-") as tmp:
+                df = Path(tmp) / "Dockerfile"
+                df.write_text(_EMBEDDED_DOCKERFILE, encoding="utf-8")
+                proc = subprocess.run(
+                    ["docker", "build", "-t", image, "-f", str(df), tmp],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=300,
+                )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return StepResult("Sandbox image", False, "failed", str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+        return StepResult("Sandbox image", False, "failed", err[:200])
+    return StepResult("Sandbox image", True, "ok", f"Built {image}")
+
+
+def _t3_runtime_origin() -> str | None:
+    """Read the running local T3 Code server origin from `server-runtime.json`."""
+    t3_home = Path(os.environ.get("T3CODE_HOME") or (Path.home() / ".t3"))
+    for rel in ("userdata/server-runtime.json", "server-runtime.json"):
+        p = t3_home / rel
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                origin = str(data.get("origin") or "").strip().rstrip("/")
+                if origin:
+                    return origin
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def _mcp_post(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+) -> tuple[int, dict[str, str], str]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.status, resp_headers, resp.read().decode("utf-8", errors="replace")
+
+
+def register_t3_mcp_server(
+    *,
+    python_executable: str | None = None,
+    server_name: str = "machina",
+    t3_bin: str | None = None,
+) -> StepResult:
+    """Register Machina's local MCP server in T3 Code via `t3_mcp_server_update`."""
+    t3_exe = t3_bin or find_t3_binary()
+    if not t3_exe:
+        return StepResult(
+            "T3 Code MCP",
+            False,
+            "warn",
+            "t3 CLI not found — install T3 Code, then re-run `machina setup`",
+        )
+
+    origin = _t3_runtime_origin()
+    if not origin:
+        return StepResult(
+            "T3 Code MCP",
+            False,
+            "warn",
+            "T3 Code server is not running — open T3 Code, then re-run `machina setup`",
+        )
+
+    py_exe = str(Path(python_executable or sys.executable).resolve())
+    issue = subprocess.run(
+        [
+            t3_exe,
+            "auth",
+            "session",
+            "issue",
+            "--json",
+            "--scope",
+            "orchestration:read",
+            "--scope",
+            "orchestration:operate",
+            "--scope",
+            "settings:write",
+            "--ttl",
+            "1m",
+            "--subject",
+            "mcp-client",
+            "--label",
+            "machina-setup",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    if issue.returncode != 0:
+        err = (issue.stderr or issue.stdout or "").strip().splitlines()
+        msg = err[-1] if err else f"exit {issue.returncode}"
+        return StepResult("T3 Code MCP", False, "warn", f"Could not issue T3 auth token: {msg}")
+
+    try:
+        token_data = json.loads(issue.stdout)
+        token = str(token_data.get("token") or "")
+        session_id = str(token_data.get("sessionId") or "")
+    except ValueError as exc:
+        return StepResult("T3 Code MCP", False, "warn", f"Invalid T3 auth JSON: {exc}")
+    if not token:
+        return StepResult("T3 Code MCP", False, "warn", "T3 auth returned empty token")
+
+    mcp_url = f"{origin}/mcp"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        _, init_headers, _ = _mcp_post(
+            mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "machina-setup", "version": "0.1.0"},
+                },
+            },
+            headers,
+        )
+        mcp_sid = init_headers.get("mcp-session-id")
+        if mcp_sid:
+            headers["mcp-session-id"] = mcp_sid
+        _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers,
+        )
+        status, _, body = _mcp_post(
+            mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "t3_mcp_server_update",
+                    "arguments": {
+                        "name": server_name,
+                        "server": {
+                            "enabled": True,
+                            "command": py_exe,
+                            "args": ["-m", "machina.mcp_server"],
+                        },
+                    },
+                },
+            },
+            headers,
+        )
+        if status >= 400 or '"isError":true' in body or '"isError": true' in body:
+            return StepResult(
+                "T3 Code MCP",
+                False,
+                "warn",
+                f"T3 Code rejected MCP registration (HTTP {status}): {body[:160]}",
+            )
+    except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        return StepResult("T3 Code MCP", False, "warn", f"Could not reach {mcp_url}: {exc}")
+    finally:
+        if session_id:
+            subprocess.run(
+                [t3_exe, "auth", "session", "revoke", session_id],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+
+    return StepResult(
+        "T3 Code MCP",
+        True,
+        "ok",
+        f"Registered `{server_name}` -> {py_exe} -m machina.mcp_server",
+    )
+
+
+def ensure_postgres_running(repo_path: Path) -> StepResult:
+    """Start local PostgreSQL via Docker if not already reachable."""
+    db_url = get_database_url()
+    ok = probe_postgres_ready(db_url, force_refresh=True)
+    if ok:
+        return StepResult("PostgreSQL", True, "skipped", f"Already online ({db_url})")
+    started, msg = start_postgres_service(repo_path)
+    if not started:
+        return StepResult("PostgreSQL", False, "failed", msg)
+    if probe_postgres_ready(db_url, force_refresh=True):
+        return StepResult("PostgreSQL", True, "ok", f"Started ({db_url})")
+    return StepResult("PostgreSQL", True, "ok", msg)
+
+
+def check_docker_ready() -> StepResult:
+    """Verify the Docker daemon is installed and responsive."""
+    try:
+        ver = DockerRunner(DockerConfig()).ensure_available(force_refresh=True)
+        return StepResult("Docker", True, "ok", f"Server {ver}")
+    except DockerUnavailableError as exc:
+        return StepResult("Docker", False, "failed", str(exc))

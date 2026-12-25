@@ -264,6 +264,15 @@ class DockerRunner:
     ) -> CheckResult:
         """Run a single check command inside a fresh Docker container."""
         self.ensure_available()
+        if self.config.image == "machina-dev:latest":
+            from machina.setup import build_dev_sandbox_image, docker_image_exists
+
+            if not docker_image_exists("machina-dev:latest"):
+                build_res = build_dev_sandbox_image(image="machina-dev:latest")
+                if not build_res.ok:
+                    raise DockerUnavailableError(
+                        f"Failed to auto-build machina-dev:latest: {build_res.detail}"
+                    )
 
         timeout = timeout_seconds or self.config.timeout_seconds
         container_name = f"machina-{uuid.uuid4().hex[:12]}"

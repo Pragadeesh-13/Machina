@@ -46,10 +46,12 @@ def build_plan_prompt(
         "human approves the plan.\n\n"
         f"Call `machina_submit_plan(run_id=\"{run_id}\", repo_path=\"{repo_path}\", "
         f"profile=\"{profile}\", intent=<request>, stories=..., contract=..., tasks=..., "
-        "definition_of_ready=..., definition_of_done=...)` using the Machina MCP server "
-        "(or the repository's local Machina bridge if AGENTS.md documents one).\n"
-        "`machina_submit_plan` is the ONLY completion signal Machina waits for; after it "
-        "returns successfully, reply with a one-sentence summary and stop."
+        "definition_of_ready=..., definition_of_done=...)` using the Machina MCP server. "
+        "If the Machina MCP server is not registered in this session, write the exact same "
+        f"JSON object to `{repo_path}/.machina/runs/{run_id}/plan_payload.json` and run "
+        f"`machina _submit-plan --file \"{repo_path}/.machina/runs/{run_id}/plan_payload.json\"`.\n"
+        "`machina_submit_plan` (or `machina _submit-plan`) is the ONLY completion signal Machina "
+        "waits for; after it returns successfully, reply with a one-sentence summary and stop."
     )
 
 

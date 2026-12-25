@@ -106,6 +106,22 @@ def _detect_base_branch(repo_path: Path) -> str:
     return "main"
 
 
+def _default_python_image() -> str:
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", "machina-dev:latest"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return "machina-dev:latest"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "python:3.12-slim"
+
+
 def detect_repo_config(repo_path: Path) -> MachinaConfig:
     """Inspect a target repository and infer a starter `.machina/config.yaml`."""
     repo_path = repo_path.resolve()
@@ -113,7 +129,7 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
 
     if (repo_path / "pyproject.toml").exists() or (repo_path / "requirements.txt").exists():
         return MachinaConfig(
-            docker=DockerConfig(image="python:3.12-slim"),
+            docker=DockerConfig(image=_default_python_image()),
             gates=GateCommands(
                 lint="ruff check .",
                 test="pytest",

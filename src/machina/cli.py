@@ -217,7 +217,132 @@ def doctor(
     except (psycopg.Error, OSError, RuntimeError) as exc:
         table.add_row("PostgreSQL", "[red]UNAVAILABLE[/red]", str(exc))
 
+    from machina.setup import DEFAULT_SANDBOX_IMAGE, docker_image_exists, find_t3_binary
+
+    t3_bin = find_t3_binary()
+    table.add_row(
+        "T3 Code CLI",
+        "[green]OK[/green]" if t3_bin else "[yellow]MISSING[/yellow]",
+        t3_bin or "Install T3 Code and re-run `machina setup`",
+    )
+
+    sandbox_img = docker_cfg.image or DEFAULT_SANDBOX_IMAGE
+    has_img = docker_image_exists(sandbox_img)
+    table.add_row(
+        "Sandbox image",
+        "[green]OK[/green]" if has_img else "[yellow]NOT BUILT[/yellow]",
+        sandbox_img if has_img else f"Run `machina setup` to build {DEFAULT_SANDBOX_IMAGE}",
+    )
+
     console.print(table)
+
+
+@app.command()
+def setup(
+    repo_path: Annotated[
+        Path,
+        typer.Argument(
+            help="Optional repository path (defaults to current directory).",
+        ),
+    ] = Path("."),
+    rebuild: Annotated[
+        bool,
+        typer.Option(
+            "--rebuild",
+            help="Force rebuilding the `machina-dev:latest` verification Docker image.",
+        ),
+    ] = False,
+    skip_docker: Annotated[
+        bool,
+        typer.Option("--skip-docker", help="Skip building the sandbox Docker image."),
+    ] = False,
+    skip_mcp: Annotated[
+        bool,
+        typer.Option("--skip-mcp", help="Skip registering Machina's MCP server in T3 Code."),
+    ] = False,
+) -> None:
+    """One-command setup: PostgreSQL, offline verification image, and T3 Code MCP registration."""
+    from machina.setup import (
+        DEFAULT_SANDBOX_IMAGE,
+        StepResult,
+        build_dev_sandbox_image,
+        check_docker_ready,
+        ensure_postgres_running,
+        find_t3_binary,
+    )
+
+    resolved = repo_path.resolve()
+    results: list[StepResult] = []
+
+    git_bin = shutil.which("git")
+    results.append(
+        StepResult(
+            "Git",
+            bool(git_bin),
+            "ok" if git_bin else "failed",
+            git_bin or "Install Git and ensure it is on PATH",
+        )
+    )
+
+    docker_res = check_docker_ready()
+    results.append(docker_res)
+
+    if docker_res.ok:
+        pg_res = ensure_postgres_running(resolved)
+        results.append(pg_res)
+        if pg_res.ok:
+            try:
+                async def _init_db() -> None:
+                    async with MachinaStore():
+                        pass
+
+                asyncio.run(_init_db())
+                results.append(StepResult("Database schema", True, "ok", "Initialized"))
+            except (psycopg.Error, OSError, RuntimeError) as exc:
+                results.append(StepResult("Database schema", False, "failed", str(exc)))
+        if not skip_docker:
+            console.print(
+                f"[dim]Checking verification Docker image ({DEFAULT_SANDBOX_IMAGE})...[/dim]"
+            )
+            results.append(
+                build_dev_sandbox_image(rebuild=rebuild, repo_root=resolved)
+            )
+    else:
+        results.append(
+            StepResult("PostgreSQL", False, "skipped", "Start Docker first, then re-run `machina setup`")
+        )
+
+    if not skip_mcp:
+        t3_bin = find_t3_binary()
+        results.append(
+            StepResult(
+                "T3 Code CLI",
+                bool(t3_bin),
+                "ok" if t3_bin else "warn",
+                t3_bin or "Install T3 Code (https://t3.codes) and sign in to a model provider",
+            )
+        )
+
+    table = Table(title="Machina Setup Summary")
+    table.add_column("Step", style="bold")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    color_map = {
+        "ok": "[green]OK[/green]",
+        "skipped": "[cyan]READY[/cyan]",
+        "warn": "[yellow]WARN[/yellow]",
+        "failed": "[red]FAILED[/red]",
+    }
+    for r in results:
+        table.add_row(r.name, color_map.get(r.status, r.status), r.detail)
+    console.print(table)
+
+    if any(r.status == "failed" for r in results):
+        raise typer.Exit(code=1)
+    console.print(
+        "\n[bold green]Machina is ready.[/bold green] Run [bold]machina tui[/bold] in any Git repository to start."
+    )
 
 
 @app.command()
@@ -853,6 +978,44 @@ def log_output(
         raise typer.Exit(code=1) from exc
 
     console.print(f"[green]{res['run_id']}[/green] -> logged turn #{res['turns_count']}")
+
+
+@app.command("_submit-plan", hidden=True)
+def submit_plan_cli(
+    file: Annotated[
+        Path,
+        typer.Option("--file", "-f", help="Path to JSON payload for machina_submit_plan."),
+    ],
+) -> None:
+    """Internal CLI fallback when a worker thread does not have Machina MCP registered."""
+    import json
+
+    payload = json.loads(file.read_text(encoding="utf-8"))
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            await store.setup()
+            engine = MachinaEngine(store)
+            return await engine.submit_external_plan(
+                run_id=str(payload["run_id"]),
+                repo_path=str(payload["repo_path"]),
+                profile=str(payload.get("profile") or "feature"),
+                intent=str(payload.get("intent") or ""),
+                stories=list(payload.get("stories") or []),
+                contract=str(payload.get("contract") or ""),
+                tasks=list(payload.get("tasks") or []),
+                definition_of_ready=list(payload.get("definition_of_ready") or []),
+                definition_of_done=list(payload.get("definition_of_done") or []),
+                holdouts=payload.get("holdouts"),
+            )
+
+    try:
+        res = asyncio.run(_run())
+    except (KeyError, ValueError, psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Could not submit plan:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Plan submitted for {res.get('run_id', '')}[/green]")
 
 
 @app.command()

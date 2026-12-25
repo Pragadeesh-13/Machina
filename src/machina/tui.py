@@ -7976,7 +7976,10 @@ class MachinaTUI(App[None]):
             '`worker="tester T1", message="✓ Tests passed"`).\n'
             "2. Once implementation finishes, wait for tests to be ready (if still running), run "
             "them, and fix any failures before proceeding.\n"
-            f"3. After tests pass, {demo_step} Report the PR URL back concisely."
+            f"3. After tests pass, {demo_step} Report the PR URL back concisely.\n"
+            "Note: if Machina MCP tools are not registered in this session, use the CLI "
+            'equivalents `machina set-title <run_id> "<title>"` and '
+            '`machina fast-status <run_id> --worker "<label>" "<message>"`.'
         )
 
     async def _start_fast_run(

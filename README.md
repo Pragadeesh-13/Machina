@@ -123,25 +123,32 @@ flowchart LR
 
 ## Quick Start
 
-**Requirements:** Python 3.11+, Git, and Docker.
+**Requirements:** Python 3.11+, Git, Docker, and [T3 Code](https://t3.codes) (signed in to any model provider).
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-machina tui
+# Install once (pick either)
+uv tool install git+https://github.com/Pragadeesh-13/Machina.git
+# or from a local clone:
+git clone https://github.com/Pragadeesh-13/Machina.git && cd Machina && pip install -e .
+
+# Launch inside any Git repository
+machina
 ```
 
-On first launch in any Git repository, Machina initializes project configuration, starts a local PostgreSQL instance, applies database schemas, and opens the interactive terminal UI ready for **Feature**, **Bugfix**, or **Optimize** runs.
+**Zero manual setup:** the first time you run `machina` in any Git repository, it automatically starts a local PostgreSQL container, initializes database and checkpoint schemas, builds the offline Docker verification image on first use, detects your repo's lint and test commands, selects your active T3 Code model, and works without any manual MCP configuration.
+
+*(Optional: run `machina setup` once if you want to pre-warm PostgreSQL and the verification Docker image ahead of your first sprint.)*
 
 ### Common Commands
 
 ```bash
-machina tui [REPO_PATH]                                    # launch the interactive terminal UI
+machina                                                    # launch the interactive terminal UI in the current repo
+machina tui [REPO_PATH]                                    # launch the TUI for a specific repository
+machina setup                                              # optional pre-warm (Postgres, schema, offline Docker image)
 machina orchestrate --repo . --type feature --spec "..."   # run a full deterministic sprint from the CLI
 machina orchestrate RUN_ID --resume approve                # resume a paused approval or escalation gate
 machina status [RUN_ID]                                    # inspect runs and task progress
-machina doctor                                             # verify Git, Docker, PostgreSQL, and repo health
+machina doctor                                             # verify Git, Docker, PostgreSQL, T3 Code & sandbox health
 ```
 
 ## System Architecture

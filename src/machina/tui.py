@@ -5762,7 +5762,6 @@ class MachinaTUI(App[None]):
         for task in self.active_tasks[:9]:
             msg = (task.status_message or "").strip()
             waiting_h = "waiting for holdout" in msg.lower()
-            h_ready = task.id in ready_holdouts or not show_tester_lane
             if task.status == TaskStatus.MERGED:
                 glyph, color = "✓", "#a6e3a1"
                 st_line = msg or "Merged"
@@ -5770,7 +5769,7 @@ class MachinaTUI(App[None]):
             elif task.status == TaskStatus.VERIFIED:
                 glyph, color = "✓", "#22d3ee"
                 st_line = msg or "Verified — ready to merge"
-                badge, badge_col = "holdouts ✓", "#a6e3a1"
+                badge, badge_col = "verified ✓", "#a6e3a1"
             elif task.status == TaskStatus.ESCALATED:
                 glyph, color = "✗", "#f38ba8"
                 st_line = msg or "Escalated for fix"
@@ -5782,8 +5781,7 @@ class MachinaTUI(App[None]):
             elif task.status == TaskStatus.IN_PROGRESS:
                 glyph, color = "●", "#c4b5fd"
                 st_line = msg or (task.title or "Implementing")
-                badge = "holdouts ✓" if h_ready else ""
-                badge_col = "#a6e3a1" if h_ready else "#fbbf24"
+                badge, badge_col = "working", "#c4b5fd"
             elif task.status == TaskStatus.READY:
                 glyph, color = "◌", "#c4b5fd"
                 st_line = task.title or "Ready to claim"

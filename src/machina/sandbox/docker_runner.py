@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -84,6 +87,8 @@ class ReadinessProbeCache:
 
 _DOCKER_PROBE_CACHE = ReadinessProbeCache(default_ttl_seconds=DEFAULT_DOCKER_PROBE_TTL_SECONDS)
 _DB_PROBE_CACHE = ReadinessProbeCache(default_ttl_seconds=DEFAULT_DB_PROBE_TTL_SECONDS)
+_BUILT_REPO_IMAGES: set[str] = set()
+_BUILT_REPO_IMAGES_LOCK = threading.Lock()
 
 
 def invalidate_docker_probe_cache() -> None:
@@ -245,11 +250,16 @@ class DockerRunner:
             )
 
         merged_env = {**self.config.env, **(extra_env or {})}
+        effective_image = image_override or self.config.image
+        if (
+            effective_image.startswith(("machina-dev:", "machina-env-"))
+            and "PYTHONPATH" not in merged_env
+        ):
+            merged_env["PYTHONPATH"] = f"{self.config.workdir}/src:{self.config.workdir}"
         for key, value in merged_env.items():
             argv.extend(["-e", f"{key}={value}"])
 
         full_script = " && ".join([*(setup_commands or []), command])
-        effective_image = image_override or self.config.image
         argv.extend([effective_image, "sh", "-lc", full_script])
         return argv
 
@@ -261,8 +271,20 @@ class DockerRunner:
         combined = f"{stderr}\n{stdout}".lower()
         return any(
             pat in combined
-            for pat in ("ruff: not found", "pytest: not found", "ruff: command not found", "pytest: command not found")
+            for pat in (
+                "ruff: not found",
+                "pytest: not found",
+                "ruff: command not found",
+                "pytest: command not found",
+            )
         )
+
+    @staticmethod
+    def _is_missing_python_module(proc_returncode: int, stderr: str, stdout: str) -> bool:
+        if proc_returncode == 0:
+            return False
+        combined = f"{stderr}\n{stdout}"
+        return "ModuleNotFoundError: No module named" in combined
 
     @staticmethod
     def _is_missing_image_error(proc_returncode: int, stderr: str, image: str) -> bool:
@@ -281,6 +303,88 @@ class DockerRunner:
                     f"Failed to auto-build machina-dev:latest: {build_res.detail}"
                 )
 
+    def _ensure_python_repo_image(self, worktree_path: Path) -> str:
+        """Build/reuse a cached Docker image with the target Python repo's dependencies."""
+        manifests = [
+            worktree_path / name
+            for name in ("pyproject.toml", "requirements.txt", "requirements-dev.txt")
+            if (worktree_path / name).is_file()
+        ]
+        if not manifests:
+            self._ensure_dev_image_built()
+            return "machina-dev:latest"
+
+        hasher = hashlib.sha256()
+        for mf in manifests:
+            hasher.update(mf.name.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(mf.read_bytes())
+            hasher.update(b"\0")
+        tag = f"machina-env-{hasher.hexdigest()[:12]}:latest"
+
+        with _BUILT_REPO_IMAGES_LOCK:
+            if tag in _BUILT_REPO_IMAGES:
+                return tag
+
+        from machina.setup import docker_image_exists
+
+        if docker_image_exists(tag):
+            with _BUILT_REPO_IMAGES_LOCK:
+                _BUILT_REPO_IMAGES.add(tag)
+            return tag
+
+        self._ensure_dev_image_built()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="machina-env-build-"))
+        try:
+            for mf in manifests:
+                shutil.copy2(mf, tmp_dir / mf.name)
+            dockerfile = (
+                "FROM machina-dev:latest\n"
+                "WORKDIR /workspace\n"
+                "ENV PYTHONPATH=/workspace/src:/workspace\n"
+                "COPY . /tmp/machina-deps/\n"
+                "RUN python - <<'PY'\n"
+                "import pathlib, subprocess, sys, tomllib\n"
+                "deps_dir = pathlib.Path('/tmp/machina-deps')\n"
+                "pkgs = []\n"
+                "pyp = deps_dir / 'pyproject.toml'\n"
+                "if pyp.exists():\n"
+                "    data = tomllib.loads(pyp.read_text(encoding='utf-8'))\n"
+                "    proj = data.get('project') or {}\n"
+                "    pkgs.extend(proj.get('dependencies') or [])\n"
+                "    opt = proj.get('optional-dependencies') or {}\n"
+                "    for grp in ('dev', 'test', 'tests'):\n"
+                "        pkgs.extend(opt.get(grp) or [])\n"
+                "if pkgs:\n"
+                "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *pkgs])\n"
+                "for req_name in ('requirements.txt', 'requirements-dev.txt'):\n"
+                "    req = deps_dir / req_name\n"
+                "    if req.exists():\n"
+                "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', str(req)])\n"
+                "PY\n"
+                "RUN rm -rf /tmp/machina-deps\n"
+            )
+            (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+            proc = subprocess.run(
+                ["docker", "build", "-t", tag, str(tmp_dir)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return "machina-dev:latest"
+            with _BUILT_REPO_IMAGES_LOCK:
+                _BUILT_REPO_IMAGES.add(tag)
+            return tag
+        except (OSError, subprocess.SubprocessError):
+            return "machina-dev:latest"
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def run_command(
         self,
         *,
@@ -297,6 +401,11 @@ class DockerRunner:
         timeout = timeout_seconds or self.config.timeout_seconds
         container_name = f"machina-{uuid.uuid4().hex[:12]}"
         effective_image = self.config.image
+        if effective_image == "machina-dev:latest" and any(
+            (worktree_path / mf).is_file()
+            for mf in ("pyproject.toml", "requirements.txt", "requirements-dev.txt")
+        ):
+            effective_image = self._ensure_python_repo_image(worktree_path)
         argv = self.build_command(
             worktree_path=worktree_path,
             command=command,
@@ -319,17 +428,21 @@ class DockerRunner:
                 timeout=timeout,
                 check=False,
             )
-            # Auto-build machina-dev:latest if missing, or auto-upgrade bare python:3.*-slim
-            # configs that hit `ruff: not found` / `pytest: not found` (exit 127).
+            # Auto-build machina-dev:latest / cached repo env image if missing, or auto-upgrade
+            # bare python:3.*-slim configs that hit missing ruff/pytest or ModuleNotFoundError.
+            is_bare_py = bool(re.match(r"^python:3\.\d+(-slim)?$", (effective_image or "").strip()))
             should_retry_with_dev = (
                 effective_image == "machina-dev:latest"
                 and self._is_missing_image_error(proc.returncode, proc.stderr, effective_image)
             ) or (
-                bool(re.match(r"^python:3\.\d+(-slim)?$", (effective_image or "").strip()))
-                and self._is_missing_python_tool(proc.returncode, proc.stderr, proc.stdout)
+                is_bare_py
+                and (
+                    self._is_missing_python_tool(proc.returncode, proc.stderr, proc.stdout)
+                    or self._is_missing_python_module(proc.returncode, proc.stderr, proc.stdout)
+                )
             )
             if should_retry_with_dev:
-                self._ensure_dev_image_built()
+                retry_image = self._ensure_python_repo_image(worktree_path)
                 retry_container = f"machina-{uuid.uuid4().hex[:12]}"
                 retry_argv = self.build_command(
                     worktree_path=worktree_path,
@@ -338,7 +451,7 @@ class DockerRunner:
                     holdouts_path=holdouts_path,
                     setup_commands=setup_commands,
                     extra_env=extra_env,
-                    image_override="machina-dev:latest",
+                    image_override=retry_image,
                 )
                 proc = subprocess.run(
                     retry_argv,

@@ -48,20 +48,49 @@ async def machina_submit_plan(
     request needs (multiple tasks when it spans areas/verification), not a single catch-all.
     """
     parsed_profile = RunProfile(profile)
-    parsed_stories = [
-        Story(
-            id=s["id"],
-            run_id="pending",
-            title=s["title"],
-            story_text=s["story_text"],
-            acceptance_criteria=[
-                AcceptanceCriterion.model_validate(ac)
-                for ac in s.get("acceptance_criteria", [])
-            ],
+    parsed_stories = []
+    for idx, s in enumerate(stories, start=1):
+        sid = str(s.get("id") or f"US-{idx}")
+        story_text = str(
+            s.get("story_text")
+            or s.get("story")
+            or s.get("description")
+            or s.get("title")
+            or ""
+        ).strip()
+        story_title = str(
+            s.get("title")
+            or s.get("name")
+            or s.get("summary")
+            or (story_text.splitlines()[0][:60] if story_text else f"Story {idx}")
+        ).strip()
+        parsed_stories.append(
+            Story(
+                id=sid,
+                run_id="pending",
+                title=story_title,
+                story_text=story_text or story_title,
+                acceptance_criteria=[
+                    AcceptanceCriterion.model_validate(ac)
+                    for ac in s.get("acceptance_criteria", [])
+                ],
+            )
         )
-        for s in stories
-    ]
-    parsed_tasks = [TaskSpec.model_validate(t) for t in tasks]
+
+    normalized_tasks: list[dict[str, Any]] = []
+    for idx, t in enumerate(tasks, start=1):
+        td = dict(t)
+        td.setdefault("id", f"T{idx}")
+        if not str(td.get("title") or "").strip():
+            fallback_t = str(
+                td.get("name")
+                or td.get("summary")
+                or (str(td.get("description") or "").splitlines()[0][:60])
+                or td["id"]
+            ).strip()
+            td["title"] = fallback_t or f"Task {idx}"
+        normalized_tasks.append(td)
+    parsed_tasks = [TaskSpec.model_validate(t) for t in normalized_tasks]
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         return await engine.submit_plan(

@@ -2605,14 +2605,23 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
 
         revisions: list[tuple[str, str, str]] = []
 
-        async def _fake_plan_revise(repo: str, title: str, msg: str) -> str:
-            import asyncio
-
-            revisions.append((repo, title, msg))
-            await asyncio.sleep(0.25)
+        async def _fake_plan_revise(
+            *,
+            repo_path: object,
+            title: str,
+            prompt_text: str,
+            **_: object,
+        ) -> str:
+            revisions.append((str(repo_path), title, prompt_text))
             return "thread-plan-rev"
 
-        app._injected_t3_launcher = _fake_plan_revise
+        from machina.t3_runtime import T3ThreadRuntime, T3ThreadSnapshot
+
+        app._injected_t3_runtime = T3ThreadRuntime(
+            dispatch_fn=_fake_plan_revise,
+            snapshot_fn=lambda tid: T3ThreadSnapshot(thread_id=tid, status="running"),
+            interrupt_fn=lambda tids, **_: {t: True for t in tids},
+        )
         prompt = app.query_one("#prompt-input", Input)
         prompt.value = "add dark mode toggle too"
         await pilot.press("enter")

@@ -315,6 +315,11 @@ def _build_pr_video_thread_prompt(
         f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
         f"merged all tasks and is now opening the PR. Before that single PR opens, record "
         f"the `{stage}` PR demo video ({heading}) yourself in this thread.\n\n"
+        "Stream live progress updates to the Machina TUI at each step via "
+        f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
+        f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable): '
+        "e.g. \"Starting app for PR video…\", \"Recording feature walkthrough…\", "
+        "\"Encoding MP4…\", and \"✓ PR video ready\".\n\n"
         f"The finished code is checked out in the detached worktree `{worktree_path}` "
         f"at `{run.integration_branch if stage == 'after' else run.base_commit}`. "
         f"Read the run plan in `{plan_dir}` (`contract.md`, `stories.yaml`, and "

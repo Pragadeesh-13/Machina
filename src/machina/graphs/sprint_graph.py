@@ -53,7 +53,6 @@ from machina.workers.t3_prompts import (
     build_task_prompt,
     build_tester_prompt,
     build_tester_repair_prompt,
-    build_title_prompt,
 )
 
 
@@ -379,24 +378,6 @@ def build_sprint_graph(
             intent=intent,
             title=run.title,
         )
-        # Spawn a tiny dedicated Title subagent in parallel (non-blocking) so
-        # the UI gets a clean 3-6 word title within seconds instead of waiting
-        # for the full Planner pass.
-        if not bool((run.baseline_metrics or {}).get("title_generated")):
-            async def _dispatch_title_bg() -> None:
-                with contextlib.suppress(Exception):
-                    await rt.dispatch(
-                        repo_path=repo_path,
-                        title=f"[title] {run_id}",
-                        prompt_text=build_title_prompt(run_id=run_id, intent=intent),
-                        provider=str(state.get("provider") or ""),
-                        model=str(state.get("model") or ""),
-                        thought_option_id=str(state.get("thought_option_id") or "thought_level"),
-                        thought_level=state.get("thought_level"),
-                    )
-
-            asyncio.create_task(_dispatch_title_bg())
-
         try:
             dispatch = await rt.dispatch(
                 repo_path=repo_path,

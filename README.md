@@ -63,6 +63,8 @@ Real Machina TUI footage from `run-b5173651` (`slugify_title` feature, 2026-12-2
 ![Simple/clean functions (low complexity)](docs/evidence/graph-simplicity.svg)
 ![Test coverage depth](docs/evidence/graph-test-depth.svg)
 ![Per-request token and cost savings](docs/evidence/graph-token-savings.svg)
+![Unit test depth (fresh LangGraph run)](docs/evidence/graph-langgraph-test-depth.svg)
+![Orchestration speed (LangGraph vs LLM)](docs/evidence/graph-langgraph-speed.svg)
 
 </details>
 

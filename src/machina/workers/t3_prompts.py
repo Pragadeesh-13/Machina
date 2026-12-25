@@ -25,6 +25,8 @@ def build_plan_prompt(
         f"(`{profile}`) in `{repo_path}`.\n\n"
         f"User request:\n{intent}\n\n"
         f"{title_note}"
+        f"FIRST STEP: immediately call `machina_set_title(run_id=\"{run_id}\", "
+        'title="<short 3-6 word summary>")` so the UI updates from "Generating title..." right away.\n\n'
         "Inspect the repository (conventions, tests, entrypoints) and produce a complete Agile "
         "plan. Do not implement application code or run Docker gates.\n\n"
         "Required deliverables passed to `machina_submit_plan`:\n"

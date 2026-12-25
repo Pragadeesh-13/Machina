@@ -303,7 +303,14 @@ class MachinaEngine:
                 upd_metrics["holdouts_status"] = "pending"
                 upd_metrics["holdouts_ready_tasks"] = []
                 upd_metrics["holdout_files"] = []
-            if title and str(title).strip():
+            effective_title = (
+                str(title).strip()
+                if title and str(title).strip()
+                else (stories[0].title.strip() if stories and stories[0].title else "")
+            )
+            if effective_title:
+                if hasattr(self.store, "update_run_title"):
+                    await self.store.update_run_title(rid, effective_title[:60])
                 upd_metrics["title_generated"] = True
             upd_metrics.pop("planned_tasks", None)
             upd_metrics.pop("status_message", None)

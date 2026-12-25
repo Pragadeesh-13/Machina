@@ -114,6 +114,29 @@ def build_task_graph(
         assert run is not None and task is not None
 
         attempts = state.get("attempts", 0) + 1
+        loop = asyncio.get_running_loop()
+        check_labels = {
+            "lint": "Running Docker lint check…",
+            "typecheck": "Running Docker typecheck…",
+            "test": "Running Docker unit tests…",
+            "holdout": "Running hidden acceptance holdouts…",
+            "benchmark": "Running performance benchmark…",
+        }
+
+        def _on_check(phase: str, name: str, _res: Any) -> None:
+            if phase != "start":
+                return
+            lbl = check_labels.get(name)
+            if not lbl:
+                return
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    store.update_task(run_id, task_id, status_message=lbl),
+                    loop,
+                )
+            except RuntimeError:
+                pass
+
         gate = await asyncio.to_thread(
             evaluate_dod,
             run_id=run_id,
@@ -125,6 +148,7 @@ def build_task_graph(
             config=cfg,
             baseline_metrics=run.baseline_metrics,
             docker_runner=docker_runner,
+            on_check=_on_check,
         )
         await store.record_gate_run(gate)
         await store.update_task(run_id, task_id, attempts=attempts)

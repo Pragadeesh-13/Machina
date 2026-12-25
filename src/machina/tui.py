@@ -8980,6 +8980,17 @@ class MachinaTUI(App[None]):
         """Confirm the plan and run the deterministic LangGraph sprint."""
         self._pending_plan_revision_run_id = None
         run_label = active.title or active.id
+        # Persist user_approved immediately so even if the user clicks Confirm while
+        # `prepare_plan_node` is still finishing its last second, `approve_plan_node`
+        # proceeds straight into execution instead of stalling on `interrupt()`.
+        with contextlib.suppress(Exception):
+            async def _mark_approved(s: MachinaStore) -> None:
+                await MachinaEngine(s)._mutate_metrics(
+                    active.id, lambda m: m.__setitem__("user_approved", True)
+                )
+
+            await self._with_store(_mark_approved)
+
         has_interrupt = await self._has_sprint_interrupt(active.id)
         self._show(
             Text(
@@ -8996,14 +9007,40 @@ class MachinaTUI(App[None]):
                 title=active.title,
                 resume_value={"approved": True},
             )
-        else:
-            self._launch_langgraph_sprint(
-                active.id,
-                repo_path=active.repo_path or str(self.repo_path),
-                profile=active.profile.value,
-                title=active.title,
-                auto_approve=True,
-            )
+            return
+
+        existing = self._orchestrator_tasks.get(active.id)
+        if existing is not None and not existing.done():
+            # `prepare_plan_node` is finishing; guard the microsecond race where it hits
+            # `interrupt()` just before `user_approved` was committed.
+            async def _resume_if_interrupted() -> None:
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    if not self.is_mounted:
+                        return
+                    if await self._has_sprint_interrupt(active.id):
+                        self._launch_langgraph_sprint(
+                            active.id,
+                            repo_path=active.repo_path or str(self.repo_path),
+                            profile=active.profile.value,
+                            title=active.title,
+                            resume_value={"approved": True},
+                        )
+                        return
+                    task_now = self._orchestrator_tasks.get(active.id)
+                    if task_now is None or task_now.done():
+                        return
+
+            self.run_worker(_resume_if_interrupted(), exclusive=False)
+            return
+
+        self._launch_langgraph_sprint(
+            active.id,
+            repo_path=active.repo_path or str(self.repo_path),
+            profile=active.profile.value,
+            title=active.title,
+            auto_approve=True,
+        )
 
     async def _submit_plan_revision(self, active: RunRecord, feedback: str) -> None:
         """Send proposed plan changes back to the Planner via LangGraph."""

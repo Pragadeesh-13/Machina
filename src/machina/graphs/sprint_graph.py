@@ -488,7 +488,8 @@ def build_sprint_graph(
         if not tasks:
             return {"status": "failed", "error": "Cannot execute a run with no tasks."}
 
-        if not bool(state.get("auto_approve", False)):
+        user_approved = bool((run.baseline_metrics or {}).get("user_approved"))
+        if not bool(state.get("auto_approve", False)) and not user_approved:
             decision = interrupt(
                 {
                     "type": "await_plan_approval",
@@ -1557,12 +1558,16 @@ def build_sprint_graph(
             task_id=task_id,
         )
 
-        # Deterministic post-green Slop Gate + read-only Slop Reviewer (max 1 bounded cleanup pass).
+        # Deterministic post-green Slop Gate (diff-aware) + Code Review slop pass.
         if worktree_path and Path(worktree_path).exists():
             wt_dir = Path(worktree_path)
             allowed_list = list(brief.get("allowed_files") or [])
+            slop_base_ref = str(run.integration_branch or run.base_commit or "")
             before_slop = await asyncio.to_thread(
-                analyze_worktree_slop, wt_dir, allowed_list
+                analyze_worktree_slop,
+                wt_dir,
+                allowed_list,
+                base_ref=slop_base_ref or None,
             )
             await _event(
                 run_id,
@@ -1579,7 +1584,7 @@ def build_sprint_graph(
                 await _update_task_status(
                     run_id,
                     task_id,
-                    f"Running post-green slop review (score {before_slop.score})…",
+                    "Code Review agent reviewing code quality…",
                 )
                 wm_snap = WorktreeManager(repo_path)
 
@@ -1702,7 +1707,7 @@ def build_sprint_graph(
                             await _update_task_status(
                                 run_id,
                                 task_id,
-                                f"Running slop cleanup pass ({slop_attempt}/2)…",
+                                f"Refining code quality (pass {slop_attempt}/2)…",
                             )
                             prev_exec_run_id = ""
                             if thread_id:
@@ -1746,7 +1751,10 @@ def build_sprint_graph(
                             reverify_trace = ""
                             if clean_snap.is_success:
                                 after_slop = await asyncio.to_thread(
-                                    analyze_worktree_slop, wt_dir, allowed_list
+                                    analyze_worktree_slop,
+                                    wt_dir,
+                                    allowed_list,
+                                    base_ref=slop_base_ref or None,
                                 )
                                 latest_run = await store.get_run(run_id)
                                 latest_task = await store.get_task(run_id, task_id)
@@ -1883,12 +1891,12 @@ def build_sprint_graph(
                     for t in current_tasks
                     if t.id != task_id and t.status != TaskStatus.MERGED
                 ]
-                # Run the Docker integration gate once the final task lands, so all
-                # parallel-wave holdouts are present on the integration branch.
+                # Run the Docker integration gate once the final task lands on multi-task
+                # sprints (single-task sprints just passed full DoD + holdouts 1s ago).
                 merge = await engine.merge_task(
                     run_id,
                     task_id,
-                    run_integration_check=not other_unmerged,
+                    run_integration_check=(len(current_tasks) > 1 and not other_unmerged),
                 )
         except Exception as exc:  # noqa: BLE001
             if await _is_aborted(run_id):

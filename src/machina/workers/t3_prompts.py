@@ -41,16 +41,16 @@ def build_plan_prompt(
         f"(`{profile}`) in `{repo_path}`.\n\n"
         f"User request:\n{intent}\n\n"
         f"{title_note}"
-        "FIRST STEP (in parallel under THIS thread — do NOT open a new top-level thread): "
-        "spawn a tiny child Title subagent whose ONLY job is to rephrase the user request into "
-        "a crisp 3-6 word title (max 45 chars) and call "
-        f'`machina_set_title(run_id="{run_id}", title="<short title>")` right away (or call it '
-        "yourself first if subagents are unavailable) — do not block on it while you inspect "
-        "the repo and plan.\n\n"
+        "FIRST STEP: immediately call "
+        f'`machina_set_title(run_id="{run_id}", title="<short 3-6 word title>")` '
+        "(max 45 chars) BEFORE inspecting files so the run title updates right away, and emit "
+        f'`machina_fast_status(run_id="{run_id}", worker="story", message="Inspecting repo & drafting user stories…")`.\n\n'
         "Inspect the repository (conventions, tests, entrypoints) and produce a complete Agile "
         "plan. Do not implement application code or run Docker gates.\n"
-        "As you draft each task, call `machina_plan_task(run_id=\""
-        f"{run_id}\", task_id=\"T1\", title=\"...\")` so the Tasks panel updates live.\n\n"
+        "Stream live progress to the TUI as you advance through planning stages:\n"
+        f'- `machina_fast_status(run_id="{run_id}", worker="ac", message="Writing Given/When/Then acceptance criteria…")`\n'
+        f'- `machina_fast_status(run_id="{run_id}", worker="dag", message="Defining interface contract, DoR/DoD & task DAG…")`\n'
+        f'- `machina_plan_task(run_id="{run_id}", task_id="T1", title="...")` as you draft each task.\n\n'
         "Required deliverables passed to `machina_submit_plan`:\n"
         "- `stories`: user stories with Given/When/Then acceptance criteria.\n"
         "- `contract`: exact, unambiguous interface contract that BOTH Tester and Exec treat "

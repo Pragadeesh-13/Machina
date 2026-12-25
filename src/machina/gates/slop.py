@@ -134,17 +134,92 @@ def _resolve_target_python_files(
     return sorted(set(candidates))
 
 
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _changed_lines_for_file(wt: Path, rel: str, base_ref: str) -> set[int] | None:
+    """Return 1-based added/modified line numbers in `rel` vs `base_ref`.
+
+    Returns `None` if `base_ref` cannot be diffed (falls back to full-file scan).
+    Returns an empty set if the file only had deletions or no changes.
+    """
+    try:
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "--", rel],
+            cwd=str(wt),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=10,
+        )
+        if untracked.returncode == 0 and untracked.stdout.strip():
+            # Brand-new file: every line is added by this task.
+            return None
+        proc = subprocess.run(
+            ["git", "diff", "--unified=0", base_ref, "--", rel],
+            cwd=str(wt),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    changed: set[int] = set()
+    for line in (proc.stdout or "").splitlines():
+        m = _HUNK_RE.match(line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if count > 0:
+            changed.update(range(start, start + count))
+    return changed
+
+
 def analyze_worktree_slop(
     worktree_path: Path,
     allowed_files: list[str] | None = None,
     *,
     thresholds: SlopThresholds | None = None,
     run_ruff: bool = True,
+    base_ref: str | None = None,
 ) -> SlopReport:
-    """Deterministically scan Python production files in `worktree_path` for AI code slop."""
+    """Deterministically scan Python production files in `worktree_path` for AI code slop.
+
+    When `base_ref` is supplied, restricts slop checks to lines/functions added or
+    substantively modified relative to `base_ref`, avoiding false positives on
+    untouched pre-existing code in large files.
+    """
     cfg = thresholds or SlopThresholds()
     wt = worktree_path.resolve()
     py_files = _resolve_target_python_files(wt, allowed_files)
+    if not py_files:
+        return SlopReport(triggered=False, score=0, findings=[], metrics={"files_scanned": 0})
+
+    changed_by_rel: dict[str, set[int] | None] = {}
+    effective_py_files: list[Path] = []
+    for pf in py_files:
+        rel = pf.relative_to(wt).as_posix()
+        if base_ref:
+            cl = _changed_lines_for_file(wt, rel, base_ref)
+            if cl is not None and not cl:
+                # Pure deletion or unchanged file: cannot introduce new slop.
+                continue
+            changed_by_rel[rel] = cl
+        else:
+            changed_by_rel[rel] = None
+        effective_py_files.append(pf)
+
+    py_files = effective_py_files
     if not py_files:
         return SlopReport(triggered=False, score=0, findings=[], metrics={"files_scanned": 0})
 
@@ -164,10 +239,13 @@ def analyze_worktree_slop(
 
     for pf in py_files:
         rel = pf.relative_to(wt).as_posix()
+        changed_lines = changed_by_rel.get(rel)
         raw_text = pf.read_text(encoding="utf-8", errors="replace")
         raw_lines = raw_text.splitlines()
         file_norm: list[str] = []
-        for ln in raw_lines:
+        for idx_ln, ln in enumerate(raw_lines, start=1):
+            if changed_lines is not None and idx_ln not in changed_lines:
+                continue
             s = ln.strip()
             if not s:
                 continue
@@ -190,9 +268,19 @@ def analyze_worktree_slop(
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end_ln = node.end_lineno or node.lineno
+                if changed_lines is not None:
+                    touched_in_func = [
+                        ln for ln in changed_lines if node.lineno <= ln <= end_ln
+                    ]
+                    if not touched_in_func:
+                        continue
+                    # Only flag a pre-existing function if its header was added or >=5 lines changed.
+                    if node.lineno not in changed_lines and len(touched_in_func) < 5:
+                        continue
                 cc = _mccabe_cc(node)
                 nest = _max_nesting(node)
-                length = (node.end_lineno or node.lineno) - node.lineno + 1
+                length = end_ln - node.lineno + 1
                 max_cc_seen = max(max_cc_seen, cc)
                 max_nesting_seen = max(max_nesting_seen, nest)
                 max_func_lines_seen = max(max_func_lines_seen, length)
@@ -218,6 +306,7 @@ def analyze_worktree_slop(
                     node.name.startswith("_")
                     and not (node.name.startswith("__") and node.name.endswith("__"))
                     and not node.decorator_list
+                    and (changed_lines is None or node.lineno in changed_lines)
                 ):
                     private_defs.append((node.name, f"{rel}:{node.lineno}"))
             elif isinstance(node, ast.Name):
@@ -293,10 +382,19 @@ def analyze_worktree_slop(
             if proc.returncode != 0:
                 for ln in (proc.stdout or "").splitlines():
                     clean_ln = ln.strip()
-                    if clean_ln and not clean_ln.startswith(
+                    if not clean_ln or clean_ln.startswith(
                         ("Found ", "[*]", "No fixes", "All checks passed")
                     ):
-                        ruff_findings.append(clean_ln)
+                        continue
+                    if base_ref:
+                        m_rf = re.match(r"^(.+?):(\d+):\d+:", clean_ln)
+                        if m_rf:
+                            rf_rel = m_rf.group(1).replace("\\", "/")
+                            rf_line = int(m_rf.group(2))
+                            cl = changed_by_rel.get(rf_rel)
+                            if cl is not None and rf_line not in cl:
+                                continue
+                    ruff_findings.append(clean_ln)
         except (OSError, subprocess.SubprocessError):
             pass
 

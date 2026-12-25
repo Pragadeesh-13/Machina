@@ -139,9 +139,25 @@ def build_run_graph(
                 _apply(updated_metrics)
                 await store.update_run_metrics(run_id, updated_metrics)
 
+        async def _append_exec_status(msg: str) -> None:
+            def _apply(m: dict[str, Any]) -> None:
+                turns = list(m.get("turns") or [])
+                turns.append({"role": "status", "agent": "executor", "task_id": "", "text": msg})
+                m["turns"] = turns[-120:]
+
+            if hasattr(store, "mutate_run_metrics"):
+                await store.mutate_run_metrics(run_id, _apply)
+            else:
+                latest = await store.get_run(run_id)
+                if latest is not None:
+                    upd = dict(latest.baseline_metrics or {})
+                    _apply(upd)
+                    await store.update_run_metrics(run_id, upd)
+
         demos = []
         if cfg.demo.enabled:
             await _set_demo_recording(True)
+            await _append_exec_status("Recording PR demo video…")
             await store.append_event(
                 run_id,
                 "pr_video_recording",
@@ -159,6 +175,9 @@ def build_run_graph(
             if cfg.demo.enabled:
                 await _set_demo_recording(False)
         if demos:
+            recorded_ok = any(d.local_path or d.remote_url for d in demos)
+            if recorded_ok:
+                await _append_exec_status("✓ PR demo video ready.")
             await store.append_event(
                 run_id,
                 "demos_recorded",
@@ -194,6 +213,7 @@ def build_run_graph(
             demos=demos,
         )
         await _set_pr_creating(True)
+        await _append_exec_status("Creating Pull Request…")
         await store.append_event(
             run_id,
             "pr_creating",
@@ -212,6 +232,7 @@ def build_run_graph(
             await _set_pr_creating(False)
         if pr_url:
             await store.set_run_pr_url(run_id, pr_url)
+            await _append_exec_status(f"✓ Pull Request opened: {pr_url}")
         await store.update_run_status(run_id, RunStatus.COMPLETED)
         await store.append_event(
             run_id,

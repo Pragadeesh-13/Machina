@@ -3787,8 +3787,13 @@ async def test_tui_multiline_paste_preserves_all_lines_and_bullets(tmp_path: Pat
         prompt.post_message(events.Paste(multiline))
         await pilot.pause()
         assert "4 lines" in prompt.value
+        assert app.query_one("#prompt-preview").display is True
+        assert "- Attrition rate by department" in str(
+            app.query_one("#prompt-preview-text", Static).render()
+        )
         await pilot.press("enter")
         await pilot.pause(0.2)
+        assert app.query_one("#prompt-preview").display is False
 
     assert len(store.runs) == 1
     run = next(iter(store.runs.values()))

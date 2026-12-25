@@ -324,6 +324,9 @@ class _PromptInput(Input):
             self.replace(token, *selection)
         event.prevent_default()
         event.stop()
+        sync_fn = getattr(self.app, "_sync_prompt_preview", None)
+        if callable(sync_fn):
+            sync_fn()
 
     def expand_pasted(self, text: str | None = None) -> str:
         """Expand any multi-line paste tokens back to the exact original multi-line text."""
@@ -336,6 +339,9 @@ class _PromptInput(Input):
     def clear_pasted(self) -> None:
         self._pasted_blocks.clear()
         self._paste_seq = 0
+        sync_fn = getattr(self.app, "_sync_prompt_preview", None)
+        if callable(sync_fn):
+            sync_fn()
 
 
 class MachinaTUI(App[None]):
@@ -806,8 +812,11 @@ class MachinaTUI(App[None]):
     }
 
     #provider-picker-box,
-    #model-picker-box {
-        max-height: 20;
+    #model-picker-box,
+    #thought-picker-box {
+        max-height: 16;
+        overflow-y: auto;
+        scrollbar-size: 1 1;
     }
 
     #provider-picker-header,
@@ -985,6 +994,25 @@ class MachinaTUI(App[None]):
     .att-chip:hover {
         color: #f4f4f5;
         background: #4c1d95;
+    }
+
+    #prompt-preview {
+        display: none;
+        width: 1fr;
+        height: auto;
+        max-height: 7;
+        overflow-y: auto;
+        scrollbar-size: 1 1;
+        border: round #2e1065;
+        background: #0e0b18;
+        padding: 0 1;
+        margin: 0;
+    }
+
+    #prompt-preview-text {
+        width: 1fr;
+        height: auto;
+        color: #e4e4e7;
     }
 
     #prompt-box {
@@ -1287,6 +1315,8 @@ class MachinaTUI(App[None]):
                 yield Static("", id="guided-hint")
             with Horizontal(id="attachments-bar"):
                 pass
+            with VerticalScroll(id="prompt-preview"):
+                yield Static("", id="prompt-preview-text", markup=False)
             with Horizontal(id="prompt-box"):
                 yield Static("+ ", id="prompt-attach")
                 yield Static("▶ ", id="prompt-send")
@@ -2381,6 +2411,21 @@ class MachinaTUI(App[None]):
         if self._active_run() is not None:
             self._render_live_board(force=True)
 
+    def _sync_prompt_preview(self) -> None:
+        """Show a growing, scrollable multi-line preview above the prompt bar when pasted text spans lines."""
+        with contextlib.suppress(Exception):
+            prompt = self.query_one("#prompt-input", Input)
+            preview_box = self.query_one("#prompt-preview", VerticalScroll)
+            preview_txt = self.query_one("#prompt-preview-text", Static)
+            if isinstance(prompt, _PromptInput) and prompt._pasted_blocks:
+                expanded = prompt.expand_pasted(prompt.value)
+                if "\n" in expanded:
+                    preview_txt.update(expanded)
+                    preview_box.display = True
+                    return
+            preview_txt.update("")
+            preview_box.display = False
+
     def _focus_prompt(self) -> None:
         prompt = self.query_one("#prompt-input", Input)
         self.screen.set_focus(prompt, scroll_visible=False)
@@ -2640,6 +2685,7 @@ class MachinaTUI(App[None]):
         if event.input.id == "prompt-input":
             self._slash_idx = 0
             self._update_slash_menu(event.value)
+            self._sync_prompt_preview()
 
     def _click_hits_handoff_input(self, event: events.MouseEvent) -> Input | None:
         box = self.query_one("#handoff-box", Vertical)

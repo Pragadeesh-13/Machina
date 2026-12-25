@@ -1493,6 +1493,11 @@ def build_sprint_graph(
                 task_id=task_id,
             )
             if before_slop.triggered and not await _is_aborted(run_id):
+                await _update_task_status(
+                    run_id,
+                    task_id,
+                    f"Running post-green slop review (score {before_slop.score})…",
+                )
                 wm_snap = WorktreeManager(repo_path)
 
                 def _snapshot_green() -> str:
@@ -1512,8 +1517,7 @@ def build_sprint_graph(
                     )
                     return (head.stdout or "").strip()
 
-                pre_cleanup_sha = await asyncio.to_thread(_snapshot_green)
-                current_best_sha = pre_cleanup_sha
+                current_best_sha = ""
 
                 def _revert_to(sha: str) -> None:
                     if not sha:
@@ -1534,6 +1538,8 @@ def build_sprint_graph(
                     )
 
                 try:
+                    pre_cleanup_sha = await asyncio.to_thread(_snapshot_green)
+                    current_best_sha = pre_cleanup_sha
                     reviewer_prompt = build_slop_reviewer_prompt(
                         run_id=run_id,
                         task_id=task_id,
@@ -1602,6 +1608,11 @@ def build_sprint_graph(
                         for slop_attempt in range(1, 3):
                             if await _is_aborted(run_id):
                                 break
+                            await _update_task_status(
+                                run_id,
+                                task_id,
+                                f"Running slop cleanup pass ({slop_attempt}/2)…",
+                            )
                             prev_exec_run_id = ""
                             if thread_id:
                                 with contextlib.suppress(Exception):

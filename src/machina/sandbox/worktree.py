@@ -352,7 +352,8 @@ class WorktreeManager:
         status = self._git(["status", "--porcelain"], cwd=worktree_path).stdout.strip()
         if not status:
             return False
-        self._git(["add", "-A", "--", ".", ":(exclude).machina"], cwd=worktree_path)
+        self._git(["add", "-A"], cwd=worktree_path)
+        self._git(["reset", "-q", "HEAD", "--", ".machina"], cwd=worktree_path, check=False)
         staged = self._git(["diff", "--cached", "--quiet"], cwd=worktree_path, check=False)
         if staged.returncode == 0:
             return False

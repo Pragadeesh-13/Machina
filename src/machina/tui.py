@@ -1103,6 +1103,7 @@ class MachinaTUI(App[None]):
         self._pending_handoff: tuple[RunProfile, str, str] | None = None
         self._pending_handoff_fast: bool = False
         self._pending_handoff_run_id: str | None = None
+        self._pending_plan_revision_run_id: str | None = None
         self._new_run_page: bool = True
         self._attached_images: list[Path] = []
         self._show_gen: int = 0
@@ -8208,6 +8209,7 @@ class MachinaTUI(App[None]):
 
     async def _confirm_plan_via_langgraph(self, active: RunRecord) -> None:
         """Confirm the plan and run the deterministic LangGraph sprint."""
+        self._pending_plan_revision_run_id = None
         run_label = active.title or active.id
         has_interrupt = await self._has_sprint_interrupt(active.id)
         self._show(
@@ -8234,31 +8236,61 @@ class MachinaTUI(App[None]):
                 auto_approve=True,
             )
 
-    async def _reject_plan_via_langgraph(self, active: RunRecord) -> None:
-        """Reject the plan via LangGraph interrupt (or direct engine fallback)."""
-        self._cancel_orchestrator_task(active.id)
-        try:
-            has_interrupt = await self._has_sprint_interrupt(active.id)
-            if has_interrupt:
-                task = self._launch_langgraph_sprint(
-                    active.id,
-                    repo_path=active.repo_path or str(self.repo_path),
-                    profile=active.profile.value,
-                    title=active.title,
-                    resume_value={"approved": False},
-                )
-                await task
-            else:
-                async def _reject(s: MachinaStore) -> dict[str, Any]:
-                    return await MachinaEngine(s).approve_run(active.id, approved=False)
-
-                await self._with_store(_reject)
-            await self._refresh_state(force=True)
-            self._show(
-                Text(f"✗ Rejected {active.title or active.id} · aborted", style="#f38ba8")
+    async def _submit_plan_revision(self, active: RunRecord, feedback: str) -> None:
+        """Send proposed plan changes back to the Planner via LangGraph."""
+        self._pending_plan_revision_run_id = None
+        with contextlib.suppress(Exception):
+            self.query_one("#prompt-input", Input).placeholder = (
+                "Describe what you want to build, fix, or optimize…"
             )
-        except Exception as exc:  # noqa: BLE001
-            self._show(Text(f"Reject failed: {exc}", style="#f38ba8"))
+        formatted = format_intent_with_attachments(feedback, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
+        self._show(
+            Text(
+                f"↻ Sending requested changes back to Planner for {active.title or active.id}…",
+                style="#c4b5fd",
+            ),
+            ttl=4.5,
+        )
+        has_interrupt = await self._has_sprint_interrupt(active.id)
+        if has_interrupt:
+            self._launch_langgraph_sprint(
+                active.id,
+                repo_path=active.repo_path or str(self.repo_path),
+                profile=active.profile.value,
+                title=active.title,
+                resume_value={"action": "revise", "feedback": formatted},
+            )
+        else:
+            await self._continue_active_run(active, formatted)
+
+    async def _reject_plan_via_langgraph(self, active: RunRecord) -> None:
+        """Require user feedback on Reject and route proposed changes back to the Planner."""
+        try:
+            prompt = self.query_one("#prompt-input", Input)
+            feedback = prompt.value.strip()
+        except Exception:  # noqa: BLE001
+            prompt = None
+            feedback = ""
+
+        if not feedback:
+            self._pending_plan_revision_run_id = active.id
+            if prompt is not None:
+                prompt.placeholder = "Describe what to change in the plan, then hit Send…"
+            self._focus_prompt()
+            self._show(
+                Text(
+                    "✎ Plan rejected — type the changes you want in the input box and hit Send.",
+                    style="#fbbf24",
+                ),
+                ttl=8.0,
+            )
+            return
+
+        if prompt is not None:
+            prompt.value = ""
+        await self._submit_plan_revision(active, feedback)
 
     async def _resume_escalation_via_langgraph(
         self,
@@ -8576,6 +8608,20 @@ class MachinaTUI(App[None]):
         self._hide_slash_menu()
         event.input.value = ""
         if not raw:
+            active_now = self._active_run()
+            if (
+                not self._new_run_page
+                and active_now is not None
+                and self._pending_plan_revision_run_id == active_now.id
+            ):
+                self._show(
+                    Text(
+                        "⚠ Input box is empty — please describe the changes you want before sending.",
+                        style="#fbbf24",
+                    ),
+                    ttl=6.0,
+                )
+                self._focus_prompt()
             return
         first_token = raw.split()[0].lower()
         is_slash_cmd = first_token.startswith("/") and (
@@ -8590,7 +8636,10 @@ class MachinaTUI(App[None]):
         ):
             return
         elif not self._new_run_page and (active_run := self._active_run()) is not None:
-            await self._continue_active_run(active_run, raw)
+            if self._pending_plan_revision_run_id == active_run.id:
+                await self._submit_plan_revision(active_run, raw)
+            else:
+                await self._continue_active_run(active_run, raw)
         elif self._selected_profile is not None:
             await self._start_guided_run(self._selected_profile, raw)
         else:

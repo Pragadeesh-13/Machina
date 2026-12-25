@@ -894,8 +894,6 @@ def test_dod_scopes_holdouts_per_task_and_runs_all_on_final_integration(tmp_path
 @pytest.mark.asyncio
 async def test_tui_terminal_buttons_drive_langgraph_approve_and_reject(tmp_path: Path) -> None:
     """TUI Confirm (`act-approve`) and Reject (`act-reject`) buttons drive LangGraph sprints."""
-    import asyncio
-
     from machina.tui import MachinaTUI
 
     _init_repo(tmp_path)
@@ -944,7 +942,8 @@ async def test_tui_terminal_buttons_drive_langgraph_approve_and_reject(tmp_path:
             assert res["status"] == "completed"
             assert sorted(res["merged_tasks"]) == ["T1", "T2"]
 
-            # 2. Plan -> pause at approval -> click Reject (`act-reject`) -> aborts cleanly
+            # 2. Plan -> pause at approval -> click Reject (`act-reject`) with empty box -> prompts user,
+            #    empty submit warns, typing feedback + Enter sends proposed changes back to Planner.
             run_rej = "run-tui-reject"
             rt_rej = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_rej)
             app._injected_t3_runtime = rt_rej
@@ -953,7 +952,7 @@ async def test_tui_terminal_buttons_drive_langgraph_approve_and_reject(tmp_path:
                 repo_path=tmp_path,
                 profile="feature",
                 intent="Add multiply and square helpers",
-                title="Reject me",
+                title="Revise me",
                 auto_approve=False,
             )
             assert rej_plan["interrupted"] is True
@@ -962,11 +961,31 @@ async def test_tui_terminal_buttons_drive_langgraph_approve_and_reject(tmp_path:
             await app._refresh_state(force=True)
             await pilot.pause()
 
+            from textual.widgets import Input, Static
+
+            prompt = app.query_one("#prompt-input", Input)
+            prompt.value = ""
             handled_rej = await app._run_contextual_action("act-reject")
             assert handled_rej is True
-            await asyncio.sleep(0)
-            rej_run = await store.get_run(run_rej)
-            assert rej_run is not None and rej_run.status == RunStatus.ABORTED
+            assert app._pending_plan_revision_run_id == run_rej
+            assert "type the changes" in str(app.query_one("#command-log", Static).render()).lower()
+
+            # Empty submit shows warning and stays in revision mode
+            await prompt.action_submit()
+            await pilot.pause()
+            assert "empty" in str(app.query_one("#command-log", Static).render()).lower()
+            assert app._pending_plan_revision_run_id == run_rej
+
+            # Non-empty feedback sends proposed changes back to Planner
+            prompt.value = "Include negative number edge cases"
+            await prompt.action_submit()
+            await pilot.pause()
+            rev_task = app._orchestrator_tasks.get(run_rej)
+            if rev_task is not None:
+                await rev_task
+            plan_calls = [d for d in rt_rej.dispatches if d["title"].startswith("[plan:")]
+            assert len(plan_calls) == 2
+            assert "Include negative number edge cases" in plan_calls[1]["prompt"]
     finally:
         MachinaEngine.__init__ = orig_init  # type: ignore[method-assign]
 

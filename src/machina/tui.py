@@ -3762,7 +3762,21 @@ class MachinaTUI(App[None]):
         is_merging = self._is_merging_now(active) and not all_merged
 
         # PLAN only flips to done once the user clicks Confirm (run leaves planning/approval)
-        if active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED):
+        plan_completed = bool(
+            active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED)
+            or (
+                active.status in (RunStatus.FAILED, RunStatus.ABORTED)
+                and (
+                    in_flight
+                    or any_failed
+                    or bool(dod_gates)
+                    or bool(metrics.get("exec_thread_id"))
+                    or bool(metrics.get("tester_thread_id"))
+                    or bool(metrics.get("holdouts_ready_tasks"))
+                )
+            )
+        )
+        if plan_completed:
             plan_st = "done"
         elif active.status in (RunStatus.DOR_FAILED, RunStatus.ABORTED, RunStatus.FAILED) or (
             dor_gates and not dor_gates[0].passed
@@ -6333,6 +6347,77 @@ class MachinaTUI(App[None]):
                 if idx_d < len(planned_drafts) - 1:
                     task_blocks.append(Text(""))
         display_tasks = [] if show_planned_drafts else self.active_tasks
+        if display_tasks:
+            ready_holdouts = {
+                str(t)
+                for t in (metrics.get("holdouts_ready_tasks") or [])
+                if str(t)
+            }
+            holdouts_all_ready = (
+                str(metrics.get("holdouts_status") or "").strip().lower() == "ready"
+            )
+            tester_done = bool(metrics.get("orchestrator_tester_done"))
+            tester_ok = bool(metrics.get("orchestrator_tester_ok"))
+            tester_active = bool(
+                metrics.get("tester_thread_id")
+                or (
+                    isinstance(metrics.get("orchestrator_workers"), dict)
+                    and "tester" in (metrics.get("orchestrator_workers") or {})
+                )
+            )
+            show_tester_group = active.status in (
+                RunStatus.RUNNING,
+                RunStatus.INTEGRATING,
+                RunStatus.COMPLETED,
+                RunStatus.FAILED,
+                RunStatus.ABORTED,
+            ) and (
+                tester_active
+                or bool(ready_holdouts)
+                or holdouts_all_ready
+                or tester_done
+            )
+            if show_tester_group:
+                task_blocks.append(Text("Tester", style="bold #22d3ee"))
+                for idx_h, task in enumerate(display_tasks):
+                    h_ready = holdouts_all_ready or task.id in ready_holdouts
+                    if h_ready:
+                        h_glyph, h_color, h_msg = "✓", "#a6e3a1", "holdouts ready"
+                    elif tester_done and not tester_ok:
+                        h_glyph, h_color, h_msg = "!", "#f38ba8", "holdouts failed"
+                    elif active.status == RunStatus.RUNNING:
+                        h_glyph, h_color, h_msg = "●", "#22d3ee", "writing holdouts…"
+                    else:
+                        h_glyph, h_color, h_msg = "○", "#52525b", "pending"
+                    h_row = Table.grid(expand=True)
+                    h_row.add_column(ratio=1, justify="left", no_wrap=True)
+                    h_row.add_column(justify="right", no_wrap=True)
+                    h_left = Text()
+                    h_left.append("  ")
+                    h_left.append(f"{h_glyph} ", style=h_color)
+                    h_left.append(f"{task.id} ", style="bold #22d3ee")
+                    h_left.append(f"Holdouts · {task.title}", style="#f4f4f5")
+                    h_right = Text(no_wrap=True, overflow="ellipsis")
+                    if not h_ready and not tester_done and active.status == RunStatus.RUNNING:
+                        h_right.append_text(
+                            self._shimmer_text(
+                                h_msg.rstrip(".…"),
+                                self._shimmer_frame,
+                                dots=True,
+                                palette="cyan",
+                            )
+                        )
+                    else:
+                        h_right.append(h_msg, style=h_color)
+                    h_row.add_row(h_left, h_right)
+                    task_blocks.append(h_row)
+                    if idx_h < len(display_tasks) - 1:
+                        task_blocks.append(Text(""))
+                task_blocks.append(Text(""))
+                task_blocks.append(Text("Exec", style="bold #c4b5fd"))
+            else:
+                task_blocks.append(Text("Exec", style="bold #c4b5fd"))
+
         for idx_t, task in enumerate(display_tasks):
             if task.status == TaskStatus.MERGED:
                 glyph, color, state_label = "✓", "#a6e3a1", "merged"
@@ -6360,8 +6445,9 @@ class MachinaTUI(App[None]):
             row_tbl.add_column(justify="right", no_wrap=True)
 
             t_left = Text()
+            t_left.append("  ")
             t_left.append(f"{glyph} ", style=color)
-            t_left.append(f"{task.id} ", style="bold #e4e4e7")
+            t_left.append(f"{task.id} ", style="bold #c4b5fd")
             t_left.append(task.title, style="#f4f4f5")
 
             status_msg = task.status_message.strip()

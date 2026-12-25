@@ -632,6 +632,17 @@ def build_sprint_graph(
             "orchestrator_tester_dispatched",
             {"thread_id": tester_tid, "task_ids": sorted(all_ids)},
         )
+        try:
+            task_list_lbl = ", ".join(sorted(all_ids)) if all_ids else "sprint tasks"
+            async with metrics_lock:
+                await engine.record_run_output(
+                    run_id,
+                    f"Writing hidden acceptance holdout tests for {task_list_lbl}…",
+                    role="status",
+                    agent="tester",
+                )
+        except Exception:  # noqa: BLE001, S110
+            pass
         return {
             "tester_thread_id": tester_tid,
             "tester_done": False,
@@ -658,6 +669,16 @@ def build_sprint_graph(
             await _set_metric(run_id, "orchestrator_tester_done", True)
             await _set_metric(run_id, "orchestrator_tester_ok", False)
             await _event(run_id, "orchestrator_tester_cancelled", {"thread_id": tester_tid})
+            try:
+                async with metrics_lock:
+                    await engine.record_run_output(
+                        run_id,
+                        "Holdout authoring cancelled.",
+                        role="status",
+                        agent="tester",
+                    )
+            except Exception:  # noqa: BLE001, S110
+                pass
             return {"tester_done": True, "tester_ok": False, "error": str(exc)}
         except T3ThreadTimeout as exc:
             await _set_worker(run_id, "tester", status="timeout")
@@ -668,6 +689,16 @@ def build_sprint_graph(
                 "orchestrator_tester_timeout",
                 {"thread_id": tester_tid, "error": str(exc)},
             )
+            try:
+                async with metrics_lock:
+                    await engine.record_run_output(
+                        run_id,
+                        "✗ Holdout authoring timed out.",
+                        role="status",
+                        agent="tester",
+                    )
+            except Exception:  # noqa: BLE001, S110
+                pass
             return {"tester_done": True, "tester_ok": False, "error": str(exc)}
 
         await _set_worker(run_id, "tester", status=snapshot.status)
@@ -726,6 +757,23 @@ def build_sprint_graph(
                 "all_holdouts_ready": all_ready,
             },
         )
+        try:
+            file_count = len(files)
+            ready_lbl = ", ".join(sorted(ready_set)) if ready_set else "all tasks"
+            summary_msg = (
+                f"✓ Submitted {file_count} hidden holdout file(s) for {ready_lbl} — ready for Docker verification."
+                if ok
+                else f"✗ Holdout authoring finished without ready holdouts (status: {snapshot.status})."
+            )
+            async with metrics_lock:
+                await engine.record_run_output(
+                    run_id,
+                    summary_msg,
+                    role="status",
+                    agent="tester",
+                )
+        except Exception:  # noqa: BLE001, S110
+            pass
         return {"tester_done": True, "tester_ok": ok}
 
     async def run_task_node(args: dict[str, Any]) -> SprintGraphState:
@@ -1196,6 +1244,17 @@ def build_sprint_graph(
                                     thread_id=rep_tid,
                                     status="running",
                                 )
+                                try:
+                                    async with metrics_lock:
+                                        await engine.record_run_output(
+                                            run_id,
+                                            f"Repairing holdout test for {task_id} per Neutral Arbiter finding…",
+                                            role="status",
+                                            task_id=task_id,
+                                            agent="tester",
+                                        )
+                                except Exception:  # noqa: BLE001, S110
+                                    pass
                                 rep_snap = await rt.wait(
                                     rep_tid,
                                     timeout_seconds=timeout,
@@ -1218,6 +1277,13 @@ def build_sprint_graph(
                                     async with metrics_lock:
                                         await engine.submit_holdouts(
                                             run_id, matched, task_id=task_id
+                                        )
+                                        await engine.record_run_output(
+                                            run_id,
+                                            f"✓ Updated holdout test for {task_id} ({len(matched)} file(s)).",
+                                            role="status",
+                                            task_id=task_id,
+                                            agent="tester",
                                         )
                                     await _event(
                                         run_id,

@@ -107,19 +107,8 @@ def _detect_base_branch(repo_path: Path) -> str:
 
 
 def _default_python_image() -> str:
-    try:
-        proc = subprocess.run(
-            ["docker", "image", "inspect", "machina-dev:latest"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if proc.returncode == 0:
-            return "machina-dev:latest"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "python:3.12-slim"
+    """Always default Python repos to `machina-dev:latest` (auto-built with ruff & pytest)."""
+    return "machina-dev:latest"
 
 
 def detect_repo_config(repo_path: Path) -> MachinaConfig:

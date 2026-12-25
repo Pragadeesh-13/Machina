@@ -217,6 +217,7 @@ class DockerRunner:
         holdouts_path: Path | None = None,
         setup_commands: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
+        image_override: str | None = None,
     ) -> list[str]:
         """Build the `docker run` argv with resource caps and `:ro` holdout mount."""
         argv: list[str] = [
@@ -248,8 +249,37 @@ class DockerRunner:
             argv.extend(["-e", f"{key}={value}"])
 
         full_script = " && ".join([*(setup_commands or []), command])
-        argv.extend([self.config.image, "sh", "-lc", full_script])
+        effective_image = image_override or self.config.image
+        argv.extend([effective_image, "sh", "-lc", full_script])
         return argv
+
+    @staticmethod
+    def _is_missing_python_tool(proc_returncode: int, stderr: str, stdout: str) -> bool:
+        """Detect exit 127 when a bare python:* image lacks ruff or pytest."""
+        if proc_returncode != 127:
+            return False
+        combined = f"{stderr}\n{stdout}".lower()
+        return any(
+            pat in combined
+            for pat in ("ruff: not found", "pytest: not found", "ruff: command not found", "pytest: command not found")
+        )
+
+    @staticmethod
+    def _is_missing_image_error(proc_returncode: int, stderr: str, image: str) -> bool:
+        if proc_returncode != 125:
+            return False
+        low = (stderr or "").lower()
+        return "unable to find image" in low or f"pull access denied for {image.lower()}" in low
+
+    def _ensure_dev_image_built(self) -> None:
+        from machina.setup import build_dev_sandbox_image, docker_image_exists
+
+        if not docker_image_exists("machina-dev:latest"):
+            build_res = build_dev_sandbox_image(image="machina-dev:latest")
+            if not build_res.ok:
+                raise DockerUnavailableError(
+                    f"Failed to auto-build machina-dev:latest: {build_res.detail}"
+                )
 
     def run_command(
         self,
@@ -264,18 +294,9 @@ class DockerRunner:
     ) -> CheckResult:
         """Run a single check command inside a fresh Docker container."""
         self.ensure_available()
-        if self.config.image == "machina-dev:latest":
-            from machina.setup import build_dev_sandbox_image, docker_image_exists
-
-            if not docker_image_exists("machina-dev:latest"):
-                build_res = build_dev_sandbox_image(image="machina-dev:latest")
-                if not build_res.ok:
-                    raise DockerUnavailableError(
-                        f"Failed to auto-build machina-dev:latest: {build_res.detail}"
-                    )
-
         timeout = timeout_seconds or self.config.timeout_seconds
         container_name = f"machina-{uuid.uuid4().hex[:12]}"
+        effective_image = self.config.image
         argv = self.build_command(
             worktree_path=worktree_path,
             command=command,
@@ -283,6 +304,7 @@ class DockerRunner:
             holdouts_path=holdouts_path,
             setup_commands=setup_commands,
             extra_env=extra_env,
+            image_override=effective_image,
         )
 
         start = time.monotonic()
@@ -297,6 +319,37 @@ class DockerRunner:
                 timeout=timeout,
                 check=False,
             )
+            # Auto-build machina-dev:latest if missing, or auto-upgrade bare python:3.*-slim
+            # configs that hit `ruff: not found` / `pytest: not found` (exit 127).
+            should_retry_with_dev = (
+                effective_image == "machina-dev:latest"
+                and self._is_missing_image_error(proc.returncode, proc.stderr, effective_image)
+            ) or (
+                bool(re.match(r"^python:3\.\d+(-slim)?$", (effective_image or "").strip()))
+                and self._is_missing_python_tool(proc.returncode, proc.stderr, proc.stdout)
+            )
+            if should_retry_with_dev:
+                self._ensure_dev_image_built()
+                retry_container = f"machina-{uuid.uuid4().hex[:12]}"
+                retry_argv = self.build_command(
+                    worktree_path=worktree_path,
+                    command=command,
+                    container_name=retry_container,
+                    holdouts_path=holdouts_path,
+                    setup_commands=setup_commands,
+                    extra_env=extra_env,
+                    image_override="machina-dev:latest",
+                )
+                proc = subprocess.run(
+                    retry_argv,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
             duration_ms = int((time.monotonic() - start) * 1000)
             if proc.returncode != 0 and _is_docker_daemon_error(
                 proc.stderr, proc.stdout, proc.returncode

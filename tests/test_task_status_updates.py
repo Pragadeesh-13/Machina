@@ -163,10 +163,10 @@ async def test_verify_task_failed_status_messages(tmp_path: Path) -> None:
     assert seen_during_verify == ["Checking quality & acceptance tests…"]
     assert store.status_history == [
         "Checking quality & acceptance tests…",
-        "Verification failed on attempt 1/3 — fixing issues & retrying…",
+        "Verification failed on attempt 1/3 — retrying…",
     ]
     assert store.task.status_message == (
-        "Verification failed on attempt 1/3 — fixing issues & retrying…"
+        "Verification failed on attempt 1/3 — retrying…"
     )
 
 

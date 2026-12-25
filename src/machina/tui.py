@@ -7929,6 +7929,10 @@ class MachinaTUI(App[None]):
             thread_id_override or self._t3_exec_thread_id
         )
         if auto_send:
+            self._pending_handoff = None
+            self._pending_handoff_fast = False
+            self._pending_handoff_run_id = None
+            self._set_guided_profile(None)
             rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
             first_line = intent.splitlines()[0].strip() if intent else ""
             run_title = first_line[:60] or rid
@@ -7943,6 +7947,7 @@ class MachinaTUI(App[None]):
                 prompt_text=prompt_text,
                 existing_thread_id=thread_id_override or self._t3_exec_thread_id or None,
             )
+            self._render_live_board(force=True)
             return
         title_prefix = (
             f"⚡ Continue {continue_run_id}" if continue_run_id else f"⚡ Fast {profile.value}"

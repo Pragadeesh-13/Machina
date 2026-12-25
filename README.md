@@ -51,6 +51,12 @@ Real terminal UI footage from an end-to-end feature sprint—from plain-English 
 
 *Completed sprint overview, tab walkthrough, and traceable delivery summary.*
 
+### 5. Fast Mode burst
+
+![Toggling Fast Mode and running a rapid burst that skips planning and gates](docs/assets/machina-fast-mode.gif)
+
+*Toggle Fast Mode for rapid bursts when you want to skip full planning, approval, and Docker gates.*
+
 ## Benchmarks: Without Machina vs. With Machina
 
 Measured on a multi-subsystem feature benchmark using the exact same model and prompt, evaluated with industry-standard code quality and AI-slop metrics (duplication, cognitive and cyclomatic complexity, verbosity, and verification pass rates):

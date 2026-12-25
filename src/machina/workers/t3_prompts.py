@@ -150,12 +150,25 @@ def build_task_prompt(
     attempt: int,
     max_retries: int,
     sanitized_trace: str = "",
-    arbiter_hint: str = "",
+    code_review_hint: str = "",
 ) -> str:
     """Prompt for an Exec T3 worker: implement one task inside its isolated worktree."""
     task_id = str(brief.get("task_id") or "")
     worktree_path = str(brief.get("worktree_path") or "")
     allowed_files = brief.get("allowed_files") or []
+    if attempt > 1:
+        hint_section = (
+            f"\nCode Review agent hint:\n{code_review_hint.strip()}\n"
+            if code_review_hint.strip()
+            else ""
+        )
+        return (
+            f"RETRY ATTEMPT {attempt}/{max_retries} for task `{task_id}` in `{worktree_path}`.\n\n"
+            "Previous Docker DoD verification FAILED. Fix the root cause of every failure below "
+            f"(stay within allowed_files={allowed_files}), then reply with what changed:\n"
+            f"{sanitized_trace.strip()}"
+            f"{hint_section}"
+        ).strip()
     story_lines = [str(s) for s in (brief.get("stories") or []) if str(s).strip()]
     stories_block = (
         "User stories:\n" + "\n".join(f"- {s}" for s in story_lines) + "\n\n"
@@ -166,10 +179,10 @@ def build_task_prompt(
     ac_text = "\n".join(f"- {ac}" for ac in ac_lines) or "- See plan documents"
     contract = str(brief.get("contract") or "").strip() or "(see contract.md)"
     retry_block = ""
-    if attempt > 1 or sanitized_trace:
+    if sanitized_trace:
         hint_section = (
-            f"\nNeutral Arbiter contract hint:\n{arbiter_hint.strip()}\n"
-            if arbiter_hint.strip()
+            f"\nCode Review agent hint:\n{code_review_hint.strip()}\n"
+            if code_review_hint.strip()
             else ""
         )
         retry_block = (
@@ -200,7 +213,7 @@ def build_task_prompt(
     )
 
 
-def build_arbiter_prompt(
+def build_code_review_prompt(
     *,
     run_id: str,
     task_id: str,
@@ -210,23 +223,24 @@ def build_arbiter_prompt(
     contract: str,
     sanitized_trace: str,
 ) -> str:
-    """Prompt for the read-only Neutral Arbiter when Exec fails holdouts twice in a row."""
+    """Prompt for the read-only Code Review agent when Exec fails verification."""
     return (
-        f"You are Machina's read-only Neutral Arbiter for task `{task_id}` of run `{run_id}`.\n\n"
-        "The Exec worker passed lint and unit tests, but failed hidden holdout tests TWICE in a row. "
-        "Your job is to inspect BOTH the task worktree and the holdout tests against the Interface "
-        "Contract and decide objectively which side violates the contract.\n\n"
+        f"You are Machina's read-only Code Review agent for task `{task_id}` of run `{run_id}`.\n\n"
+        "The Exec worker failed Docker DoD verification (lint, typecheck, unit tests, build, or "
+        "hidden holdout tests). Your job is to inspect the task worktree, the failure trace, and "
+        "(for holdout failures) the holdout tests against the Interface Contract, then diagnose "
+        "the root cause and give Exec concise, actionable guidance to fix it.\n\n"
         f"Task worktree (read-only): `{worktree_path}` (allowed_files={allowed_files})\n"
         f"Holdouts directory (read-only): `{holdouts_dir}`\n\n"
         f"Interface contract (single source of truth):\n{contract.strip() or '(see contract.md)'}\n\n"
-        f"Sanitized holdout failure trace:\n{sanitized_trace.strip()}\n\n"
+        f"Sanitized verification failure trace:\n{sanitized_trace.strip()}\n\n"
         "Rules:\n"
         "- READ-ONLY: do NOT edit any files in the worktree or holdouts directory.\n"
-        "- Compare the contract, Exec's implementation, and the failing holdout test.\n"
-        "- If Exec's code violates the contract (wrong signature, missing edge case, wrong error type), "
-        "set verdict='code' and write a concise contract-level hint for Exec. NEVER quote holdout "
+        "- Compare the contract, Exec's implementation, and the failure trace (plus holdouts if failing).\n"
+        "- If Exec's code is at fault (bug, wrong signature, missing edge case, lint/type/test failure), "
+        "set verdict='code' and write a concise, actionable hint for Exec. NEVER quote holdout "
         "file names, test names, or test source code in the hint.\n"
-        "- If the holdout test contradicts the contract or asserts behavior not required by the "
+        "- If a holdout test contradicts the contract or asserts behavior not required by the "
         "contract, set verdict='holdout' and explain exactly what the Tester must fix in the holdout.\n\n"
         "Reply with ONLY a JSON object:\n"
         '{"verdict": "code" | "holdout", "hint": "<concise guidance>"}'
@@ -239,17 +253,17 @@ def build_tester_repair_prompt(
     task_id: str,
     holdouts_dir: str,
     contract: str,
-    arbiter_hint: str,
+    code_review_hint: str,
 ) -> str:
-    """Prompt for Tester to fix a holdout test that the Neutral Arbiter found contradicts the contract."""
+    """Prompt for Tester to fix a holdout test that the Code Review agent found contradicts the contract."""
     return (
         f"You are Machina's Tester worker repairing holdout tests for task `{task_id}` "
         f"of run `{run_id}`.\n\n"
-        "A Neutral Arbiter determined that the current holdout test contradicts the Interface "
+        "The Code Review agent determined that the current holdout test contradicts the Interface "
         "Contract (or asserts unrequested behavior). Update ONLY the holdout test file(s) for "
         f"`{task_id}` inside `{holdouts_dir}` so they strictly match the contract.\n\n"
         f"Interface contract:\n{contract.strip() or '(see contract.md)'}\n\n"
-        f"Arbiter finding:\n{arbiter_hint.strip()}\n\n"
+        f"Code Review finding:\n{code_review_hint.strip()}\n\n"
         "Rules:\n"
         "- Edit ONLY files inside the holdouts directory; never touch application code or worktrees.\n"
         f"- After updating the holdout file(s), call `machina_submit_holdouts(run_id=\"{run_id}\", "

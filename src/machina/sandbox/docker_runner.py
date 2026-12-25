@@ -681,6 +681,12 @@ def sanitize_trace(
             continue
         raw = "\n".join(part for part in (check.stdout, check.stderr) if part)
         raw = _ANSI_ESCAPE_RE.sub("", raw).replace("\r", "").strip()
+        # Trim verbose pytest passing-file progress headers so failure tracebacks fit without truncation.
+        for marker in ("=== FAILURES ===", "=== ERRORS ===", "=== short test summary info ==="):
+            idx = raw.find(marker)
+            if idx > 0:
+                raw = raw[idx:].strip()
+                break
         if check.name in {"holdout", "bugfix_red_first"}:
             # Strip lines that quote holdout source code (e.g. pytest `>   assert ...` lines
             # or numbered source context) while keeping test names and assertion summaries.

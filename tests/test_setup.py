@@ -11,6 +11,28 @@ import pytest
 from machina import setup as setup_mod
 
 
+def test_ensure_postgres_running_handles_str_return_from_bootstrap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    calls = [0]
+
+    def _fake_probe(_url: str, *, force_refresh: bool = False) -> bool:
+        del force_refresh
+        calls[0] += 1
+        return calls[0] >= 2
+
+    monkeypatch.setattr(setup_mod, "probe_postgres_ready", _fake_probe)
+    monkeypatch.setattr(
+        setup_mod,
+        "start_postgres_service",
+        lambda _repo: "Started machina-postgres",
+    )
+    res = setup_mod.ensure_postgres_running(tmp_path)
+    assert res.ok is True
+    assert res.status == "ok"
+
+
 def test_build_dev_sandbox_image_skips_when_already_present(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

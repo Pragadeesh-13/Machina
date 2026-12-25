@@ -319,16 +319,20 @@ def register_t3_mcp_server(
 
 def ensure_postgres_running(repo_path: Path) -> StepResult:
     """Start local PostgreSQL via Docker if not already reachable."""
+    import time
+
     db_url = get_database_url()
-    ok = probe_postgres_ready(db_url, force_refresh=True)
-    if ok:
-        return StepResult("PostgreSQL", True, "skipped", f"Already online ({db_url})")
-    started, msg = start_postgres_service(repo_path)
-    if not started:
-        return StepResult("PostgreSQL", False, "failed", msg)
     if probe_postgres_ready(db_url, force_refresh=True):
-        return StepResult("PostgreSQL", True, "ok", f"Started ({db_url})")
-    return StepResult("PostgreSQL", True, "ok", msg)
+        return StepResult("PostgreSQL", True, "skipped", f"Already online ({db_url})")
+    try:
+        msg = start_postgres_service(repo_path)
+    except Exception as exc:  # noqa: BLE001
+        return StepResult("PostgreSQL", False, "failed", str(exc))
+    for _ in range(15):
+        if probe_postgres_ready(db_url, force_refresh=True):
+            return StepResult("PostgreSQL", True, "ok", f"Started ({db_url})")
+        time.sleep(1.0)
+    return StepResult("PostgreSQL", True, "ok", str(msg))
 
 
 def _t3_settings_path() -> Path | None:

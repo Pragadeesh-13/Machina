@@ -814,7 +814,13 @@ class MachinaTUI(App[None]):
     #provider-picker-box,
     #model-picker-box,
     #thought-picker-box {
-        max-height: 16;
+        max-height: 14;
+    }
+
+    .picker-scroll {
+        width: 1fr;
+        height: auto;
+        max-height: 10;
         overflow-y: auto;
         scrollbar-size: 1 1;
     }
@@ -1335,33 +1341,36 @@ class MachinaTUI(App[None]):
                 yield Static("Provider: pick…", id="provider-picker-btn", classes="sb-chip")
                 with Vertical(id="provider-picker-box"):
                     yield Static("Select provider", id="provider-picker-header")
-                    for idx in range(_T3_PROVIDER_SLOTS):
-                        yield Static(
-                            "",
-                            id=f"provider-opt-{idx}",
-                            classes="model-opt",
-                            markup=False,
-                        )
+                    with VerticalScroll(classes="picker-scroll"):
+                        for idx in range(_T3_PROVIDER_SLOTS):
+                            yield Static(
+                                "",
+                                id=f"provider-opt-{idx}",
+                                classes="model-opt",
+                                markup=False,
+                            )
                 yield Static("Model: pick…", id="model-picker-btn", classes="sb-chip")
                 with Vertical(id="model-picker-box"):
                     yield Static("Select model", id="model-picker-header")
-                    for idx in range(_T3_MODEL_SLOTS):
-                        yield Static(
-                            "",
-                            id=f"model-opt-{idx}",
-                            classes="model-opt",
-                            markup=False,
-                        )
+                    with VerticalScroll(classes="picker-scroll"):
+                        for idx in range(_T3_MODEL_SLOTS):
+                            yield Static(
+                                "",
+                                id=f"model-opt-{idx}",
+                                classes="model-opt",
+                                markup=False,
+                            )
                 yield Static("Think: —", id="thought-picker-btn", classes="sb-chip")
                 with Vertical(id="thought-picker-box"):
                     yield Static("Thinking mode", id="thought-picker-header")
-                    for idx in range(_T3_THOUGHT_SLOTS):
-                        yield Static(
-                            "",
-                            id=f"thought-opt-{idx}",
-                            classes="model-opt",
-                            markup=False,
-                        )
+                    with VerticalScroll(classes="picker-scroll"):
+                        for idx in range(_T3_THOUGHT_SLOTS):
+                            yield Static(
+                                "",
+                                id=f"thought-opt-{idx}",
+                                classes="model-opt",
+                                markup=False,
+                            )
                 yield Static("Threads: new", id="threads-picker-btn", classes="sb-chip")
                 with Vertical(id="threads-picker-box"):
                     yield Static("Threads", id="threads-picker-header")
@@ -2412,17 +2421,26 @@ class MachinaTUI(App[None]):
             self._render_live_board(force=True)
 
     def _sync_prompt_preview(self) -> None:
-        """Show a growing, scrollable multi-line preview above the prompt bar when pasted text spans lines."""
+        """Show a growing, scrollable prompt preview for multi-line pastes or long prompts."""
         with contextlib.suppress(Exception):
             prompt = self.query_one("#prompt-input", Input)
             preview_box = self.query_one("#prompt-preview", VerticalScroll)
             preview_txt = self.query_one("#prompt-preview-text", Static)
-            if isinstance(prompt, _PromptInput) and prompt._pasted_blocks:
-                expanded = prompt.expand_pasted(prompt.value)
-                if "\n" in expanded:
-                    preview_txt.update(expanded)
-                    preview_box.display = True
-                    return
+            expanded = (
+                prompt.expand_pasted(prompt.value)
+                if isinstance(prompt, _PromptInput)
+                else prompt.value
+            )
+            if "\n" in expanded or len(expanded) > 72:
+                line_count = expanded.count("\n") + 1
+                preview_box.border_title = (
+                    f"Prompt ({line_count} lines · scroll to review)"
+                    if line_count > 1
+                    else "Prompt (scroll to review)"
+                )
+                preview_txt.update(expanded)
+                preview_box.display = True
+                return
             preview_txt.update("")
             preview_box.display = False
 
@@ -3148,12 +3166,23 @@ class MachinaTUI(App[None]):
             return None
         metrics = run.baseline_metrics or {}
         status_msg = str(metrics.get("status_message") or "").strip()
+        workers = metrics.get("planning_workers")
+        pr_vid_worker = (
+            str(workers.get("pr-video") or "").strip()
+            if isinstance(workers, dict)
+            else ""
+        )
         demo_msg = str(
-            metrics.get("demo_status") or (status_msg if "recording" in status_msg.lower() else "")
+            pr_vid_worker
+            or metrics.get("demo_status")
+            or (status_msg if "recording" in status_msg.lower() else "")
         ).strip()
         combined_demo = demo_msg.lower()
-        if metrics.get("demo_recording") or ("recording" in combined_demo and "video" in combined_demo):
-            return ("Recording PR video…", "#fbbf24")
+        if metrics.get("demo_recording") or pr_vid_worker or (
+            "recording" in combined_demo and "video" in combined_demo
+        ):
+            label = demo_msg if demo_msg and not demo_msg.startswith("✓") else "Recording PR video…"
+            return (label, "#fbbf24")
         pr_msg = str(
             metrics.get("pr_status") or (status_msg if "creating pr" in status_msg.lower() else "")
         ).strip()

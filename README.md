@@ -14,14 +14,13 @@ Machina turns a feature request, bug report, or optimization goal into a reviewe
 
 ## What Machina Does
 
-- **Plans like an Agile team** — stories, Given/When/Then acceptance criteria, interface contract, task DAG, and hidden holdout tests.
-- **Keeps humans in control** — plan review and confirmation in the TUI before any implementation begins.
-- **No self-grading** — hidden holdouts live outside worktrees and are mounted read-only (`:ro`) into Docker.
-- **Executes safely** — every task runs in its own Git worktree; failures return a sanitized trace for bounded retries or human escalation.
-- **Verifies deterministically** — lint, typecheck, unit tests, holdouts, and benchmark deltas run inside Docker, not just in the agent's head.
-- **Delivers proof** — topological merge queue, integration checks, AC traceability report, PR details, and demo video capture.
-- **Works zero-command** — first TUI launch auto-creates `.machina/config.yaml`, starts PostgreSQL, initializes schema, and selects a T3 provider/model.
-- **Fast Mode** — skip planning/gates for quick bursts while keeping live status, diffs, and a run record.
+- **Deterministic LangGraph orchestration** — Machina owns the entire workflow in code (`sprint_graph.py` & `fast_graph.py`) while T3 Code stays the execution engine for your chosen provider/model.
+- **Plans like an Agile team** — user stories, Given/When/Then acceptance criteria, tight interface contracts (exact signatures, edge-case tables, error types), and parallel task DAGs.
+- **Keeps humans in control** — plan review, confirmation, rejection, and escalation recovery directly from TUI terminal buttons or CLI `interrupt()` gates.
+- **No self-grading** — an independent Tester writes hidden holdouts outside worktrees; Machina mounts per-task scoped holdouts read-only (`:ro`) in Docker, and runs the full suite on final integration.
+- **Self-healing retries & Neutral Arbiter** — bounded retries with sanitized traces; after 2 consecutive holdout-only failures, a read-only Arbiter decides whether to hint Exec (without leaking holdouts) or route back to Tester to repair a faulty holdout.
+- **Post-green Anti-Slop Gate** — deterministic Python AST + Ruff static scan after DoD passes; when slop thresholds trip, a read-only Slop Reviewer sends a surgical refactor checklist to Exec (max 1 pass) with automatic rollback if tests fail or slop does not drop.
+- **Works zero-command & Fast Mode** — first TUI launch auto-configures `.machina/config.yaml`, PostgreSQL, and T3 model routing; Fast Mode runs quick LangGraph bursts without planning/DoD gates.
 
 ## Demo — Latest Full Run
 
@@ -110,35 +109,60 @@ Exposes stdio FastMCP tools including `machina_submit_plan`, `machina_status`, `
 ### CLI essentials
 
 ```bash
-machina doctor                 # check git, gh, Docker, PostgreSQL, and repo config
-machina status [RUN_ID]        # list runs or inspect a task DAG
-machina approve RUN_ID         # confirm reviewed plan (or --reject)
-machina dor RUN_ID             # run Definition of Ready checks
-machina report RUN_ID --write  # write AC traceability report
-machina plan --type feature --spec "..." --repo .
-machina run RUN_ID --autonomous --model ...
-machina run RUN_ID --engine t3 # LangGraph orchestrates T3 Plan/Tester/Exec threads
+machina doctor                                        # check git, gh, Docker, PostgreSQL, and repo config
+machina status [RUN_ID]                               # list runs or inspect a task DAG
 machina orchestrate --repo . --type feature --spec "..." --auto-approve
+machina orchestrate RUN_ID --resume approve           # resume approval or escalation (approve|reject|retry|abort)
+machina run RUN_ID                                    # execute an approved run via LangGraph (--engine t3 default)
+machina report RUN_ID --write                         # write AC traceability report
 ```
 
 ### T3-driven LangGraph orchestration
 
-`machina orchestrate` moves orchestration into code: Machina's LangGraph sprint graph
-spawns T3 Code threads for Plan / Tester / Exec, tracks each worker's thread id and
-state natively, bounds parallel waves, retries failed Docker DoD gates with the
-sanitized trace, propagates aborts/timeouts to T3 threads, and opens the PR. T3 Code
-remains the execution engine using your selected provider/model/auth. See
-[`docs/t3-langgraph-orchestration.md`](docs/t3-langgraph-orchestration.md).
+Both the **TUI** (`machina tui`) and **CLI** (`machina orchestrate` / `machina run`) drive the same deterministic LangGraph state machines:
+- **Sprint Mode** (`graphs/sprint_graph.py`): spawns single-role T3 threads for Planner, Tester, parallel Exec workers, Neutral Arbiter, and Slop Reviewer; tracks every worker natively under `orchestrator_workers`; enforces Docker DoD + scoped holdouts; and propagates aborts/timeouts via `interrupt_t3_threads`.
+- **Fast Mode** (`graphs/fast_graph.py`): runs quick T3 bursts through LangGraph with Postgres state tracking and clean abort/timeout cancellation, skipping planning and DoD gates.
 
-## How It Works
+See [`docs/t3-langgraph-orchestration.md`](docs/t3-langgraph-orchestration.md) and [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
 
-```text
-Request
-  └─ Planner: stories + Given/When/Then ACs + interface contract + task DAG + hidden holdouts
-  └─ Human reviews & confirms in TUI (DoR checkpoint)
-  └─ Executor/worker: isolated Git worktree per task, live status, bounded retries
-  └─ Docker-only DoD gate: lint + typecheck + tests + read-only holdouts (:ro) + optional benchmark
-  └─ Topological merge queue + integration verification → PR + AC proof report
+## Workflows
+
+### 1. Deterministic LangGraph Sprint Orchestration
+
+```mermaid
+flowchart TD
+    Req["User Request (TUI or CLI)"] --> Plan["Planner T3 Thread\nStories + ACs + Tight Contract + Task DAG"]
+    Plan --> Approve{"Human Approval Gate\n(LangGraph interrupt / Confirm)"}
+    Approve -->|Reject| Abort["Run Aborted"]
+    Approve -->|Confirm| FanOut["Schedule DAG Wave\n(bounded by max_parallel)"]
+    FanOut --> Tester["Tester T3 Thread\nWrite Hidden Holdouts (:ro)"]
+    FanOut --> Exec1["Exec T1 Worktree\n(Isolated Git Branch)"]
+    FanOut --> ExecN["Exec Tn Worktree\n(Isolated Git Branch)"]
+    Tester --> Verify["Per-Task Docker DoD + Scoped Holdouts\n& Post-Green Slop Gate"]
+    Exec1 --> Verify
+    ExecN --> Verify
+    Verify --> Merge["Topological Merge Queue\n+ Final Full-Holdout Integration Gate"]
+    Merge -->|More Waves| FanOut
+    Merge -->|All Merged| Deliver["PR Sync + Demo Video\n+ AC Traceability report.md"]
+```
+
+### 2. Per-Task Self-Healing, Neutral Arbiter & Anti-Slop Pipeline
+
+```mermaid
+flowchart LR
+    Exec["Exec T3 Worker\n(Worktree + Stories + Contract)"] --> DoD["Docker DoD Gate\nLint + Tests + Scoped :ro Holdouts"]
+    DoD -->|Fail| HoldoutCheck{"2 Consecutive\nHoldout-Only Fails?"}
+    HoldoutCheck -->|No & Retries Left| Exec
+    HoldoutCheck -->|Yes| Arbiter["Read-Only Neutral Arbiter\n(Contract vs Code vs Holdout)"]
+    Arbiter -->|Code Bug| Hint["Contract-Level Hint\n(Zero Holdout Leakage)"] --> Exec
+    Arbiter -->|Bad Holdout| Repair["Tester Repair Thread\nFix Holdout & Re-verify"] --> DoD
+    HoldoutCheck -->|Retries Exhausted| Esc["Human Escalation Gate\n(Retry / Manual Fix / Abort)"]
+    DoD -->|Pass| SlopGate{"Deterministic Slop Gate\n(AST + Ruff Thresholds)"}
+    SlopGate -->|Clean| Merge["Merge Task Branch"]
+    SlopGate -->|Slop Detected| Snap["Snapshot Green SHA"] --> Reviewer["Read-Only Slop Reviewer\n(Refactoring Checklist)"]
+    Reviewer --> Cleanup["Exec Cleanup Pass\n(Max 1 Pass)"] --> Reverify{"Docker Re-verify\nGreen & Slop Dropped?"}
+    Reverify -->|Yes| Merge
+    Reverify -->|No| Rollback["Auto git reset --hard\n(Restore Green Snapshot)"] --> Merge
 ```
 
 ## Architecture
@@ -146,19 +170,21 @@ Request
 | Layer | Modules |
 | :--- | :--- |
 | **Interface** | [`tui.py`](src/machina/tui.py) · [`cli.py`](src/machina/cli.py) · [`mcp_server.py`](src/machina/mcp_server.py) |
-| **Orchestration** | [`engine.py`](src/machina/engine.py) · [`graphs/sprint_graph.py`](src/machina/graphs/sprint_graph.py) · [`graphs/`](src/machina/graphs/) · [`gates/`](src/machina/gates/) · [`planning_docs.py`](src/machina/planning_docs.py) |
-| **Execution** | [`sandbox/`](src/machina/sandbox/) (Docker runner + worktrees) · [`workers/`](src/machina/workers/) · [`t3_runtime.py`](src/machina/t3_runtime.py) |
+| **Orchestration** | [`engine.py`](src/machina/engine.py) · [`graphs/sprint_graph.py`](src/machina/graphs/sprint_graph.py) · [`graphs/fast_graph.py`](src/machina/graphs/fast_graph.py) · [`graphs/run_graph.py`](src/machina/graphs/run_graph.py) · [`graphs/task_graph.py`](src/machina/graphs/task_graph.py) |
+| **Deterministic Gates** | [`gates/dor.py`](src/machina/gates/dor.py) · [`gates/dod.py`](src/machina/gates/dod.py) · [`gates/slop.py`](src/machina/gates/slop.py) · [`gates/dag.py`](src/machina/gates/dag.py) |
+| **Execution** | [`sandbox/`](src/machina/sandbox/) (Docker runner + worktrees) · [`workers/t3_orchestrator.py`](src/machina/workers/t3_orchestrator.py) · [`workers/t3_prompts.py`](src/machina/workers/t3_prompts.py) · [`t3_runtime.py`](src/machina/t3_runtime.py) |
 | **State** | [`db/`](src/machina/db/) (PostgreSQL + LangGraph checkpointer) · [`models.py`](src/machina/models.py) |
-| **Delivery** | [`reports.py`](src/machina/reports.py) · [`demos.py`](src/machina/demos.py) |
+| **Delivery** | [`reports.py`](src/machina/reports.py) · [`demos.py`](src/machina/demos.py) · [`planning_docs.py`](src/machina/planning_docs.py) |
 | **Setup & routing** | [`repo_setup.py`](src/machina/repo_setup.py) · [`postgres_bootstrap.py`](src/machina/postgres_bootstrap.py) · [`t3_catalog.py`](src/machina/t3_catalog.py) |
 
 ## Engineering Invariants
 
-1. **No self-grading** — holdouts stay outside worktrees and mount read-only in Docker.
-2. **Strict isolation** — per-task worktrees and Docker sandboxes with CPU/RAM/time caps.
-3. **Crash-resumable** — PostgreSQL + LangGraph `AsyncPostgresSaver` checkpoints for runs and tasks.
-4. **Bounded loops** — retry caps, timeouts, and `interrupt()` pauses for human escalation.
-5. **Deterministic gates** — `VERIFIED` / `MERGED` require real commands exiting `0`.
+1. **No self-grading** — holdouts stay outside worktrees, mount read-only (`:ro`) in Docker, and are scoped per task until final integration.
+2. **Strict isolation** — per-task worktrees and Docker sandboxes with CPU/RAM/network/time caps.
+3. **Crash-resumable** — PostgreSQL + LangGraph `AsyncPostgresSaver` checkpoints for sprint, fast, run, and task graphs.
+4. **Bounded loops** — retry caps, timeouts, Neutral Arbiter (max 1 per task), and `interrupt()` pauses for human approval/escalation.
+5. **Anti-slop with zero regression risk** — deterministic AST + Ruff slop gate triggers at most 1 cleanup pass and automatically rolls back to the green snapshot if tests fail or slop does not decrease.
+6. **Deterministic gates** — `VERIFIED` / `MERGED` require real Docker commands exiting `0`.
 
 ## Documentation & Evidence
 

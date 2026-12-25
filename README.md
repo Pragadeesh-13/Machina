@@ -58,10 +58,10 @@ Measured on a **1,200+ line, three-subsystem feature** (Template & Filter Engine
 <details open>
 <summary><strong>AI Slop &amp; Code Quality Charts (Actual Run Results)</strong></summary>
 
-![AI slop reduction](docs/evidence/graph-slop-reduction.svg)
-![Complexity and god-function hygiene](docs/evidence/graph-complexity-hygiene.svg)
-![Verified correctness and defect rate](docs/evidence/graph-slop-prompt-efficiency.svg)
-![Test coverage depth](docs/evidence/graph-test-coverage-depth.svg)
+![Code slop vs. feature size](docs/evidence/bench-slop-vs-scale.png)
+![Peak complexity and function size](docs/evidence/bench-complexity-hygiene.png)
+![Verified test depth vs. code scale](docs/evidence/bench-test-depth.png)
+![End-to-end sprint completion time](docs/evidence/bench-orchestration-speed.png)
 
 </details>
 

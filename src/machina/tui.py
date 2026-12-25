@@ -7936,18 +7936,74 @@ class MachinaTUI(App[None]):
             rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
             first_line = intent.splitlines()[0].strip() if intent else ""
             run_title = first_line[:60] or rid
+            resolved_prompt = (
+                f"Run ID: `{rid}`\n\n" + prompt_text.replace("<this run_id>", rid)
+            )
+            if continue_run_id is None:
+                fast_rec = RunRecord(
+                    id=rid,
+                    title=run_title,
+                    repo_path=str(self.repo_path),
+                    profile=profile,
+                    base_commit="HEAD",
+                    integration_branch="fast",
+                    status=RunStatus.RUNNING,
+                    baseline_metrics={
+                        "mode": "fast",
+                        "orchestrator_mode": "t3_langgraph_fast",
+                        "turns": [{"role": "user", "text": intent}] if intent else [],
+                    },
+                )
+                try:
+                    async def _create_fast(s: MachinaStore) -> RunRecord:
+                        created = await s.create_run(fast_rec)
+                        await s.append_event(
+                            rid, "fast_burst_created", {"profile": profile.value}
+                        )
+                        return created
+
+                    created_fast = await self._with_store(_create_fast)
+                    self._refresh_gen += 1
+                    self.runs = [created_fast, *(r for r in self.runs if r.id != rid)]
+                except Exception as exc:  # noqa: BLE001
+                    self._show(
+                        Text(f"Could not create Fast Mode run: {exc}", style="#f38ba8"),
+                        ttl=6.0,
+                    )
+                    return
             self._new_run_page = False
             self.active_run_id = rid
+            self.active_stories = []
+            self.active_tasks = []
+            self.active_gates = []
+            self.active_events = []
+            self._last_detail_key = None
+            self.active_tab = "overview"
+            for name in self._TAB_ORDER:
+                self.query_one(f"#tab-{name}", Static).set_class(
+                    name == "overview", "-active"
+                )
+            self._sync_guided_bar()
+            self._update_sidebar(force=True)
+            self._render_live_board(force=True)
+            # Always start a fresh T3 thread for a new Fast Mode burst so prior
+            # sprint/burst history cannot cause premature completion or skipped
+            # subagent orchestration. Only reuse a thread when explicitly
+            # continuing an existing run.
+            reuse_tid = (
+                (thread_id_override or self._t3_exec_thread_id or None)
+                if continue_run_id
+                else (thread_id_override or None)
+            )
             self._launch_langgraph_fast(
                 rid,
                 repo_path=str(self.repo_path),
                 profile=profile.value,
                 intent=intent,
                 title=run_title,
-                prompt_text=prompt_text,
-                existing_thread_id=thread_id_override or self._t3_exec_thread_id or None,
+                prompt_text=resolved_prompt,
+                existing_thread_id=reuse_tid,
             )
-            self._render_live_board(force=True)
             return
         title_prefix = (
             f"⚡ Continue {continue_run_id}" if continue_run_id else f"⚡ Fast {profile.value}"

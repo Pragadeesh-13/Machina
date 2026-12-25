@@ -18,12 +18,12 @@ Extracted from a live two-task feature sprint (`run-0c45d6f7`, raw capture gitig
 
 ## Fast Mode Demo GIF (2026-12-25)
 
-Extracted from a live Fast Mode burst (`run-6719b1de`, raw capture gitignored at
-`.machina/recordings/tui-fast-raw4.mp4`):
+Extracted from a live Fast Mode burst (`run-ba1f11f0`, raw capture gitignored at
+`.machina/recordings/tui-fast-raw7.mp4`):
 
 | GIF | Stage | Clip | Speed |
 | :--- | :--- | :---: | :---: |
-| [`machina-fast-mode.gif`](./machina-fast-mode.gif) | Toggle Fast Mode → rapid burst execution → Events & completion | 0s–24s + 56s–63s | 2.0× / 1.5× |
+| [`machina-fast-mode.gif`](./machina-fast-mode.gif) | Toggle Fast Mode → live Tester & Exec subagents → Events & completion | 0s–12s + 60s–104s | 2.0× / 4.5× / 1.6× |
 
 ## T3-driven LangGraph orchestration demo (2026-12-25)
 

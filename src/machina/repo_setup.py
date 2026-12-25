@@ -26,8 +26,39 @@ class RepoConfigResult:
     created: bool
 
 
+def ensure_machina_git_excluded(repo_path: Path) -> bool:
+    """Ensure `.machina/` is ignored locally via `.git/info/exclude` without touching `.gitignore`."""
+    resolved = repo_path.resolve()
+    git_dir = resolved / ".git"
+    if git_dir.is_file():
+        # Linked worktree: resolve actual gitdir
+        try:
+            text = git_dir.read_text(encoding="utf-8", errors="ignore").strip()
+            if text.lower().startswith("gitdir:"):
+                raw = text.split(":", 1)[1].strip()
+                git_dir = (resolved / raw).resolve()
+        except OSError:
+            return False
+    if not git_dir.is_dir():
+        return False
+    exclude_path = git_dir / "info" / "exclude"
+    try:
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude_path.read_text(encoding="utf-8", errors="ignore") if exclude_path.exists() else ""
+        lines = [line.strip() for line in existing.splitlines()]
+        if ".machina/" in lines or ".machina" in lines:
+            return False
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with exclude_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}# Machina local runtime state\n.machina/\n")
+        return True
+    except OSError:
+        return False
+
+
 def ensure_repo_config(repo_path: Path) -> RepoConfigResult:
-    """Ensure `.machina/config.yaml` exists; never overwrite an existing file."""
+    """Ensure `.machina/config.yaml` exists and `.machina/` is excluded from git status."""
+    ensure_machina_git_excluded(repo_path)
     path = config_path(repo_path)
     if path.exists():
         return RepoConfigResult(config=load_config(repo_path), path=path, created=False)

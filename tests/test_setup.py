@@ -234,3 +234,19 @@ async def test_tui_setup_gate_skips_immediately_when_all_ready(
         assert app.query_one("#setup-gate").display is False
         assert app.query_one("#main").display is True
 
+
+def test_ensure_machina_git_excluded_writes_git_info_exclude_idempotently(
+    tmp_path: Path,
+) -> None:
+    from machina.repo_setup import ensure_machina_git_excluded
+
+    (tmp_path / ".git" / "info").mkdir(parents=True)
+    assert ensure_machina_git_excluded(tmp_path) is True
+    exclude_text = (tmp_path / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert ".machina/" in exclude_text
+    assert not (tmp_path / ".gitignore").exists()
+    # Second call is a no-op (no duplicate entry)
+    assert ensure_machina_git_excluded(tmp_path) is False
+    assert (tmp_path / ".git" / "info" / "exclude").read_text(encoding="utf-8") == exclude_text
+
+

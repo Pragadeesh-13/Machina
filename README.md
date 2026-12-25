@@ -133,8 +133,8 @@ curl -fsSL https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.
 ```
 
 ```powershell
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.ps1 | iex
+# Windows (PowerShell or Command Prompt)
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.ps1 | iex"
 ```
 
 **Launch inside any Git repository:**

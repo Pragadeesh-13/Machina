@@ -365,6 +365,8 @@ def _record_via_exec_thread(
     dispatch_fn: Any = None,
 ) -> tuple[Path | None, str]:
     """Ask the existing executor thread to actually use the feature and record the PR video."""
+    if dispatch_fn is None and shutil.which("ffmpeg") is None:
+        return None, "PR video skipped: ffmpeg is not installed on PATH."
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.unlink(missing_ok=True)
     prompt = _build_pr_video_thread_prompt(

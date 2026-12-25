@@ -2633,8 +2633,17 @@ async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: P
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
         btn = app.query_one("#demo-video-btn", Static)
+        assert app._demo_video_enabled is False
+        assert "PR Video: OFF" in str(btn.render())
+        assert "skip recording a PR demo video" in app._build_fast_prompt(
+            RunProfile.FEATURE, "demo change"
+        )
+
+        await pilot.click("#demo-video-btn")
+        await pilot.pause()
         assert app._demo_video_enabled is True
         assert "PR Video: ON" in str(btn.render())
+        assert load_config(tmp_path).demo.enabled is True
         fast_prompt = app._build_fast_prompt(RunProfile.FEATURE, "demo change")
         assert "same thread" in fast_prompt
         assert "do NOT spawn a separate/dedicated video-recording subagent" in fast_prompt
@@ -2645,16 +2654,7 @@ async def test_tui_pr_video_toggle_persists_and_controls_fast_prompt(tmp_path: P
         await pilot.click("#demo-video-btn")
         await pilot.pause()
         assert app._demo_video_enabled is False
-        assert "PR Video: OFF" in str(btn.render())
         assert load_config(tmp_path).demo.enabled is False
-        assert "skip recording a PR demo video" in app._build_fast_prompt(
-            RunProfile.FEATURE, "demo change"
-        )
-
-        await pilot.click("#demo-video-btn")
-        await pilot.pause()
-        assert app._demo_video_enabled is True
-        assert load_config(tmp_path).demo.enabled is True
 
 
 @pytest.mark.asyncio

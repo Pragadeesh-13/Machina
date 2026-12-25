@@ -1143,7 +1143,7 @@ class MachinaTUI(App[None]):
         self._t3_thought_default: str = ""
         self._t3_plan_thread_id: str = ""
         self._t3_exec_thread_id: str = ""
-        self._demo_video_enabled: bool = True
+        self._demo_video_enabled: bool = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -1309,7 +1309,7 @@ class MachinaTUI(App[None]):
                     with Horizontal(id="tp-footer-actions", classes="tp-actions"):
                         yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
                         yield Static("Close", id="tp-close", classes="action-btn -neutral")
-                yield Static("● Video: ON", id="demo-video-btn", classes="sb-chip")
+                yield Static("○ PR Video: OFF", id="demo-video-btn", classes="sb-chip")
             yield Static("", id="agent-thread-status")
             yield Static(
                 "tab tabs · ^n run · ^b hide\n^l clear · ^c quit",
@@ -1623,7 +1623,7 @@ class MachinaTUI(App[None]):
         try:
             return bool(load_config(self.repo_path).demo.enabled)
         except Exception:  # noqa: BLE001
-            return True
+            return False
 
     def _sync_demo_video_widget(self) -> None:
         with contextlib.suppress(Exception):

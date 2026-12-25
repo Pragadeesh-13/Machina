@@ -584,7 +584,7 @@ class MachinaEngine:
         h_dir.mkdir(parents=True, exist_ok=True)
         written: list[str] = []
         for filename, content in (holdouts or {}).items():
-            clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
+            clean_rel = Path(Path(filename).name) if Path(filename).is_absolute() else Path(filename)
             target = (h_dir / clean_rel).resolve()
             if not str(target).startswith(str(h_dir.resolve())):
                 raise ValueError(f"Holdout path escapes holdouts directory: {filename}")

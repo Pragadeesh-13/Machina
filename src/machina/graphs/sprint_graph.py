@@ -28,12 +28,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
 from machina.config import (
-    config_path,
-    detect_repo_config,
     holdouts_dir,
     load_config,
     run_dir,
-    save_config,
 )
 from machina.db.store import MachinaStore
 from machina.engine import MachinaEngine
@@ -301,8 +298,9 @@ def build_sprint_graph(
     async def prepare_plan_node(state: SprintGraphState) -> SprintGraphState:
         run_id = state["run_id"]
         repo_path = Path(state["repo_path"]).resolve()
-        if not config_path(repo_path).exists():
-            save_config(repo_path, detect_repo_config(repo_path))
+        from machina.repo_setup import ensure_repo_config
+
+        ensure_repo_config(repo_path)
         config = load_config(repo_path)
 
         run = await store.get_run(run_id)

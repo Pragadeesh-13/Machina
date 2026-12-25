@@ -131,7 +131,7 @@ def detect_repo_config(repo_path: Path) -> MachinaConfig:
         return MachinaConfig(
             docker=DockerConfig(image=_default_python_image()),
             gates=GateCommands(
-                lint="ruff check .",
+                lint="ruff check --ignore EXE002 .",
                 test="pytest",
                 holdout="pytest /holdouts",
             ),

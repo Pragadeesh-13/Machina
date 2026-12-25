@@ -16,7 +16,15 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "Installing ffmpeg via winget..." -ForegroundColor Cyan
-        winget install --id Gyan.FFmpeg -e --silent --accept-package-agreements --accept-source-agreements 2>$null | Out-Null
+        $prevErrPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & winget install --id Gyan.FFmpeg -e --silent --accept-package-agreements --accept-source-agreements 2>$null | Out-Null
+        } catch {
+            # Optional dependency: do not abort Machina installation if winget fails
+        } finally {
+            $ErrorActionPreference = $prevErrPref
+        }
     }
 }
 
@@ -33,7 +41,16 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to install Machina via uv tool."
 }
 
-# Ensure ~/.local/bin is in the current session PATH
+# Persist ~/.local/bin in user PATH and current session
+$prevErrPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & uv tool update-shell 2>$null | Out-Null
+} catch {
+    # Best-effort shell PATH update
+} finally {
+    $ErrorActionPreference = $prevErrPref
+}
 $localBin = Join-Path $env:USERPROFILE ".local\bin"
 if (($env:Path -split ";") -notcontains $localBin) {
     $env:Path = "$localBin;$env:Path"

@@ -23,9 +23,12 @@ from machina.sandbox.docker_runner import DockerRunner, sanitize_trace
 from machina.sandbox.worktree import WorktreeManager
 
 _METRIC_RE = re.compile(
-    r"(?:MACHINA_METRIC|METRIC)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)",
+    r"(?:MACHINA_METRIC|METRIC)\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)",
     re.IGNORECASE,
 )
+
+_INFRA_ERROR_EXIT_CODES = frozenset({124, 125, 126, 127, 137})
+_PYTEST_NON_FAILURE_EXIT_CODES = frozenset({2, 3, 4, 5})
 
 
 def parse_benchmark_metric(output: str, fallback_duration_ms: int) -> float:
@@ -38,6 +41,16 @@ def parse_benchmark_metric(output: str, fallback_duration_ms: int) -> float:
                 return float(payload["metric"])
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
+
+    for line in stripped.splitlines():
+        cand = line.strip()
+        if cand.startswith("{") and cand.endswith("}"):
+            try:
+                payload = json.loads(cand)
+                if isinstance(payload, dict) and "metric" in payload:
+                    return float(payload["metric"])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
 
     match = _METRIC_RE.search(output)
     if match:
@@ -198,18 +211,36 @@ def evaluate_dor(
                 holdouts_path=h_dir,
                 setup_commands=config.gates.setup,
             )
-            repro_failed_as_expected = raw_repro.exit_code != 0 and not raw_repro.timed_out
+            is_pytest_cmd = "pytest" in (config.gates.holdout or "").lower()
+            infra_or_usage_error = (
+                raw_repro.timed_out
+                or raw_repro.exit_code in _INFRA_ERROR_EXIT_CODES
+                or (is_pytest_cmd and raw_repro.exit_code in _PYTEST_NON_FAILURE_EXIT_CODES)
+            )
+            repro_failed_as_expected = raw_repro.exit_code != 0 and not infra_or_usage_error
+            if repro_failed_as_expected:
+                repro_stderr = ""
+            elif raw_repro.timed_out:
+                repro_stderr = (
+                    "Bugfix red-first gate failed: repro holdout test timed out on base commit."
+                )
+            elif infra_or_usage_error:
+                repro_stderr = (
+                    f"Bugfix red-first gate failed: repro command errored with exit code "
+                    f"{raw_repro.exit_code} instead of a clean test failure.\n"
+                    f"{raw_repro.stderr}"
+                ).strip()
+            else:
+                repro_stderr = (
+                    "Bugfix red-first gate failed: repro holdout test passed on base commit!"
+                )
             repro_res = CheckResult(
                 name="bugfix_red_first",
                 command=raw_repro.command,
                 exit_code=0 if repro_failed_as_expected else 1,
                 passed=repro_failed_as_expected,
                 stdout=raw_repro.stdout,
-                stderr=(
-                    ""
-                    if repro_failed_as_expected
-                    else "Bugfix red-first gate failed: repro holdout test passed on base commit!"
-                ),
+                stderr=repro_stderr,
                 duration_ms=raw_repro.duration_ms,
                 timed_out=raw_repro.timed_out,
             )

@@ -89,6 +89,16 @@ _DOCKER_PROBE_CACHE = ReadinessProbeCache(default_ttl_seconds=DEFAULT_DOCKER_PRO
 _DB_PROBE_CACHE = ReadinessProbeCache(default_ttl_seconds=DEFAULT_DB_PROBE_TTL_SECONDS)
 _BUILT_REPO_IMAGES: set[str] = set()
 _BUILT_REPO_IMAGES_LOCK = threading.Lock()
+_TAG_BUILD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _lock_for_image_tag(tag: str) -> threading.Lock:
+    with _BUILT_REPO_IMAGES_LOCK:
+        lock = _TAG_BUILD_LOCKS.get(tag)
+        if lock is None:
+            lock = threading.Lock()
+            _TAG_BUILD_LOCKS[tag] = lock
+        return lock
 
 
 def invalidate_docker_probe_cache() -> None:
@@ -343,12 +353,13 @@ class DockerRunner:
     def _ensure_dev_image_built(self) -> None:
         from machina.setup import build_dev_sandbox_image, docker_image_exists
 
-        if not docker_image_exists("machina-dev:latest"):
-            build_res = build_dev_sandbox_image(image="machina-dev:latest")
-            if not build_res.ok:
-                raise DockerUnavailableError(
-                    f"Failed to auto-build machina-dev:latest: {build_res.detail}"
-                )
+        with _lock_for_image_tag("machina-dev:latest"):
+            if not docker_image_exists("machina-dev:latest"):
+                build_res = build_dev_sandbox_image(image="machina-dev:latest")
+                if not build_res.ok:
+                    raise DockerUnavailableError(
+                        f"Failed to auto-build machina-dev:latest: {build_res.detail}"
+                    )
 
     def _ensure_python_repo_image(self, worktree_path: Path) -> str:
         """Build/reuse a cached Docker image with the target Python repo's dependencies."""
@@ -369,65 +380,70 @@ class DockerRunner:
             if tag in _BUILT_REPO_IMAGES:
                 return tag
 
-        from machina.setup import docker_image_exists
-
-        if docker_image_exists(tag):
+        with _lock_for_image_tag(tag):
             with _BUILT_REPO_IMAGES_LOCK:
-                _BUILT_REPO_IMAGES.add(tag)
-            return tag
+                if tag in _BUILT_REPO_IMAGES:
+                    return tag
 
-        self._ensure_dev_image_built()
-        tmp_dir = Path(tempfile.mkdtemp(prefix="machina-env-build-"))
-        try:
-            for rel, mf in manifests:
-                dest = tmp_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(mf, dest)
-            py_env_path = ":".join(self._python_paths_for_worktree(worktree_path))
-            dockerfile = (
-                "FROM machina-dev:latest\n"
-                "WORKDIR /workspace\n"
-                f"ENV PYTHONPATH={py_env_path}\n"
-                "COPY . /tmp/machina-deps/\n"
-                "RUN python - <<'PY'\n"
-                "import pathlib, subprocess, sys, tomllib\n"
-                "deps_dir = pathlib.Path('/tmp/machina-deps')\n"
-                "pkgs = []\n"
-                "for pyp in sorted(deps_dir.rglob('pyproject.toml')):\n"
-                "    data = tomllib.loads(pyp.read_text(encoding='utf-8'))\n"
-                "    proj = data.get('project') or {}\n"
-                "    pkgs.extend(proj.get('dependencies') or [])\n"
-                "    opt = proj.get('optional-dependencies') or {}\n"
-                "    for grp in ('dev', 'test', 'tests'):\n"
-                "        pkgs.extend(opt.get(grp) or [])\n"
-                "if pkgs:\n"
-                "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *pkgs])\n"
-                "for req_name in ('requirements.txt', 'requirements-dev.txt'):\n"
-                "    for req in sorted(deps_dir.rglob(req_name)):\n"
-                "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', str(req)])\n"
-                "PY\n"
-                "RUN rm -rf /tmp/machina-deps\n"
-            )
-            (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-            proc = subprocess.run(
-                ["docker", "build", "-t", tag, str(tmp_dir)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=600,
-                check=False,
-            )
-            if proc.returncode != 0:
+            from machina.setup import docker_image_exists
+
+            if docker_image_exists(tag):
+                with _BUILT_REPO_IMAGES_LOCK:
+                    _BUILT_REPO_IMAGES.add(tag)
+                return tag
+
+            self._ensure_dev_image_built()
+            tmp_dir = Path(tempfile.mkdtemp(prefix="machina-env-build-"))
+            try:
+                for rel, mf in manifests:
+                    dest = tmp_dir / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(mf, dest)
+                py_env_path = ":".join(self._python_paths_for_worktree(worktree_path))
+                dockerfile = (
+                    "FROM machina-dev:latest\n"
+                    "WORKDIR /workspace\n"
+                    f"ENV PYTHONPATH={py_env_path}\n"
+                    "COPY . /tmp/machina-deps/\n"
+                    "RUN python - <<'PY'\n"
+                    "import pathlib, subprocess, sys, tomllib\n"
+                    "deps_dir = pathlib.Path('/tmp/machina-deps')\n"
+                    "pkgs = []\n"
+                    "for pyp in sorted(deps_dir.rglob('pyproject.toml')):\n"
+                    "    data = tomllib.loads(pyp.read_text(encoding='utf-8'))\n"
+                    "    proj = data.get('project') or {}\n"
+                    "    pkgs.extend(proj.get('dependencies') or [])\n"
+                    "    opt = proj.get('optional-dependencies') or {}\n"
+                    "    for grp in ('dev', 'test', 'tests'):\n"
+                    "        pkgs.extend(opt.get(grp) or [])\n"
+                    "if pkgs:\n"
+                    "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *pkgs])\n"
+                    "for req_name in ('requirements.txt', 'requirements-dev.txt'):\n"
+                    "    for req in sorted(deps_dir.rglob(req_name)):\n"
+                    "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', str(req)])\n"
+                    "PY\n"
+                    "RUN rm -rf /tmp/machina-deps\n"
+                )
+                (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+                proc = subprocess.run(
+                    ["docker", "build", "-t", tag, str(tmp_dir)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=600,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return "machina-dev:latest"
+                with _BUILT_REPO_IMAGES_LOCK:
+                    _BUILT_REPO_IMAGES.add(tag)
+                return tag
+            except (OSError, subprocess.SubprocessError):
                 return "machina-dev:latest"
-            with _BUILT_REPO_IMAGES_LOCK:
-                _BUILT_REPO_IMAGES.add(tag)
-            return tag
-        except (OSError, subprocess.SubprocessError):
-            return "machina-dev:latest"
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _ensure_node_repo_image(self, worktree_path: Path, base_image: str) -> str:
         """Build/reuse a cached Docker image with Node `node_modules` pre-installed off-mount."""
@@ -457,47 +473,56 @@ class DockerRunner:
             if tag in _BUILT_REPO_IMAGES:
                 return tag
 
-        from machina.setup import docker_image_exists
-
-        if docker_image_exists(tag):
+        with _lock_for_image_tag(tag):
             with _BUILT_REPO_IMAGES_LOCK:
-                _BUILT_REPO_IMAGES.add(tag)
-            return tag
+                if tag in _BUILT_REPO_IMAGES:
+                    return tag
 
-        tmp_dir = Path(tempfile.mkdtemp(prefix="machina-node-build-"))
-        try:
-            for mf in lock_candidates:
-                shutil.copy2(mf, tmp_dir / mf.name)
-            dockerfile = (
-                f"FROM {base_image}\n"
-                "WORKDIR /opt/machina-node\n"
-                "COPY package*.json ./\n"
-                "RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; "
-                "else npm install --no-audit --no-fund; fi\n"
-                "ENV NODE_PATH=/opt/machina-node/node_modules\n"
-                "ENV PATH=/opt/machina-node/node_modules/.bin:$PATH\n"
-                "WORKDIR /workspace\n"
-            )
-            (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-            proc = subprocess.run(
-                ["docker", "build", "-t", tag, str(tmp_dir)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=600,
-                check=False,
-            )
-            if proc.returncode != 0:
+            from machina.setup import docker_image_exists
+
+            if docker_image_exists(tag):
+                with _BUILT_REPO_IMAGES_LOCK:
+                    _BUILT_REPO_IMAGES.add(tag)
+                return tag
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix="machina-node-build-"))
+            try:
+                copied_names: list[str] = []
+                for mf in lock_candidates:
+                    shutil.copy2(mf, tmp_dir / mf.name)
+                    copied_names.append(mf.name)
+                copy_lines = "\n".join(f"COPY {name} ./" for name in copied_names)
+                dockerfile = (
+                    f"FROM {base_image}\n"
+                    "WORKDIR /opt/machina-node\n"
+                    f"{copy_lines}\n"
+                    "RUN if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; "
+                    "then npm ci --no-audit --no-fund; "
+                    "else npm install --no-audit --no-fund; fi\n"
+                    "ENV NODE_PATH=/opt/machina-node/node_modules\n"
+                    "ENV PATH=/opt/machina-node/node_modules/.bin:$PATH\n"
+                    "WORKDIR /workspace\n"
+                )
+                (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+                proc = subprocess.run(
+                    ["docker", "build", "-t", tag, str(tmp_dir)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=600,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return base_image
+                with _BUILT_REPO_IMAGES_LOCK:
+                    _BUILT_REPO_IMAGES.add(tag)
+                return tag
+            except (OSError, subprocess.SubprocessError):
                 return base_image
-            with _BUILT_REPO_IMAGES_LOCK:
-                _BUILT_REPO_IMAGES.add(tag)
-            return tag
-        except (OSError, subprocess.SubprocessError):
-            return base_image
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def run_command(
         self,
@@ -560,6 +585,7 @@ class DockerRunner:
             if should_retry_with_dev:
                 retry_image = self._ensure_python_repo_image(worktree_path)
                 retry_container = f"machina-{uuid.uuid4().hex[:12]}"
+                container_name = retry_container
                 retry_argv = self.build_command(
                     worktree_path=worktree_path,
                     command=command,
@@ -601,16 +627,19 @@ class DockerRunner:
             ) from exc
         except subprocess.TimeoutExpired as exc:
             # Force-remove the timed-out container so it doesn't linger in the background.
-            subprocess.run(
-                ["docker", "rm", "-f", container_name],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["docker", "rm", "-f", container_name],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
             duration_ms = int((time.monotonic() - start) * 1000)
             stdout = (
                 exc.stdout.decode("utf-8", errors="replace")
@@ -652,7 +681,7 @@ def sanitize_trace(
             continue
         raw = "\n".join(part for part in (check.stdout, check.stderr) if part)
         raw = _ANSI_ESCAPE_RE.sub("", raw).replace("\r", "").strip()
-        if check.name == "holdout":
+        if check.name in {"holdout", "bugfix_red_first"}:
             # Strip lines that quote holdout source code (e.g. pytest `>   assert ...` lines
             # or numbered source context) while keeping test names and assertion summaries.
             filtered_lines: list[str] = []
@@ -663,6 +692,8 @@ def sanitize_trace(
                 line = holdout_path_re.sub("<holdout>", line)
                 filtered_lines.append(line)
             raw = "\n".join(filtered_lines).strip()
+        else:
+            raw = holdout_path_re.sub("<holdout>", raw)
 
         header = f"=== {check.name} (exit {check.exit_code}) ==="
         sections.append(f"{header}\n{raw}" if raw else header)

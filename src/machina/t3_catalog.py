@@ -125,8 +125,11 @@ def _opencode_cli_models(
     try:
         proc = run_fn(
             [exe, "models"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )

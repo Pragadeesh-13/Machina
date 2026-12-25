@@ -51,8 +51,15 @@ def normalize_image_path(raw: str, *, base_dir: Path | None = None) -> str:
             s = raw_uri_path
         if os.name == "nt" and len(s) >= 3 and s[0] == "/" and s[2] == ":":
             s = s[1:]
-    for escaped, unescaped in _ESCAPED_DELIMITERS:
-        s = s.replace(escaped, unescaped)
+    is_existing_native_win = False
+    if os.name == "nt" and ((len(s) >= 3 and s[1] == ":" and s[2] == "\\") or s.startswith("\\\\")):
+        try:
+            is_existing_native_win = Path(s).exists()
+        except OSError:
+            is_existing_native_win = False
+    if not is_existing_native_win:
+        for escaped, unescaped in _ESCAPED_DELIMITERS:
+            s = s.replace(escaped, unescaped)
     if not s:
         return ""
     p = Path(s).expanduser()
@@ -117,6 +124,8 @@ def remove_attachment(
             return [p for i, p in enumerate(existing) if i != idx]
         raise ValueError(f"Attachment index out of range: {raw_sel} (1..{len(existing)})")
     norm_sel = normalize_image_path(raw_sel, base_dir=base_dir)
+    norm_no_base = normalize_image_path(raw_sel, base_dir=None)
+    norm_name = Path(norm_no_base).name if norm_no_base else ""
     norm_resolved: str | None = None
     if norm_sel:
         try:
@@ -126,6 +135,7 @@ def remove_attachment(
     for idx, p in enumerate(existing):
         if (
             (norm_sel and p.name == norm_sel)
+            or (norm_name and p.name == norm_name)
             or p.name == raw_sel
             or (norm_resolved is not None and str(p.resolve()) == norm_resolved)
         ):

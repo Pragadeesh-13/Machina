@@ -103,8 +103,13 @@ def _resolve_ac_proofs(
                     live[ac_id] = ("verifying", text)
 
     gate_lines: list[str] = []
-    for gate in gate_runs:
-        for chk in gate.checks:
+    # Only inspect the latest DoD / Integration gate per task so superseded retry
+    # failures and bugfix red-first DoR checks never taint final AC proof status.
+    for (g_type, _tid), attempts in _latest_gate_groups(gate_runs):
+        if g_type not in (GateType.DOD, GateType.INTEGRATION) or not attempts:
+            continue
+        latest_gate = attempts[-1]
+        for chk in latest_gate.checks:
             raw = f"{chk.stdout}\n{chk.stderr}"
             gate_lines.extend(ln.strip() for ln in raw.splitlines() if ln.strip())
 
@@ -330,56 +335,69 @@ def open_github_pr(
     if not shutil.which("gh"):
         return None
 
-    remote_proc = subprocess.run(
-        ["git", "remote"],
-        cwd=repo_path,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        remote_proc = subprocess.run(
+            ["git", "remote"],
+            cwd=repo_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     remotes = [r.strip() for r in remote_proc.stdout.splitlines() if r.strip()]
     if "origin" not in remotes:
         return None
 
-    push_proc = subprocess.run(
-        ["git", "push", "-u", "origin", integration_branch],
-        cwd=repo_path,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        push_proc = subprocess.run(
+            ["git", "push", "-u", "origin", integration_branch],
+            cwd=repo_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     if push_proc.returncode != 0:
         return None
 
-    pr_proc = subprocess.run(
-        [
-            "gh",
-            "pr",
-            "create",
-            "--base",
-            base_branch,
-            "--head",
-            integration_branch,
-            "--title",
-            title,
-            "--body-file",
-            str(report_path),
-        ],
-        cwd=repo_path,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        pr_proc = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--base",
+                base_branch,
+                "--head",
+                integration_branch,
+                "--title",
+                title,
+                "--body-file",
+                str(report_path),
+            ],
+            cwd=repo_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     if pr_proc.returncode != 0:
         return None
 
-    return pr_proc.stdout.strip().splitlines()[-1].strip()
+    out_lines = [ln.strip() for ln in pr_proc.stdout.splitlines() if ln.strip()]
+    return out_lines[-1] if out_lines else None

@@ -77,8 +77,11 @@ def docker_image_exists(image: str = DEFAULT_SANDBOX_IMAGE) -> bool:
     try:
         proc = subprocess.run(
             ["docker", "image", "inspect", image],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=10,
         )
@@ -119,8 +122,11 @@ def build_dev_sandbox_image(
                     str(dockerfile_path),
                     str(dockerfile_path.parent),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=300,
             )
@@ -130,8 +136,11 @@ def build_dev_sandbox_image(
                 df.write_text(_EMBEDDED_DOCKERFILE, encoding="utf-8")
                 proc = subprocess.run(
                     ["docker", "build", "-t", image, "-f", str(df), tmp],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                     timeout=300,
                 )
@@ -139,7 +148,8 @@ def build_dev_sandbox_image(
         return StepResult("Sandbox image", False, "failed", str(exc))
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+        err_lines = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+        err = err_lines[-1] if err_lines else f"exit {proc.returncode}"
         return StepResult("Sandbox image", False, "failed", err[:200])
     return StepResult("Sandbox image", True, "ok", f"Built {image}")
 
@@ -201,7 +211,7 @@ def register_t3_mcp_server(
             "T3 Code server is not running — open T3 Code, then re-run `machina setup`",
         )
 
-    py_exe = str(Path(python_executable or sys.executable).resolve())
+    py_exe = os.path.abspath(python_executable or sys.executable)
     issue = subprocess.run(
         [
             t3_exe,
@@ -222,8 +232,11 @@ def register_t3_mcp_server(
             "--label",
             "machina-setup",
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=20,
     )
@@ -290,7 +303,14 @@ def register_t3_mcp_server(
             },
             headers,
         )
-        if status >= 400 or '"isError":true' in body or '"isError": true' in body:
+        rpc_error = False
+        try:
+            parsed_body = json.loads(body)
+            if isinstance(parsed_body, dict) and parsed_body.get("error"):
+                rpc_error = True
+        except ValueError:
+            pass
+        if status >= 400 or rpc_error or '"isError":true' in body or '"isError": true' in body:
             return StepResult(
                 "T3 Code MCP",
                 False,
@@ -301,13 +321,19 @@ def register_t3_mcp_server(
         return StepResult("T3 Code MCP", False, "warn", f"Could not reach {mcp_url}: {exc}")
     finally:
         if session_id:
-            subprocess.run(
-                [t3_exe, "auth", "session", "revoke", session_id],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
+            try:
+                subprocess.run(
+                    [t3_exe, "auth", "session", "revoke", session_id],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     return StepResult(
         "T3 Code MCP",
@@ -317,22 +343,41 @@ def register_t3_mcp_server(
     )
 
 
+def _postgres_accepts_queries(db_url: str) -> bool:
+    """Verify PostgreSQL accepts real SQL connections (not just Docker TCP proxy)."""
+    if not probe_postgres_ready(db_url, force_refresh=True):
+        return False
+    try:
+        import psycopg
+
+        with psycopg.connect(db_url, connect_timeout=2) as conn:
+            conn.execute("SELECT 1")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ensure_postgres_running(repo_path: Path) -> StepResult:
     """Start local PostgreSQL via Docker if not already reachable."""
     import time
 
     db_url = get_database_url()
-    if probe_postgres_ready(db_url, force_refresh=True):
+    if _postgres_accepts_queries(db_url):
         return StepResult("PostgreSQL", True, "skipped", f"Already online ({db_url})")
     try:
-        msg = start_postgres_service(repo_path)
+        start_postgres_service(repo_path)
     except Exception as exc:  # noqa: BLE001
         return StepResult("PostgreSQL", False, "failed", str(exc))
     for _ in range(15):
-        if probe_postgres_ready(db_url, force_refresh=True):
+        if _postgres_accepts_queries(db_url):
             return StepResult("PostgreSQL", True, "ok", f"Started ({db_url})")
         time.sleep(1.0)
-    return StepResult("PostgreSQL", True, "ok", str(msg))
+    return StepResult(
+        "PostgreSQL",
+        False,
+        "failed",
+        f"PostgreSQL container started but did not accept queries at {db_url} within 15s",
+    )
 
 
 def _t3_settings_path() -> Path | None:

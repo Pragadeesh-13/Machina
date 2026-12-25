@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +16,28 @@ from machina.planning_docs import load_planning_session, publish_planning_doc
 
 mcp = FastMCP("machina")
 
+_SCHEMA_INIT_LOCK: asyncio.Lock | None = None
+_SCHEMA_INITIALIZED: set[str] = set()
+
+
+async def _ensure_schema_once(store: MachinaStore) -> None:
+    global _SCHEMA_INIT_LOCK
+    db_key = getattr(store, "database_url", None) if isinstance(store, MachinaStore) else None
+    if db_key and db_key in _SCHEMA_INITIALIZED:
+        return
+    if _SCHEMA_INIT_LOCK is None:
+        _SCHEMA_INIT_LOCK = asyncio.Lock()
+    async with _SCHEMA_INIT_LOCK:
+        if db_key and db_key in _SCHEMA_INITIALIZED:
+            return
+        await store.setup()
+        if db_key:
+            _SCHEMA_INITIALIZED.add(db_key)
+
 
 async def _with_engine(fn: Any) -> Any:
     async with MachinaStore() as store:
-        await store.setup()
+        await _ensure_schema_once(store)
         engine = MachinaEngine(store)
         return await fn(engine)
 
@@ -72,7 +91,7 @@ async def machina_submit_plan(
                 story_text=story_text or story_title,
                 acceptance_criteria=[
                     AcceptanceCriterion.model_validate(ac)
-                    for ac in s.get("acceptance_criteria", [])
+                    for ac in (s.get("acceptance_criteria") or [])
                 ],
             )
         )

@@ -164,6 +164,23 @@ class MachinaEngine:
             autonomous_implementer=autonomous_implementer,
         )
 
+    async def _mutate_metrics(
+        self,
+        run_id: str,
+        mutator: Any,
+    ) -> dict[str, Any]:
+        """Atomically update `baseline_metrics` via Postgres row lock (with InMemory fallback)."""
+        if hasattr(self.store, "mutate_run_metrics"):
+            return await self.store.mutate_run_metrics(run_id, mutator)
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        current = dict(run.baseline_metrics or {})
+        updated = mutator(current)
+        final = current if updated is None else dict(updated)
+        await self.store.update_run_metrics(run_id, final)
+        return final
+
     async def submit_plan(
         self,
         *,
@@ -210,11 +227,21 @@ class MachinaEngine:
         if len(derived_title) > 60:
             derived_title = derived_title[:57].rstrip() + "..."
 
+        existing_before = await self.store.get_run(rid)
         wm = WorktreeManager(repo_path)
         cfg = load_config(repo_path)
-        base_commit = wm.resolve_base_commit(cfg.defaults.base_branch)
+        base_commit = await asyncio.to_thread(wm.resolve_base_commit, cfg.defaults.base_branch)
         branch_title = derived_title if derived_title != rid else (stories[0].title if stories else None)
-        integration_branch = wm.ensure_integration_branch(
+        existing_branch = (
+            existing_before.integration_branch
+            if existing_before is not None
+            and existing_before.integration_branch
+            and existing_before.integration_branch not in ("pending", "fast")
+            and await asyncio.to_thread(wm.branch_exists, existing_before.integration_branch)
+            else None
+        )
+        integration_branch = existing_branch or await asyncio.to_thread(
+            wm.ensure_integration_branch,
             rid,
             base_commit,
             title=branch_title,
@@ -245,11 +272,12 @@ class MachinaEngine:
             encoding="utf-8",
         )
         holdouts_map = dict(holdouts or {})
+        h_dir_resolved = h_dir.resolve()
         for filename, content in holdouts_map.items():
             # Prevent path traversal outside holdouts/
             clean_rel = Path(filename).name if Path(filename).is_absolute() else Path(filename)
             target = (h_dir / clean_rel).resolve()
-            if not str(target).startswith(str(h_dir.resolve())):
+            if not target.is_relative_to(h_dir_resolved):
                 raise ValueError(f"Holdout path escapes holdouts directory: {filename}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
@@ -269,6 +297,12 @@ class MachinaEngine:
         )
         await self.store.create_run(run_rec)
         normalized_stories = [s.model_copy(update={"run_id": rid}) for s in stories]
+        if existing_run is not None and hasattr(self.store, "prune_stories_and_tasks"):
+            await self.store.prune_stories_and_tasks(
+                rid,
+                keep_story_ids=[s.id for s in normalized_stories],
+                keep_task_ids=[t.id for t in tasks],
+            )
         await self.store.upsert_stories(rid, normalized_stories)
         await self.store.create_tasks(rid, tasks)
         await self.store.append_event(
@@ -287,9 +321,15 @@ class MachinaEngine:
 
         await self.store.update_run_status(rid, RunStatus.AWAITING_APPROVAL)
         await self.store.append_event(rid, "plan_ready_for_review", {})
-        latest_run = await self.store.get_run(rid)
-        if latest_run is not None:
-            upd_metrics = dict(latest_run.baseline_metrics or {})
+        effective_title = (
+            str(title).strip()
+            if title and str(title).strip()
+            else (stories[0].title.strip() if stories and stories[0].title else "")
+        )
+        if effective_title and hasattr(self.store, "update_run_title"):
+            await self.store.update_run_title(rid, effective_title[:60])
+
+        def _apply_plan_ready(upd_metrics: dict[str, Any]) -> None:
             upd_metrics["plan_status"] = (
                 "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
             )
@@ -303,18 +343,12 @@ class MachinaEngine:
                 upd_metrics["holdouts_status"] = "pending"
                 upd_metrics["holdouts_ready_tasks"] = []
                 upd_metrics["holdout_files"] = []
-            effective_title = (
-                str(title).strip()
-                if title and str(title).strip()
-                else (stories[0].title.strip() if stories and stories[0].title else "")
-            )
             if effective_title:
-                if hasattr(self.store, "update_run_title"):
-                    await self.store.update_run_title(rid, effective_title[:60])
                 upd_metrics["title_generated"] = True
             upd_metrics.pop("planned_tasks", None)
             upd_metrics.pop("status_message", None)
-            await self.store.update_run_metrics(rid, upd_metrics)
+
+        await self._mutate_metrics(rid, _apply_plan_ready)
         await self.record_run_output(
             rid,
             (
@@ -343,7 +377,8 @@ class MachinaEngine:
         repo_path = Path(run.repo_path).resolve()
         cfg = load_config(repo_path)
         tasks = await self.store.list_tasks(run_id)
-        gate, baseline_metrics = evaluate_dor(
+        gate, baseline_metrics = await asyncio.to_thread(
+            evaluate_dor,
             run_id=run_id,
             repo_path=repo_path,
             profile=run.profile,
@@ -354,7 +389,7 @@ class MachinaEngine:
         )
         await self.store.record_gate_run(gate)
         if baseline_metrics:
-            await self.store.update_run_metrics(run_id, baseline_metrics)
+            await self._mutate_metrics(run_id, lambda m: m.update(baseline_metrics))
         await self.store.append_event(
             run_id,
             "dor_passed" if gate.passed else "dor_failed",
@@ -541,11 +576,12 @@ class MachinaEngine:
         if clean_task:
             await self.store.update_task(run_id, clean_task, status_message=clean)
         if run is not None:
-            metrics = dict(run.baseline_metrics or {})
-            self._append_status_turn(
-                metrics, agent="executor", task_id=clean_task or None, text=clean
+            await self._mutate_metrics(
+                run_id,
+                lambda m: self._append_status_turn(
+                    m, agent="executor", task_id=clean_task or None, text=clean
+                ),
             )
-            await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(
             run_id,
             "task_status",
@@ -557,17 +593,16 @@ class MachinaEngine:
     async def set_run_title(self, run_id: str, title: str) -> dict[str, Any]:
         """Set a short AI-generated title for a run and mark `title_generated` immediately."""
         run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
-        assert run is not None
         clean = " ".join(str(title or "").split())
         if not clean:
             raise ValueError("title must not be empty")
         if len(clean) > 60:
             clean = clean[:57].rstrip() + "..."
         await self.store.update_run_title(run_id, clean)
-        metrics = dict(run.baseline_metrics or {})
-        metrics["title_generated"] = True
-        await self.store.update_run_metrics(run_id, metrics)
+        await self._mutate_metrics(run_id, lambda m: m.__setitem__("title_generated", True))
         await self.store.append_event(run_id, "title_updated", {"title": clean})
         return {"run_id": run_id, "title": clean, "title_generated": True}
 
@@ -584,16 +619,18 @@ class MachinaEngine:
         Validates every path stays strictly inside `.machina/runs/<id>/holdouts/`.
         """
         run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
         self._ensure_execution_allowed(run, run_id, "submit_holdouts")
-        assert run is not None
         h_dir = holdouts_dir(Path(run.repo_path), run_id)
         h_dir.mkdir(parents=True, exist_ok=True)
+        h_dir_resolved = h_dir.resolve()
         written: list[str] = []
         for filename, content in (holdouts or {}).items():
             clean_rel = Path(Path(filename).name) if Path(filename).is_absolute() else Path(filename)
             target = (h_dir / clean_rel).resolve()
-            if not str(target).startswith(str(h_dir.resolve())):
+            if not target.is_relative_to(h_dir_resolved):
                 raise ValueError(f"Holdout path escapes holdouts directory: {filename}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
@@ -601,37 +638,42 @@ class MachinaEngine:
 
         tasks = await self.store.list_tasks(run_id)
         all_task_ids = [t.id for t in tasks]
-        metrics = dict(run.baseline_metrics or {})
-        ready_set = {str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)}
-        if task_id and str(task_id).strip():
-            clean_tid = str(task_id).strip()
-            ready_set.add(clean_tid)
-            by_task = dict(metrics.get("holdouts_by_task") or {})
-            existing = {str(f) for f in (by_task.get(clean_tid) or []) if str(f)}
-            existing.update(written)
-            by_task[clean_tid] = sorted(existing)
-            metrics["holdouts_by_task"] = by_task
-        else:
-            ready_set.update(all_task_ids)
-        files_set = {str(f) for f in (metrics.get("holdout_files") or []) if str(f)}
-        files_set.update(written)
 
-        metrics["holdouts_ready_tasks"] = sorted(ready_set)
-        metrics["holdout_files"] = sorted(files_set)
-        all_ready = bool(all_task_ids) and all(tid in ready_set for tid in all_task_ids)
-        metrics["holdouts_status"] = "ready" if all_ready else "writing"
-        workers = dict(metrics.get("holdouts_workers") or {})
-        w_key = f"holdouts {task_id.strip()}" if task_id and task_id.strip() else "tester"
-        workers[w_key] = f"✓ {len(written)} holdout file(s) ready"
-        metrics["holdouts_workers"] = workers
-        await self.store.update_run_metrics(run_id, metrics)
+        def _apply_holdouts(metrics: dict[str, Any]) -> None:
+            ready_set = {
+                str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)
+            }
+            if task_id and str(task_id).strip():
+                clean_tid = str(task_id).strip()
+                ready_set.add(clean_tid)
+                by_task = dict(metrics.get("holdouts_by_task") or {})
+                existing = {str(f) for f in (by_task.get(clean_tid) or []) if str(f)}
+                existing.update(written)
+                by_task[clean_tid] = sorted(existing)
+                metrics["holdouts_by_task"] = by_task
+            else:
+                ready_set.update(all_task_ids)
+            files_set = {str(f) for f in (metrics.get("holdout_files") or []) if str(f)}
+            files_set.update(written)
+            metrics["holdouts_ready_tasks"] = sorted(ready_set)
+            metrics["holdout_files"] = sorted(files_set)
+            all_ready = bool(all_task_ids) and all(tid in ready_set for tid in all_task_ids)
+            metrics["holdouts_status"] = "ready" if all_ready else "writing"
+            workers = dict(metrics.get("holdouts_workers") or {})
+            w_key = f"holdouts {task_id.strip()}" if task_id and task_id.strip() else "tester"
+            workers[w_key] = f"✓ {len(written)} holdout file(s) ready"
+            metrics["holdouts_workers"] = workers
+
+        final_metrics = await self._mutate_metrics(run_id, _apply_holdouts)
+        ready_list = list(final_metrics.get("holdouts_ready_tasks") or [])
+        all_ready = bool(all_task_ids) and all(tid in ready_list for tid in all_task_ids)
         await self.store.append_event(
             run_id,
             "holdouts_submitted",
             {
                 "task_id": (task_id or "").strip(),
                 "files": written,
-                "ready_tasks": sorted(ready_set),
+                "ready_tasks": ready_list,
                 "all_ready": all_ready,
             },
             task_id=(task_id or "").strip() or None,
@@ -640,17 +682,18 @@ class MachinaEngine:
             "run_id": run_id,
             "task_id": (task_id or "").strip() or None,
             "files": written,
-            "ready_tasks": sorted(ready_set),
+            "ready_tasks": ready_list,
             "all_ready": all_ready,
-            "holdouts_status": metrics["holdouts_status"],
+            "holdouts_status": final_metrics["holdouts_status"],
         }
 
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
         run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
         self._ensure_execution_allowed(run, run_id, "verify_task")
-        assert run is not None
         metrics = dict(run.baseline_metrics or {})
         holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
         ready_tasks = {str(tid) for tid in (metrics.get("holdouts_ready_tasks") or []) if str(tid)}
@@ -669,7 +712,9 @@ class MachinaEngine:
                 ),
             }
         task_before = await self.store.get_task(run_id, task_id)
-        if task_before is not None and task_before.status not in (
+        if task_before is None:
+            raise ValueError(f"Task {task_id} not found in run {run_id}.")
+        if task_before.status not in (
             TaskStatus.IN_PROGRESS,
             TaskStatus.VERIFIED,
         ):
@@ -677,8 +722,8 @@ class MachinaEngine:
                 f"Task {task_id} must be claimed (IN_PROGRESS) before verify_task "
                 f"(currently {task_before.status.value})."
             )
-        attempts_before = task_before.attempts if task_before is not None else 0
-        max_retries = task_before.max_retries if task_before is not None else 3
+        attempts_before = task_before.attempts
+        max_retries = task_before.max_retries
         attempt_num = attempts_before + 1
         start_msg = (
             "Checking quality & acceptance tests…"
@@ -711,6 +756,7 @@ class MachinaEngine:
             "run_id": run_id,
             "task_id": task_id,
             "passed": passed,
+            "gate_id": state.get("last_gate_id"),
             "status": task.status.value if task else state.get("status"),
             "attempts": task.attempts if task else state.get("attempts", 0),
             "max_retries": task.max_retries if task else state.get("max_retries", 3),
@@ -805,6 +851,8 @@ class MachinaEngine:
     ) -> dict[str, Any]:
         """Resolve a `human_escalation` interrupt (`grant_retries`, `manual_fix`, or `abort`)."""
         run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
         graph = self._task_graph()
         config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
@@ -827,6 +875,8 @@ class MachinaEngine:
     ) -> dict[str, Any]:
         """Release a claimed task back to READY."""
         run = await self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
         graph = self._task_graph()
         config = {"configurable": {"thread_id": task_thread_id(run_id, task_id)}}
@@ -873,6 +923,7 @@ class MachinaEngine:
             )
             await self.store.update_run_status(run_id, RunStatus.INTEGRATING)
             await self.update_task_status(run_id, task_id, "Merging into integration branch…")
+            pre_merge_sha = await asyncio.to_thread(wm.branch_head_sha, run.integration_branch)
             merged_sha = await asyncio.to_thread(
                 wm.merge_task_branch,
                 run_id,
@@ -919,6 +970,9 @@ class MachinaEngine:
                     )
                     await self.store.record_gate_run(gate)
                     if not gate.passed:
+                        await asyncio.to_thread(
+                            wm.reset_branch_ref, run.integration_branch, pre_merge_sha
+                        )
                         raise RuntimeError(
                             f"Integration check failed after merging {task_id}:\n{gate.sanitized_trace}"
                         )
@@ -1079,7 +1133,8 @@ class MachinaEngine:
             # Lane-level Orchestrator updates belong only in the centered header, never as
             # agent cards/tasks or Conversation entries.
             orch_lane = worker_lane(clean_worker)
-            orch_status = dict(metrics.get("orchestrator_status") or {})
+            raw_orch_status = metrics.get("orchestrator_status")
+            orch_status = dict(raw_orch_status) if isinstance(raw_orch_status, dict) else {}
             orch_status[orch_lane] = clean[:160]
             metrics["orchestrator_status"] = orch_status
             status_seq = int(metrics.get("fast_status_seq") or 0) + 1

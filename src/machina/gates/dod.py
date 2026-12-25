@@ -22,12 +22,33 @@ from machina.models import (
 from machina.sandbox.docker_runner import DockerRunner, sanitize_trace
 from machina.sandbox.worktree import WorktreeManager
 
-_TASK_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(t\d+)(?:[^a-z0-9]|$)", re.IGNORECASE)
+_TASK_TOKEN_RE = re.compile(r"(?<![a-z0-9])(t\d+)(?![a-z0-9])", re.IGNORECASE)
+
+_TEST_FILE_SUFFIXES = (
+    "_test.py",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.jsx",
+    "_test.go",
+    "_test.rs",
+)
+
+
+def _strip_rel_prefix(rel: str) -> str:
+    clean = str(rel).replace("\\", "/").strip()
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
 
 
 def _is_test_file(rel_posix: str) -> bool:
     name = Path(rel_posix).name.lower()
-    return name.startswith("test_") or name.endswith(("_test.py", ".test.ts", ".test.js"))
+    return name.startswith("test_") or name.endswith(_TEST_FILE_SUFFIXES)
 
 
 def _select_scoped_holdout_files(
@@ -61,7 +82,7 @@ def _select_scoped_holdout_files(
                 continue
             target_set = mapped_allowed if str(tid).strip().lower() in allowed_lower else mapped_other
             for rel in rels:
-                clean = str(rel).replace("\\", "/").lstrip("./")
+                clean = _strip_rel_prefix(rel)
                 if clean:
                     target_set.add(clean)
 
@@ -71,14 +92,14 @@ def _select_scoped_holdout_files(
 
     for path in all_files:
         rel = path.relative_to(h_dir).as_posix()
-        if not _is_test_file(rel):
-            support_files.append(path)
-            continue
         if rel in mapped_allowed:
             matched_tests.append(path)
             continue
         if rel in mapped_other:
             other_task_tests.append(path)
+            continue
+        if not _is_test_file(rel):
+            support_files.append(path)
             continue
         tokens = {m.group(1).lower() for m in _TASK_TOKEN_RE.finditer(rel)}
         if tokens & allowed_lower:
@@ -88,7 +109,7 @@ def _select_scoped_holdout_files(
         else:
             support_files.append(path)
 
-    if matched_tests and other_task_tests:
+    if other_task_tests:
         return support_files + matched_tests
     return None
 
@@ -140,13 +161,17 @@ def evaluate_dod(
         )
         selected = _select_scoped_holdout_files(h_dir, scope_ids, baseline_metrics)
         if selected is not None:
-            scoped_dir = h_dir.parent / f".holdouts_scope_{task.id}_{uuid.uuid4().hex[:8]}"
-            scoped_dir.mkdir(parents=True, exist_ok=True)
-            for src in selected:
-                dest = scoped_dir / src.relative_to(h_dir)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
-            effective_h_dir = scoped_dir
+            if not any(_is_test_file(p.relative_to(h_dir).as_posix()) for p in selected) and not selected:
+                has_holdouts = False
+                effective_h_dir = None
+            else:
+                scoped_dir = h_dir.parent / f".holdouts_scope_{task.id}_{uuid.uuid4().hex[:8]}"
+                scoped_dir.mkdir(parents=True, exist_ok=True)
+                for src in selected:
+                    dest = scoped_dir / src.relative_to(h_dir)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dest)
+                effective_h_dir = scoped_dir
 
     checks: list[CheckResult] = []
     ordered_steps: list[tuple[str, str | None, Path | None]] = [

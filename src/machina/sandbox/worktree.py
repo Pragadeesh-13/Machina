@@ -198,7 +198,13 @@ class WorktreeManager:
                     if line.strip()
                 ]
                 self._git(["merge", "--abort"], cwd=merge_wt, check=False)
-                raise MergeConflictError(target_ref, integration_branch, conflicts)
+                combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                if conflicts or "CONFLICT" in combined_err:
+                    raise MergeConflictError(target_ref, integration_branch, conflicts)
+                raise WorktreeError(
+                    f"git merge {target_ref} into {integration_branch} failed: "
+                    f"{(proc.stderr or proc.stdout or '').strip()}"
+                )
 
             new_sha = self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
             return True, new_sha
@@ -268,6 +274,7 @@ class WorktreeManager:
                 return branch_name, wt_path
             shutil.rmtree(wt_path)
 
+        self._git(["worktree", "prune"], check=False)
         if self.branch_exists(branch_name):
             self._git(["worktree", "add", str(wt_path), branch_name])
         else:
@@ -332,12 +339,23 @@ class WorktreeManager:
             if not any(_matches_scope(path, pattern) for pattern in allowed_files)
         ]
 
+    def branch_head_sha(self, branch_name: str) -> str:
+        """Return the current commit SHA of `branch_name`."""
+        return self._git(["rev-parse", f"refs/heads/{branch_name}"]).stdout.strip()
+
+    def reset_branch_ref(self, branch_name: str, sha: str) -> None:
+        """Move `refs/heads/<branch_name>` back to `sha` (used to roll back failed merges)."""
+        self._git(["update-ref", f"refs/heads/{branch_name}", sha])
+
     def commit_all(self, worktree_path: Path, message: str) -> bool:
-        """Stage and commit all working tree changes in a worktree."""
+        """Stage and commit all working tree changes in a worktree (excluding `.machina/`)."""
         status = self._git(["status", "--porcelain"], cwd=worktree_path).stdout.strip()
         if not status:
             return False
-        self._git(["add", "-A"], cwd=worktree_path)
+        self._git(["add", "-A", "--", ".", ":(exclude).machina"], cwd=worktree_path)
+        staged = self._git(["diff", "--cached", "--quiet"], cwd=worktree_path, check=False)
+        if staged.returncode == 0:
+            return False
         self._git(["commit", "-m", message], cwd=worktree_path)
         return True
 
@@ -385,17 +403,30 @@ class WorktreeManager:
                     if line.strip()
                 ]
                 self._git(["merge", "--abort"], cwd=merge_wt, check=False)
-                raise MergeConflictError(branch_name, integration_branch, conflicts)
+                combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                if conflicts or "CONFLICT" in combined_err:
+                    raise MergeConflictError(branch_name, integration_branch, conflicts)
+                raise WorktreeError(
+                    f"git merge {branch_name} into {integration_branch} failed: "
+                    f"{(proc.stderr or proc.stdout or '').strip()}"
+                )
 
             return self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
         finally:
             self.remove_worktree(merge_wt)
 
 
+def _strip_leading_rel_prefix(raw: str) -> str:
+    clean = raw.strip().replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
+
+
 def _matches_scope(path: str, pattern: str) -> bool:
     """Match a relative repo file path against an exact path, directory prefix, or glob."""
-    normalized_path = path.lstrip("./")
-    normalized_pattern = pattern.lstrip("./")
+    normalized_path = _strip_leading_rel_prefix(path)
+    normalized_pattern = _strip_leading_rel_prefix(pattern)
     if normalized_pattern.endswith("/"):
         return normalized_path.startswith(normalized_pattern)
     if normalized_path == normalized_pattern:

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -59,13 +60,19 @@ class MachinaStore:
     async def open(self) -> None:
         if self._pool is not None:
             return
-        self._pool = AsyncConnectionPool(
+        pool = AsyncConnectionPool(
             conninfo=self.database_url,
             max_size=10,
             kwargs={"autocommit": True, "row_factory": dict_row},
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
-        await self._pool.open()
+        try:
+            await pool.open()
+        except Exception:
+            await pool.close()
+            raise
+        self._pool = pool
 
     async def close(self) -> None:
         if self._pool is not None:
@@ -92,17 +99,11 @@ class MachinaStore:
     async def run_merge_lock(self, run_id: str):
         """Serialize integration merges for one run across MCP tool calls/processes."""
         lock_key = f"machina-merge:{run_id}"
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
             await conn.execute(
-                "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_key,)
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,)
             )
-            try:
-                yield
-            finally:
-                with suppress(Exception):
-                    await conn.execute(
-                        "SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,)
-                    )
+            yield
 
     async def setup(self) -> None:
         """Apply Machina relational schema and LangGraph checkpointer tables."""
@@ -173,6 +174,54 @@ class MachinaStore:
                 "UPDATE runs SET baseline_metrics_json = %s::jsonb, updated_at = NOW() WHERE id = %s",
                 (json.dumps(metrics), run_id),
             )
+
+    async def mutate_run_metrics(
+        self,
+        run_id: str,
+        mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> dict[str, Any]:
+        """Atomically read-modify-write `baseline_metrics_json` under a row lock."""
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "SELECT baseline_metrics_json FROM runs WHERE id = %s FOR UPDATE",
+                (run_id,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise ValueError(f"Run not found: {run_id}")
+            raw = row["baseline_metrics_json"]
+            current = dict(raw) if isinstance(raw, dict) else {}
+            updated = mutator(current)
+            final = current if updated is None else dict(updated)
+            await conn.execute(
+                "UPDATE runs SET baseline_metrics_json = %s::jsonb, updated_at = NOW() WHERE id = %s",
+                (json.dumps(final), run_id),
+            )
+            return final
+
+    async def prune_stories_and_tasks(
+        self,
+        run_id: str,
+        *,
+        keep_story_ids: list[str],
+        keep_task_ids: list[str],
+    ) -> None:
+        """Delete stale stories/tasks dropped during a plan revision."""
+        async with self.pool.connection() as conn, conn.transaction():
+            if keep_story_ids:
+                await conn.execute(
+                    "DELETE FROM stories WHERE run_id = %s AND NOT (id = ANY(%s))",
+                    (run_id, keep_story_ids),
+                )
+            else:
+                await conn.execute("DELETE FROM stories WHERE run_id = %s", (run_id,))
+            if keep_task_ids:
+                await conn.execute(
+                    "DELETE FROM tasks WHERE run_id = %s AND NOT (id = ANY(%s))",
+                    (run_id, keep_task_ids),
+                )
+            else:
+                await conn.execute("DELETE FROM tasks WHERE run_id = %s", (run_id,))
 
     async def update_run_title(self, run_id: str, title: str) -> None:
         async with self.pool.connection() as conn:

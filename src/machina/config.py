@@ -94,8 +94,11 @@ def _detect_base_branch(repo_path: Path) -> str:
         proc = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=repo_path,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         branch = proc.stdout.strip()

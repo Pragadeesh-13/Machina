@@ -148,7 +148,10 @@ def start_postgres_service(
         # while keeping the persistent `machina_pgdata` volume intact.
         port_proc = _invoke(["docker", "port", DEFAULT_POSTGRES_CONTAINER, "5432/tcp"])
         port_out = (port_proc.stdout or "").strip()
-        if not port_out or f":{settings.port}" in port_out:
+        port_lines = [ln.strip() for ln in port_out.splitlines() if ln.strip()]
+        if port_proc.returncode == 0 and any(
+            ln.rsplit(":", 1)[-1].strip() == str(settings.port) for ln in port_lines
+        ):
             return "start"
     # Existing `machina-postgres` container failed to start (e.g. bound to an
     # occupied port like 5432) or uses a different port -> recreate on settings.port.

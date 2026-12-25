@@ -61,13 +61,17 @@ class T3ThreadSnapshot:
 
     @property
     def is_active(self) -> bool:
+        if self.waiting_for_input:
+            return False
         return bool(self.active_run_id) or self.status in _ACTIVE_THREAD_STATUSES
 
     @property
     def is_terminal(self) -> bool:
+        if self.waiting_for_input:
+            return True
         if self.is_active:
             return False
-        return self.status in _TERMINAL_THREAD_STATUSES or self.waiting_for_input
+        return self.status in _TERMINAL_THREAD_STATUSES
 
     @property
     def is_success(self) -> bool:
@@ -188,6 +192,7 @@ class T3ThreadRuntime:
         proc = await asyncio.to_thread(
             self.run_fn,
             [t3_bin, "thread", "show", "--json", "--messages", "1", thread_id],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -356,6 +361,35 @@ class T3ThreadRuntime:
                 )
 
             await self.sleep_fn(max(0.02, float(poll_interval)))
+
+
+def show_t3_thread_snapshot(
+    thread_id: str,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout: int = 20,
+) -> T3ThreadSnapshot | None:
+    """Synchronous helper to inspect one T3 thread via `t3 thread show --json`."""
+    t3_bin = which_fn("t3")
+    if not t3_bin or not str(thread_id or "").strip():
+        return None
+    try:
+        proc = run_fn(
+            [t3_bin, "thread", "show", "--json", "--messages", "1", str(thread_id).strip()],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_thread_show_payload(str(thread_id).strip(), _json_object(proc.stdout or ""))
 
 
 async def wait_for_t3_thread(

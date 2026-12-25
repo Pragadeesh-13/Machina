@@ -99,7 +99,10 @@ def is_dag_complete(tasks: Sequence[TaskRecord]) -> bool:
 
 
 def _normalize_pattern(pattern: str) -> str:
-    return pattern.strip().replace("\\", "/").lstrip("./")
+    clean = pattern.strip().replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
 
 
 def _patterns_overlap(a: str, b: str) -> bool:
@@ -129,16 +132,21 @@ def find_parallel_file_overlaps(
     by_id = {t.id: t for t in tasks}
     ancestors: dict[str, set[str]] = {}
 
-    def get_ancestors(tid: str) -> set[str]:
+    def get_ancestors(tid: str, visiting: set[str] | None = None) -> set[str]:
         if tid in ancestors:
             return ancestors[tid]
+        seen = set() if visiting is None else visiting
+        if tid in seen:
+            return set()
+        next_seen = seen | {tid}
         res: set[str] = set()
         task = by_id.get(tid)
         if task is not None:
             for dep in task.depends_on:
                 res.add(dep)
-                res.update(get_ancestors(dep))
-        ancestors[tid] = res
+                res.update(get_ancestors(dep, next_seen))
+        if visiting is None:
+            ancestors[tid] = res
         return res
 
     ordered = sorted(tasks, key=lambda t: t.id)

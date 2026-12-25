@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 
 import pytest
 
@@ -23,6 +24,20 @@ def test_ensure_postgres_running_handles_str_return_from_bootstrap(
         return calls[0] >= 2
 
     monkeypatch.setattr(setup_mod, "probe_postgres_ready", _fake_probe)
+
+    class _FakeConn:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, _sql: str) -> None:
+            return None
+
+    import psycopg
+
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_kw: _FakeConn())
     monkeypatch.setattr(
         setup_mod,
         "start_postgres_service",

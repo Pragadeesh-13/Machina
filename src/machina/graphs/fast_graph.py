@@ -134,16 +134,18 @@ def build_fast_graph(
             return {"status": "failed", "error": f"Fast worker dispatch failed: {exc}"}
 
         tid = str(disp.thread_id or existing_tid or "")
-        metrics = dict(run.baseline_metrics or {})
-        metrics["mode"] = "fast"
-        metrics["orchestrator_mode"] = "t3_langgraph_fast"
-        if tid:
-            metrics["t3_thread_id"] = tid
-            metrics["exec_thread_id"] = tid
-        workers = dict(metrics.get("orchestrator_workers") or {})
-        workers["fast"] = {"role": "fast", "thread_id": tid, "status": "running"}
-        metrics["orchestrator_workers"] = workers
-        await store.update_run_metrics(run_id, metrics)
+
+        def _apply_dispatched(metrics: dict[str, Any]) -> None:
+            metrics["mode"] = "fast"
+            metrics["orchestrator_mode"] = "t3_langgraph_fast"
+            if tid:
+                metrics["t3_thread_id"] = tid
+                metrics["exec_thread_id"] = tid
+            workers = dict(metrics.get("orchestrator_workers") or {})
+            workers["fast"] = {"role": "fast", "thread_id": tid, "status": "running"}
+            metrics["orchestrator_workers"] = workers
+
+        await engine._mutate_metrics(run_id, _apply_dispatched)
         await _event(run_id, "fast_burst_dispatched", {"thread_id": tid})
 
         if not tid:
@@ -187,14 +189,15 @@ def build_fast_graph(
             await store.update_run_status(run_id, RunStatus.FAILED)
             final_status = "failed"
 
-        metrics = dict(run.baseline_metrics or {})
-        workers = dict(metrics.get("orchestrator_workers") or {})
-        fast_w = dict(workers.get("fast") or {})
-        fast_w["status"] = final_status
-        workers["fast"] = fast_w
-        metrics["orchestrator_workers"] = workers
-        metrics["orchestrator_status"] = final_status
-        await store.update_run_metrics(run_id, metrics)
+        def _apply_final(metrics: dict[str, Any]) -> None:
+            workers = dict(metrics.get("orchestrator_workers") or {})
+            fast_w = dict(workers.get("fast") or {})
+            fast_w["status"] = final_status
+            workers["fast"] = fast_w
+            metrics["orchestrator_workers"] = workers
+            metrics["orchestrator_state"] = final_status
+
+        await engine._mutate_metrics(run_id, _apply_final)
         await _event(
             run_id,
             "fast_burst_completed" if final_status == "completed" else "fast_burst_failed",

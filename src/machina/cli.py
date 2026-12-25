@@ -83,7 +83,10 @@ def tui(
         except KeyboardInterrupt:
             if proc.poll() is None:
                 proc.terminate()
-                proc.wait(timeout=3)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         return
     run_tui(repo_path=repo_path)
 
@@ -120,6 +123,9 @@ def init(
         )
         raise typer.Exit(code=1)
 
+    from machina.repo_setup import ensure_machina_git_excluded
+
+    ensure_machina_git_excluded(resolved)
     cfg = detect_repo_config(resolved)
     saved = save_config(resolved, cfg)
     console.print(f"[green]Initialized Machina config:[/green] {saved}")
@@ -281,6 +287,7 @@ def setup(
         check_docker_ready,
         ensure_postgres_running,
         find_t3_binary,
+        register_t3_mcp_server,
     )
 
     resolved = repo_path.resolve()
@@ -305,8 +312,8 @@ def setup(
         if pg_res.ok:
             try:
                 async def _init_db() -> None:
-                    async with MachinaStore():
-                        pass
+                    async with MachinaStore() as store:
+                        await store.setup()
 
                 asyncio.run(_init_db())
                 results.append(StepResult("Database schema", True, "ok", "Initialized"))
@@ -334,6 +341,8 @@ def setup(
                 t3_bin or "Install T3 Code (https://t3.codes) and sign in to a model provider",
             )
         )
+        if t3_bin:
+            results.append(register_t3_mcp_server(t3_bin=t3_bin))
 
     table = Table(title="Machina Setup Summary")
     table.add_column("Step", style="bold")
@@ -990,6 +999,28 @@ def log_output(
         raise typer.Exit(code=1) from exc
 
     console.print(f"[green]{res['run_id']}[/green] -> logged turn #{res['turns_count']}")
+
+
+@app.command("set-title", hidden=True)
+def set_title_cli(
+    run_id: Annotated[str, typer.Argument(help="Run ID to update.")],
+    title: Annotated[str, typer.Argument(help="Short 2-6 word run title.")],
+) -> None:
+    """Set a run's display title (CLI fallback when MCP is unavailable)."""
+
+    async def _run() -> dict[str, object]:
+        async with MachinaStore() as store:
+            await store.setup()
+            engine = MachinaEngine(store)
+            return await engine.set_run_title(run_id, title)
+
+    try:
+        res = asyncio.run(_run())
+    except (ValueError, psycopg.Error, OSError, RuntimeError) as exc:
+        console.print(f"[red]Could not set title:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Updated title for {res.get('run_id', run_id)}:[/green] {res.get('title', title)}")
 
 
 @app.command("_submit-plan", hidden=True)

@@ -83,6 +83,20 @@ def _max_nesting(node: ast.AST, depth: int = 0) -> int:
     return best
 
 
+def _is_prod_python_file(path: Path, wt: Path) -> bool:
+    if not path.is_file() or path.suffix != ".py" or not path.is_relative_to(wt):
+        return False
+    rel_path = path.relative_to(wt)
+    rel = rel_path.as_posix()
+    if any(
+        part in {".git", ".machina", ".venv", "__pycache__", "tests", "node_modules"}
+        for part in rel_path.parts
+    ):
+        return False
+    name = path.name.lower()
+    return not (name.startswith("test_") or name.endswith("_test.py") or rel.startswith("tests/"))
+
+
 def _resolve_target_python_files(
     worktree_path: Path, allowed_files: list[str] | None
 ) -> list[Path]:
@@ -91,26 +105,32 @@ def _resolve_target_python_files(
     if allowed_files:
         for rel in allowed_files:
             clean = str(rel or "").strip().replace("\\", "/")
+            while clean.startswith("./"):
+                clean = clean[2:]
+            clean = clean.lstrip("/")
             if not clean:
                 continue
-            # Skip test files when checking production slop; focus on prod modules
-            name = Path(clean).name.lower()
-            if name.startswith("test_") or name.endswith("_test.py") or clean.startswith("tests/"):
+            if any(ch in clean for ch in ("*", "?", "[")):
+                for matched in sorted(wt.glob(clean)):
+                    resolved = matched.resolve()
+                    if _is_prod_python_file(resolved, wt):
+                        candidates.append(resolved)
                 continue
             path = (wt / clean).resolve()
-            if path.is_file() and path.suffix == ".py" and str(path).startswith(str(wt)):
+            if not path.is_relative_to(wt):
+                continue
+            if path.is_dir():
+                for child in sorted(path.rglob("*.py")):
+                    if _is_prod_python_file(child.resolve(), wt):
+                        candidates.append(child.resolve())
+            elif _is_prod_python_file(path, wt):
                 candidates.append(path)
-    if not candidates:
-        for path in sorted(wt.rglob("*.py")):
-            rel = path.relative_to(wt).as_posix()
-            if any(
-                part in {".git", ".machina", ".venv", "__pycache__", "tests", "node_modules"}
-                for part in path.parts
-            ):
-                continue
-            if path.name.startswith("test_") or rel.startswith("tests/"):
-                continue
-            candidates.append(path)
+        return sorted(set(candidates))
+
+    for path in sorted(wt.rglob("*.py")):
+        resolved = path.resolve()
+        if _is_prod_python_file(resolved, wt):
+            candidates.append(resolved)
     return sorted(set(candidates))
 
 
@@ -132,7 +152,7 @@ def analyze_worktree_slop(
     code_lines = 0
     comment_lines = 0
     trigrams: list[tuple[str, str, str]] = []
-    private_defs: dict[str, str] = {}
+    private_defs: list[tuple[str, str]] = []
     name_refs: Counter[str] = Counter()
 
     max_cc_seen = 0
@@ -194,10 +214,12 @@ def analyze_worktree_slop(
                         f"{rel}:{node.lineno} `{node.name}` is overly long "
                         f"({length} lines > {cfg.max_func_lines}); decompose into smaller functions."
                     )
-                if node.name.startswith("_") and not (
-                    node.name.startswith("__") and node.name.endswith("__")
+                if (
+                    node.name.startswith("_")
+                    and not (node.name.startswith("__") and node.name.endswith("__"))
+                    and not node.decorator_list
                 ):
-                    private_defs[node.name] = f"{rel}:{node.lineno}"
+                    private_defs.append((node.name, f"{rel}:{node.lineno}"))
             elif isinstance(node, ast.Name):
                 name_refs[node.id] += 1
             elif isinstance(node, ast.Attribute):
@@ -206,7 +228,8 @@ def analyze_worktree_slop(
     # Check references across all non-hidden .py files in worktree so cross-file callers count
     for other in wt.rglob("*.py"):
         if other in py_files or any(
-            part in {".git", ".machina", ".venv", "__pycache__"} for part in other.parts
+            part in {".git", ".machina", ".venv", "__pycache__", "node_modules"}
+            for part in other.relative_to(wt).parts
         ):
             continue
         try:
@@ -220,7 +243,7 @@ def analyze_worktree_slop(
                 name_refs[node.attr] += 1
 
     zombies = sorted(
-        f"{loc} `{name}`" for name, loc in private_defs.items() if name_refs[name] == 0
+        f"{loc} `{name}`" for name, loc in private_defs if name_refs[name] == 0
     )
     if len(zombies) > cfg.max_zombie_helpers:
         for z in zombies:
@@ -259,6 +282,7 @@ def analyze_worktree_slop(
                     *rel_args,
                 ],
                 cwd=str(wt),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,9 @@ def build_run_graph(
         if is_dag_complete(tasks):
             return {"all_merged": True, "ready_task_ids": []}
 
+        if run_rec is not None and run_rec.status == RunStatus.INTEGRATING:
+            await store.update_run_status(run_id, RunStatus.RUNNING)
+
         ready = get_ready_tasks(tasks)
         ready_ids: list[str] = []
         for task in ready:
@@ -87,7 +91,8 @@ def build_run_graph(
 
         wm = WorktreeManager(repo_path)
         try:
-            synced, synced_sha = wm.sync_integration_branch(
+            synced, synced_sha = await asyncio.to_thread(
+                wm.sync_integration_branch,
                 run_id,
                 run.integration_branch,
                 cfg.defaults.base_branch,
@@ -116,17 +121,23 @@ def build_run_graph(
             }
 
         async def _set_demo_recording(recording: bool) -> None:
-            latest = await store.get_run(run_id)
-            if latest is None:
-                return
-            updated_metrics = dict(latest.baseline_metrics or {})
-            if recording:
-                updated_metrics["demo_recording"] = True
-                updated_metrics["demo_status"] = "Recording PR video…"
+            def _apply(updated_metrics: dict[str, Any]) -> None:
+                if recording:
+                    updated_metrics["demo_recording"] = True
+                    updated_metrics["demo_status"] = "Recording PR video…"
+                else:
+                    updated_metrics["demo_recording"] = False
+                    updated_metrics.pop("demo_status", None)
+
+            if hasattr(store, "mutate_run_metrics"):
+                await store.mutate_run_metrics(run_id, _apply)
             else:
-                updated_metrics["demo_recording"] = False
-                updated_metrics.pop("demo_status", None)
-            await store.update_run_metrics(run_id, updated_metrics)
+                latest = await store.get_run(run_id)
+                if latest is None:
+                    return
+                updated_metrics = dict(latest.baseline_metrics or {})
+                _apply(updated_metrics)
+                await store.update_run_metrics(run_id, updated_metrics)
 
         demos = []
         if cfg.demo.enabled:
@@ -137,7 +148,8 @@ def build_run_graph(
                 {"message": "Recording PR video…"},
             )
         try:
-            demos = record_run_demos(
+            demos = await asyncio.to_thread(
+                record_run_demos,
                 repo_path=repo_path,
                 run=run,
                 config=cfg,
@@ -154,19 +166,26 @@ def build_run_graph(
             )
 
         async def _set_pr_creating(creating: bool) -> None:
-            latest = await store.get_run(run_id)
-            if latest is None:
-                return
-            updated_metrics = dict(latest.baseline_metrics or {})
-            if creating:
-                updated_metrics["pr_creating"] = True
-                updated_metrics["pr_status"] = "Creating PR…"
-            else:
-                updated_metrics["pr_creating"] = False
-                updated_metrics.pop("pr_status", None)
-            await store.update_run_metrics(run_id, updated_metrics)
+            def _apply(updated_metrics: dict[str, Any]) -> None:
+                if creating:
+                    updated_metrics["pr_creating"] = True
+                    updated_metrics["pr_status"] = "Creating PR…"
+                else:
+                    updated_metrics["pr_creating"] = False
+                    updated_metrics.pop("pr_status", None)
 
-        report_file = write_report(
+            if hasattr(store, "mutate_run_metrics"):
+                await store.mutate_run_metrics(run_id, _apply)
+            else:
+                latest = await store.get_run(run_id)
+                if latest is None:
+                    return
+                updated_metrics = dict(latest.baseline_metrics or {})
+                _apply(updated_metrics)
+                await store.update_run_metrics(run_id, updated_metrics)
+
+        report_file = await asyncio.to_thread(
+            write_report,
             repo_path=repo_path,
             run=run.model_copy(update={"status": RunStatus.COMPLETED}),
             stories=stories,
@@ -181,7 +200,8 @@ def build_run_graph(
             {"message": "Creating PR…", "report_path": str(report_file)},
         )
         try:
-            pr_url = open_github_pr(
+            pr_url = await asyncio.to_thread(
+                open_github_pr,
                 repo_path=repo_path,
                 integration_branch=run.integration_branch,
                 base_branch=cfg.defaults.base_branch,

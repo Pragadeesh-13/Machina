@@ -196,29 +196,30 @@ def build_sprint_graph(
         worker_key: str,
         **fields: Any,
     ) -> dict[str, Any]:
-        async with metrics_lock:
-            run = await store.get_run(run_id)
-            if run is None:
-                return {}
-            metrics = dict(run.baseline_metrics or {})
+        result_holder: dict[str, Any] = {}
+
+        def _apply(metrics: dict[str, Any]) -> None:
             workers = dict(metrics.get("orchestrator_workers") or {})
             current = dict(workers.get(worker_key) or {})
             current.update(fields)
             workers[worker_key] = current
             metrics["orchestrator_workers"] = workers
             metrics["orchestrator_mode"] = "t3_langgraph"
-            await store.update_run_metrics(run_id, metrics)
-            return current
+            result_holder.update(current)
+
+        async with metrics_lock:
+            with contextlib.suppress(ValueError):
+                await engine._mutate_metrics(run_id, _apply)
+            return result_holder
 
     async def _set_metric(run_id: str, key: str, value: Any) -> None:
-        async with metrics_lock:
-            run = await store.get_run(run_id)
-            if run is None:
-                return
-            metrics = dict(run.baseline_metrics or {})
+        def _apply(metrics: dict[str, Any]) -> None:
             metrics[key] = value
             metrics["orchestrator_mode"] = "t3_langgraph"
-            await store.update_run_metrics(run_id, metrics)
+
+        async with metrics_lock:
+            with contextlib.suppress(ValueError):
+                await engine._mutate_metrics(run_id, _apply)
 
     async def _update_task_status(run_id: str, task_id: str, message: str) -> None:
         async with metrics_lock:
@@ -299,7 +300,7 @@ def build_sprint_graph(
         repo_path = Path(state["repo_path"]).resolve()
         from machina.repo_setup import ensure_repo_config
 
-        ensure_repo_config(repo_path)
+        await asyncio.to_thread(ensure_repo_config, repo_path)
         config = load_config(repo_path)
 
         run = await store.get_run(run_id)
@@ -312,7 +313,7 @@ def build_sprint_graph(
                 }
             profile = RunProfile(state.get("profile") or RunProfile.FEATURE.value)
             wm = WorktreeManager(repo_path)
-            base_commit = wm.resolve_base_commit(config.defaults.base_branch)
+            base_commit = await asyncio.to_thread(wm.resolve_base_commit, config.defaults.base_branch)
             title = str(state.get("title") or "").strip()
             if not title:
                 first_line = next(
@@ -332,7 +333,7 @@ def build_sprint_graph(
                     baseline_metrics={
                         "turns": [{"role": "user", "text": intent}],
                         "orchestrator_mode": "t3_langgraph",
-                        "orchestrator_status": "planning",
+                        "orchestrator_state": "planning",
                     },
                 )
             )
@@ -396,7 +397,7 @@ def build_sprint_graph(
         if not plan_thread_id:
             return {"status": "failed", "error": "Planner dispatch returned no thread id."}
         await _set_metric(run_id, "plan_thread_id", plan_thread_id)
-        await _set_metric(run_id, "orchestrator_status", "planning")
+        await _set_metric(run_id, "orchestrator_state", "planning")
         await _set_worker(
             run_id,
             "planner",
@@ -1085,6 +1086,20 @@ def build_sprint_graph(
                 poll_interval=poll_interval,
             )
             if not holdouts_ready:
+                if await _is_aborted(run_id):
+                    await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
+                    return {
+                        "status": "aborted",
+                        "task_results": [
+                            {
+                                "task_id": task_id,
+                                "status": "aborted",
+                                "attempts": attempt,
+                                "error": "Run aborted while waiting for holdouts",
+                                "thread_ids": thread_ids,
+                            }
+                        ],
+                    }
                 reason = f"Holdout tests for {task_id} were not ready before verification."
                 await _mark_task_failed(
                     run_id,
@@ -1108,17 +1123,90 @@ def build_sprint_graph(
                 }
 
             # Deterministic Docker DoD verification loop (defensive against holdout race).
-            verify = await engine.verify_task(run_id, task_id)
-            while verify.get("waiting_for_holdouts"):
-                ready_now = await _wait_for_holdouts_ready(
+            try:
+                verify = await engine.verify_task(run_id, task_id)
+                while verify.get("waiting_for_holdouts"):
+                    ready_now = await _wait_for_holdouts_ready(
+                        run_id,
+                        task_id,
+                        timeout_seconds=timeout,
+                        poll_interval=poll_interval,
+                    )
+                    if not ready_now:
+                        if await _is_aborted(run_id):
+                            await _set_worker(
+                                run_id, task_id, status="cancelled", thread_ids=thread_ids
+                            )
+                            return {
+                                "status": "aborted",
+                                "task_results": [
+                                    {
+                                        "task_id": task_id,
+                                        "status": "aborted",
+                                        "attempts": attempt,
+                                        "error": "Run aborted while waiting for holdouts",
+                                        "thread_ids": thread_ids,
+                                    }
+                                ],
+                            }
+                        reason = f"Holdout tests for {task_id} were not ready before verification."
+                        await _mark_task_failed(
+                            run_id,
+                            task_id,
+                            reason=reason,
+                            event_type="orchestrator_holdouts_missing",
+                            extra={"thread_id": thread_id, "attempt": attempt},
+                        )
+                        await _set_worker(
+                            run_id, task_id, status="holdouts_missing", thread_ids=thread_ids
+                        )
+                        return {
+                            "failed_task_ids": [task_id],
+                            "task_results": [
+                                {
+                                    "task_id": task_id,
+                                    "status": "failed",
+                                    "attempts": attempt,
+                                    "error": reason,
+                                    "thread_ids": thread_ids,
+                                }
+                            ],
+                        }
+                    verify = await engine.verify_task(run_id, task_id)
+            except ValueError as exc:
+                if await _is_aborted(run_id):
+                    await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
+                    return {
+                        "status": "aborted",
+                        "task_results": [
+                            {
+                                "task_id": task_id,
+                                "status": "aborted",
+                                "attempts": attempt,
+                                "error": str(exc),
+                                "thread_ids": thread_ids,
+                            }
+                        ],
+                    }
+                await _mark_task_failed(
                     run_id,
                     task_id,
-                    timeout_seconds=timeout,
-                    poll_interval=poll_interval,
+                    reason=f"Verification error: {exc}",
+                    event_type="orchestrator_verification_error",
+                    extra={"thread_id": thread_id, "attempt": attempt},
                 )
-                if not ready_now:
-                    break
-                verify = await engine.verify_task(run_id, task_id)
+                return {
+                    "failed_task_ids": [task_id],
+                    "task_results": [
+                        {
+                            "task_id": task_id,
+                            "status": "failed",
+                            "attempts": attempt,
+                            "error": str(exc),
+                            "thread_ids": thread_ids,
+                        }
+                    ],
+                }
 
             if verify.get("passed"):
                 break
@@ -1313,8 +1401,27 @@ def build_sprint_graph(
                                     max_recorded = int(verify.get("max_retries") or max_retries)
                         elif hint:
                             arbiter_hint = hint
-                except (T3ThreadCancelled, T3ThreadTimeout):
-                    raise
+                except T3ThreadCancelled as exc:
+                    await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
+                    return {
+                        "status": "aborted",
+                        "task_results": [
+                            {
+                                "task_id": task_id,
+                                "status": "aborted",
+                                "attempts": attempt,
+                                "error": str(exc),
+                                "thread_ids": thread_ids,
+                            }
+                        ],
+                    }
+                except T3ThreadTimeout as exc:
+                    await _event(
+                        run_id,
+                        "orchestrator_arbiter_timeout",
+                        {"error": str(exc)[:400]},
+                        task_id=task_id,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     await _event(
                         run_id,
@@ -1396,13 +1503,36 @@ def build_sprint_graph(
                     head = subprocess.run(
                         ["git", "rev-parse", "HEAD"],
                         cwd=str(wt_dir),
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         check=False,
                     )
                     return (head.stdout or "").strip()
 
                 pre_cleanup_sha = await asyncio.to_thread(_snapshot_green)
+                current_best_sha = pre_cleanup_sha
+
+                def _revert_to(sha: str) -> None:
+                    if not sha:
+                        return
+                    subprocess.run(
+                        ["git", "reset", "--hard", sha],
+                        cwd=str(wt_dir),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        check=False,
+                    )
+                    subprocess.run(
+                        ["git", "clean", "-fd"],
+                        cwd=str(wt_dir),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        check=False,
+                    )
+
                 try:
                     reviewer_prompt = build_slop_reviewer_prompt(
                         run_id=run_id,
@@ -1463,26 +1593,11 @@ def build_sprint_graph(
                             if worktree_path and Path(worktree_path).exists()
                             else repo_path
                         )
-                        current_best_sha = pre_cleanup_sha
                         current_best_slop = before_slop
                         initial_slop = before_slop
                         active_feedback = reviewer_feedback
                         any_accepted = False
                         last_reason = ""
-
-                        def _revert_to(sha: str) -> None:
-                            subprocess.run(
-                                ["git", "reset", "--hard", sha],
-                                cwd=str(wt_dir),
-                                capture_output=True,
-                                check=False,
-                            )
-                            subprocess.run(
-                                ["git", "clean", "-fd"],
-                                cwd=str(wt_dir),
-                                capture_output=True,
-                                check=False,
-                            )
 
                         for slop_attempt in range(1, 3):
                             if await _is_aborted(run_id):
@@ -1540,7 +1655,7 @@ def build_sprint_graph(
                                         run_id=run_id,
                                         repo_path=repo_path,
                                         profile=latest_run.profile,
-                                        base_ref=latest_run.base_commit,
+                                        base_ref=latest_run.integration_branch,
                                         task=latest_task,
                                         worktree_path=wt_dir,
                                         config=cfg,
@@ -1627,9 +1742,31 @@ def build_sprint_graph(
                                 },
                                 task_id=task_id,
                             )
-                except (T3ThreadCancelled, T3ThreadTimeout):
-                    raise
+                except T3ThreadCancelled as exc:
+                    await asyncio.to_thread(_revert_to, current_best_sha)
+                    await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
+                    return {
+                        "status": "aborted",
+                        "task_results": [
+                            {
+                                "task_id": task_id,
+                                "status": "aborted",
+                                "attempts": attempt,
+                                "error": str(exc),
+                                "thread_ids": thread_ids,
+                            }
+                        ],
+                    }
+                except T3ThreadTimeout as exc:
+                    await asyncio.to_thread(_revert_to, current_best_sha)
+                    await _event(
+                        run_id,
+                        "orchestrator_slop_review_timeout",
+                        {"error": str(exc)[:400]},
+                        task_id=task_id,
+                    )
                 except Exception as exc:  # noqa: BLE001
+                    await asyncio.to_thread(_revert_to, current_best_sha)
                     await _event(
                         run_id,
                         "orchestrator_slop_review_failed",
@@ -1652,11 +1789,26 @@ def build_sprint_graph(
                     run_integration_check=not other_unmerged,
                 )
         except Exception as exc:  # noqa: BLE001
-            await _event(
+            if await _is_aborted(run_id):
+                await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
+                return {
+                    "status": "aborted",
+                    "task_results": [
+                        {
+                            "task_id": task_id,
+                            "status": "aborted",
+                            "attempts": attempt,
+                            "error": str(exc),
+                            "thread_ids": thread_ids,
+                        }
+                    ],
+                }
+            await _mark_task_failed(
                 run_id,
-                "orchestrator_merge_failed",
-                {"thread_ids": thread_ids, "error": str(exc)[:800]},
-                task_id=task_id,
+                task_id,
+                reason=f"Merge failed: {exc}",
+                event_type="orchestrator_merge_failed",
+                extra={"thread_ids": thread_ids, "error": str(exc)[:800]},
             )
             await _set_worker(run_id, task_id, status="merge_failed", thread_ids=thread_ids)
             return {
@@ -1868,7 +2020,7 @@ def build_sprint_graph(
         report_file = run_dir(Path(run.repo_path), run_id) / "report.md"
         status = run.status.value
         if run.status == RunStatus.COMPLETED:
-            await _set_metric(run_id, "orchestrator_status", "completed")
+            await _set_metric(run_id, "orchestrator_state", "completed")
             await _event(
                 run_id,
                 "orchestrator_completed",
@@ -1906,7 +2058,7 @@ def build_sprint_graph(
             status = RunStatus.ABORTED.value
         tasks = await store.list_tasks(run_id)
         error_text = str(state.get("error") or "")
-        await _set_metric(run_id, "orchestrator_status", status)
+        await _set_metric(run_id, "orchestrator_state", status)
         await _event(
             run_id,
             "orchestrator_failed",

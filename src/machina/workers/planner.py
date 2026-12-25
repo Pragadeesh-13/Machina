@@ -45,7 +45,11 @@ def parse_t3_thread_id(raw_stdout: str) -> str:
             return None
         if isinstance(parsed, dict):
             thread_obj = parsed.get("thread")
-            nested_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
+            nested_id = (
+                (thread_obj.get("threadId") or thread_obj.get("id"))
+                if isinstance(thread_obj, dict)
+                else None
+            )
             value = parsed.get("threadId") or parsed.get("id") or nested_id
             if value:
                 return str(value)
@@ -135,6 +139,7 @@ def dispatch_t3_prompt(
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=timeout,
             )
@@ -149,6 +154,7 @@ def dispatch_t3_prompt(
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=timeout,
             )
@@ -167,6 +173,7 @@ def dispatch_t3_prompt(
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=timeout,
     )

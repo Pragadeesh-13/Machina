@@ -1188,6 +1188,10 @@ class MachinaTUI(App[None]):
         self._visible_model_options: list[tuple[T3ProviderOption, T3ModelOption]] = []
         self._orchestrator_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pr_details_cache: dict[str, tuple[float, dict[str, Any] | None, str]] = {}
+        self._pr_fetch_inflight: set[str] = set()
+        self._diff_cache: dict[str, tuple[float, str, str]] = {}
+        self._diff_fetch_inflight: set[str] = set()
+        self._intervals_started: bool = False
         self._refresh_lock = asyncio.Lock()
         self._store_lock = asyncio.Lock()
         self._revealed_turns: dict[str, int] = {}
@@ -1518,8 +1522,17 @@ class MachinaTUI(App[None]):
             self.query_one("#setup-gate").display = False
             self.query_one("#main").display = True
             self.query_one("#sidebar").display = True
+        self._ensure_intervals_started()
         self._focus_prompt()
         await self._refresh_state(force=True)
+
+    def _ensure_intervals_started(self) -> None:
+        if self._intervals_started:
+            return
+        self._intervals_started = True
+        self.set_interval(1.0, self._poll_live)
+        self.set_interval(0.30, self._tick_shimmer)
+        self.set_interval(0.55, self._advance_turn_reveal)
 
     async def _run_auto_setup_tasks(self) -> None:
         """Automatically start PostgreSQL and build the sandbox Docker image."""
@@ -1606,11 +1619,14 @@ class MachinaTUI(App[None]):
             ensure_repo_config(self.repo_path)
         if self._injected_t3_catalog is not None:
             self._t3_catalog = list(self._injected_t3_catalog)
-        else:
+        elif self._injected_store is not None:
             try:
                 self._t3_catalog = load_t3_catalog()
             except Exception:  # noqa: BLE001
                 self._t3_catalog = []
+        else:
+            # Defer network/CLI catalog probe to `_bootstrap_on_mount` so frame 1 paints instantly.
+            self._t3_catalog = []
         self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
         self._load_thinking_spec()
         self._t3_thought_level = self._resolve_initial_t3_thought_level()
@@ -1632,12 +1648,11 @@ class MachinaTUI(App[None]):
             if not (checks and all(c.ok for c in checks)):
                 self._enter_setup_gate(checks)
                 return
+            self._ensure_intervals_started()
         elif self._injected_store is None:
             # Render the initial frame immediately (no black screen), then run
             # startup probes / Setup Gate / Postgres bootstrap asynchronously.
-            self.set_interval(1.0, self._poll_live)
-            self.set_interval(0.30, self._tick_shimmer)
-            self.set_interval(0.55, self._advance_turn_reveal)
+            self._ensure_intervals_started()
             self.run_worker(self._bootstrap_on_mount(), exclusive=False)
         else:
             await self._refresh_state()
@@ -1653,12 +1668,26 @@ class MachinaTUI(App[None]):
         """Non-blocking startup probe so the first TUI frame paints immediately."""
         from machina.setup import probe_setup_checks
 
+        if self._injected_t3_catalog is None and not self._t3_catalog:
+            with contextlib.suppress(Exception):
+                loaded = await asyncio.to_thread(load_t3_catalog)
+                if self.is_mounted:
+                    self._t3_catalog = list(loaded)
+                    self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
+                    self._load_thinking_spec()
+                    self._t3_thought_level = self._resolve_initial_t3_thought_level()
+                    self._sync_model_widgets()
+                    self._sync_thought_widgets()
+                    self._update_sidebar(force=True)
+
         checks = await asyncio.to_thread(probe_setup_checks)
+        if not self.is_mounted:
+            return
         if not (checks and all(c.ok for c in checks)):
             self._enter_setup_gate(checks)
             return
         await self._refresh_state()
-        if not self.pg_online:
+        if not self.pg_online and self.is_mounted:
             await self._start_postgres(auto=True)
 
     def _reassert_t3_terminal_mouse_mode(self) -> None:
@@ -1677,8 +1706,19 @@ class MachinaTUI(App[None]):
             )
 
     async def on_unmount(self) -> None:
+        tasks = [
+            task
+            for task in list(self._orchestrator_tasks.values())
+            if not task.done()
+        ]
         for rid in list(self._orchestrator_tasks):
             self._cancel_orchestrator_task(rid)
+        if tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=3.0,
+                )
         with contextlib.suppress(Exception):
             self._driver.write("\x1b[?25h\x1b[0 q")
         await self._close_managed_store()
@@ -2420,6 +2460,8 @@ class MachinaTUI(App[None]):
             self.query_one("#tab-row").set_class(main_width < 84, "-narrow")
 
     def on_resize(self, event: events.Resize) -> None:
+        if not self.is_mounted:
+            return
         self._reassert_t3_terminal_mouse_mode()
         self._update_responsive_logo(total_width=event.size.width)
         self._update_sidebar()
@@ -2459,6 +2501,8 @@ class MachinaTUI(App[None]):
             prompt._pause_blink(visible=True)
 
     async def _poll_live(self) -> None:
+        if self._setup_gate_active or not self.is_mounted:
+            return
         await self._refresh_state()
 
     def _visible_turns_for(self, active: RunRecord) -> int:
@@ -2573,7 +2617,7 @@ class MachinaTUI(App[None]):
             pr_activity = self._activity_indicator(active) if active is not None else None
             pr_tab.set_class(has_pr_url and pr_activity is None, "-pr-ready")
             if pr_activity is not None:
-                palette = "amber" if "Recording" in pr_activity[0] else "purple"
+                palette = "amber" if pr_activity[1] == "#fbbf24" else "purple"
                 pr_tab.update(
                     self._shimmer_text("PR", self._shimmer_frame, dots=False, palette=palette)
                 )
@@ -3073,6 +3117,16 @@ class MachinaTUI(App[None]):
 
     async def on_event(self, event: events.Event) -> None:
         """Handle slash-menu navigation, Esc cancel, and auto-focus `#prompt-input`."""
+        if not self.is_mounted:
+            await super().on_event(event)
+            return
+        if self._setup_gate_active:
+            if isinstance(event, events.Key) and event.key not in ("ctrl+c", "ctrl+q"):
+                event.stop()
+                event.prevent_default()
+                return
+            await super().on_event(event)
+            return
         if isinstance(event, events.Key) and not event.is_forwarded:
             if self._slash_matches:
                 if event.key == "down":
@@ -3092,41 +3146,31 @@ class MachinaTUI(App[None]):
                     event.stop()
                     event.prevent_default()
                     return
-            elif event.key == "escape" and self.query_one("#provider-picker-box", Vertical).display:
-                self.query_one("#provider-picker-box", Vertical).display = False
-                event.stop()
-                event.prevent_default()
-                return
-            elif event.key == "escape" and self.query_one("#model-picker-box", Vertical).display:
-                self.query_one("#model-picker-box", Vertical).display = False
-                event.stop()
-                event.prevent_default()
-                return
-            elif event.key == "escape" and self.query_one("#thought-picker-box", Vertical).display:
-                self.query_one("#thought-picker-box", Vertical).display = False
-                event.stop()
-                event.prevent_default()
-                return
-            elif event.key == "escape" and self.query_one("#threads-picker-box", Vertical).display:
-                self.query_one("#threads-picker-box", Vertical).display = False
-                event.stop()
-                event.prevent_default()
-                return
-            elif event.key == "escape" and self.query_one("#actions-menu-box", Vertical).display:
-                self.query_one("#actions-menu-box", Vertical).display = False
-                event.stop()
-                event.prevent_default()
-                return
-            elif event.key == "escape" and self._pending_handoff is not None:
-                self._hide_handoff()
-                event.stop()
-                event.prevent_default()
-                return
-            elif event.key == "escape" and self._selected_profile is not None:
-                self._set_guided_profile(None)
-                event.stop()
-                event.prevent_default()
-                return
+            elif event.key == "escape":
+                for picker_id in (
+                    "#provider-picker-box",
+                    "#model-picker-box",
+                    "#thought-picker-box",
+                    "#threads-picker-box",
+                    "#actions-menu-box",
+                ):
+                    with contextlib.suppress(Exception):
+                        picker = self.query_one(picker_id, Vertical)
+                        if picker.display:
+                            picker.display = False
+                            event.stop()
+                            event.prevent_default()
+                            return
+                if self._pending_handoff is not None:
+                    self._hide_handoff()
+                    event.stop()
+                    event.prevent_default()
+                    return
+                if self._selected_profile is not None:
+                    self._set_guided_profile(None)
+                    event.stop()
+                    event.prevent_default()
+                    return
             if self.focused is None and event.is_printable and event.character:
                 self._focus_prompt()
         await super().on_event(event)
@@ -3163,7 +3207,8 @@ class MachinaTUI(App[None]):
     @staticmethod
     def _is_recording_video(run: RunRecord) -> bool:
         """Return True while the run's PR demo video is being recorded."""
-        return MachinaTUI._activity_indicator(run) == ("Recording PR video…", "#fbbf24")
+        ind = MachinaTUI._activity_indicator(run)
+        return ind is not None and ind[1] == "#fbbf24"
 
     @staticmethod
     def _activity_indicator(run: RunRecord) -> tuple[str, str] | None:
@@ -3178,16 +3223,17 @@ class MachinaTUI(App[None]):
             if isinstance(workers, dict)
             else ""
         )
+        pr_vid_active = bool(pr_vid_worker and not pr_vid_worker.startswith("✓"))
         demo_msg = str(
-            pr_vid_worker
+            (pr_vid_worker if pr_vid_active else "")
             or metrics.get("demo_status")
             or (status_msg if "recording" in status_msg.lower() else "")
         ).strip()
         combined_demo = demo_msg.lower()
-        if metrics.get("demo_recording") or pr_vid_worker or (
+        if metrics.get("demo_recording") or pr_vid_active or (
             "recording" in combined_demo and "video" in combined_demo
         ):
-            label = demo_msg if demo_msg and not demo_msg.startswith("✓") else "Recording PR video…"
+            label = demo_msg or "Recording PR video…"
             return (label, "#fbbf24")
         pr_msg = str(
             metrics.get("pr_status") or (status_msg if "creating pr" in status_msg.lower() else "")
@@ -3450,8 +3496,8 @@ class MachinaTUI(App[None]):
                 activity_indicator = self._activity_indicator(r)
                 narrow_sb = sb_width < 34
                 if activity_indicator is not None:
-                    act_label, act_color = activity_indicator
-                    short_act = "video" if "Recording" in act_label else "PR"
+                    _act_label, act_color = activity_indicator
+                    short_act = "video" if act_color == "#fbbf24" else "PR"
                     txt.append(" · ", style="#52525b")
                     txt.append(f"● {short_act}", style=f"bold {act_color}")
                 elif r.status != RunStatus.COMPLETED and not (is_fast and narrow_sb):
@@ -3614,15 +3660,18 @@ class MachinaTUI(App[None]):
         self.action_set_tab(self._TAB_ORDER[(idx + step) % len(self._TAB_ORDER)])
 
     def action_toggle_sidebar(self) -> None:
+        if self._setup_gate_active or not self.is_mounted:
+            return
         sb = self.query_one("#sidebar")
         sb.display = not sb.display
         self._sync_sidebar_toggle_btn()
         self._update_responsive_logo()
 
-    async def _with_store(self, fn: Any) -> Any:
+    async def _with_store(self, fn: Any, *, retry: bool = True) -> Any:
         if self._injected_store is not None:
             return await fn(self._injected_store)
-        for attempt in range(2):
+        attempts = 2 if retry else 1
+        for attempt in range(attempts):
             async with self._store_lock:
                 if self._managed_store is None:
                     managed = MachinaStore()
@@ -3637,11 +3686,16 @@ class MachinaTUI(App[None]):
             try:
                 return await fn(store)
             except Exception as exc:
-                async with self._store_lock:
-                    if self._managed_store is store:
-                        await self._close_managed_store()
-                if attempt == 0 and "is closed" in str(exc).lower():
-                    continue
+                low_err = str(exc).lower()
+                is_pool_err = isinstance(exc, psycopg.Error) or any(
+                    tok in low_err for tok in ("is closed", "pool", "connection")
+                )
+                if is_pool_err:
+                    async with self._store_lock:
+                        if self._managed_store is store:
+                            await self._close_managed_store()
+                    if retry and attempt == 0 and "is closed" in low_err:
+                        continue
                 raise
         raise RuntimeError("PostgreSQL connection pool unavailable")
 
@@ -4069,9 +4123,16 @@ class MachinaTUI(App[None]):
             )
             for ev in self.active_events
         )
+        easing_complete = (
+            active.status == RunStatus.COMPLETED
+            and self._display_pct.get(active.id, 100.0) < 100.0
+        )
         shimmer_key = (
             self._shimmer_frame
-            if self.active_tab == "overview" and not self._is_completed_run(active)
+            if (
+                (self.active_tab == "overview" and (not self._is_completed_run(active) or easing_complete))
+                or (self.active_tab in ("stories", "gates") and not self._is_completed_run(active))
+            )
             else None
         )
         return (
@@ -4087,6 +4148,8 @@ class MachinaTUI(App[None]):
 
     def _render_live_board(self, *, force: bool = False) -> None:
         """Render the active inspection tab (`overview`, `stories`, `gates`, `events`, `report`)."""
+        if not self.is_mounted:
+            return
         render_key = self._board_render_key()
         if not force and render_key == self._last_board_key:
             return
@@ -4485,12 +4548,31 @@ class MachinaTUI(App[None]):
         self._show(Text("✦ Creating Pull Request via gh…", style="bold #c4b5fd"))
 
         def _run_gh() -> subprocess.CompletedProcess[str]:
+            branch = (run.integration_branch or "").strip()
+            cmd = ["gh", "pr", "create", "--title", title, "--body", body]
+            if branch and branch not in ("pending", "fast"):
+                with contextlib.suppress(Exception):
+                    base_branch = load_config(Path(repo)).defaults.base_branch
+                    subprocess.run(
+                        ["git", "push", "-u", "origin", branch],
+                        cwd=repo,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                        timeout=45,
+                    )
+                    cmd.extend(["--head", branch, "--base", base_branch])
             return subprocess.run(
-                ["gh", "pr", "create", "--title", title, "--body", body],
+                cmd,
                 cwd=repo,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=30,
             )
@@ -4537,6 +4619,8 @@ class MachinaTUI(App[None]):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=45,
             )
@@ -4547,6 +4631,7 @@ class MachinaTUI(App[None]):
                 detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
                 self._show(Text(f"✗ Merge PR failed: {detail}", style="#f38ba8"))
                 return
+            self._pr_details_cache.pop(run.pr_url or "", None)
             metrics = dict(run.baseline_metrics or {})
             metrics["pr_merged"] = True
             metrics["status_message"] = "PR merged"
@@ -4630,7 +4715,8 @@ class MachinaTUI(App[None]):
         if active.status == RunStatus.AWAITING_APPROVAL and self.active_tab != "pr":
             new_ctx = ("approval", active.id)
         elif is_pr_tab:
-            new_ctx = ("pr", active.id)
+            can_merge_flag = "1" if (active.status == RunStatus.COMPLETED and not pr_merged) else "0"
+            new_ctx = ("pr", f"{active.id}:{can_merge_flag}")
         elif is_ongoing and self._is_fast_run(active):
             new_ctx = ("fast_ongoing", active.id)
         elif escalated is not None:
@@ -5119,44 +5205,74 @@ class MachinaTUI(App[None]):
         if not repo.exists():
             return Group(hdr, Rule(style="#3f3f46"), Text("Repository path not found.", style="#71717a"))
 
-        def _git(*args: str) -> str:
-            try:
-                res = subprocess.run(
-                    ["git", *args],
-                    cwd=str(repo),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=5,
-                )
-                return res.stdout if res.returncode == 0 else ""
-            except (OSError, subprocess.SubprocessError):
-                return ""
+        def _compute_diff_sync() -> tuple[str, str]:
+            def _git(*args: str) -> str:
+                try:
+                    res = subprocess.run(
+                        ["git", *args],
+                        cwd=str(repo),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                        timeout=5,
+                    )
+                    return res.stdout if res.returncode == 0 else ""
+                except (OSError, subprocess.SubprocessError):
+                    return ""
 
-        diff_range = ""
-        branch = (active.integration_branch or "").strip()
-        base = (active.base_commit or "").strip()
-        if (
-            branch
-            and branch not in ("fast", "pending")
-            and base
-            and base != "pending"
-            and _git("rev-parse", "--verify", branch).strip()
-        ):
-            diff_range = f"{base}..{branch}"
+            diff_range = ""
+            branch = (active.integration_branch or "").strip()
+            base = (active.base_commit or "").strip()
+            if (
+                branch
+                and branch not in ("fast", "pending")
+                and base
+                and base != "pending"
+                and _git("rev-parse", "--verify", branch).strip()
+            ):
+                diff_range = f"{base}..{branch}"
 
-        if diff_range:
-            patch_out = _git("diff", diff_range)
-            scope_lbl = f"range {diff_range[:18]}"
+            if diff_range:
+                return _git("diff", diff_range), f"range {diff_range[:18]}"
+            out = _git("diff", "HEAD")
+            lbl = "working tree vs HEAD"
+            if not out.strip() and base and base != "pending":
+                out = _git("diff", f"{base}..HEAD")
+                lbl = f"{base[:7]}..HEAD"
+            return out, lbl
+
+        diff_key = f"{active.id}:{active.integration_branch}:{active.base_commit}"
+        now_diff = time.monotonic()
+        cached_diff = self._diff_cache.get(diff_key)
+        if self._injected_store is not None:
+            patch_out, scope_lbl = _compute_diff_sync()
+        elif cached_diff is not None and now_diff - cached_diff[0] <= 5.0:
+            _, patch_out, scope_lbl = cached_diff
         else:
-            patch_out = _git("diff", "HEAD")
-            scope_lbl = "working tree vs HEAD"
-            if not patch_out.strip() and base and base != "pending":
-                patch_out = _git("diff", f"{base}..HEAD")
-                scope_lbl = f"{base[:7]}..HEAD"
+            if diff_key not in self._diff_fetch_inflight:
+                self._diff_fetch_inflight.add(diff_key)
+
+                async def _load_diff_async(k: str = diff_key) -> None:
+                    try:
+                        p_out, s_lbl = await asyncio.to_thread(_compute_diff_sync)
+                        self._diff_cache[k] = (time.monotonic(), p_out, s_lbl)
+                    finally:
+                        self._diff_fetch_inflight.discard(k)
+                        if self.is_mounted and self.active_tab == "diff":
+                            self._render_live_board(force=True)
+
+                self.run_worker(_load_diff_async(), exclusive=False)
+            if cached_diff is not None:
+                _, patch_out, scope_lbl = cached_diff
+            else:
+                return Group(
+                    hdr,
+                    Rule(style="#3f3f46"),
+                    Padding(Text("Loading git diff…", style="#71717a"), (1, 0, 0, 2)),
+                )
 
         blocks: list[RenderableType] = [
             hdr,
@@ -7740,11 +7856,35 @@ class MachinaTUI(App[None]):
 
         now = time.monotonic()
         cached = self._pr_details_cache.get(pr_url)
-        if cached is None or now - cached[0] > 20.0:
-            data, err = _fetch_github_pr_details(pr_url)
-            self._pr_details_cache[pr_url] = (now, data, err)
-        else:
+        if self._injected_store is not None:
+            if cached is None or now - cached[0] > 20.0:
+                data, err = _fetch_github_pr_details(pr_url)
+                self._pr_details_cache[pr_url] = (now, data, err)
+            else:
+                _, data, err = cached
+        elif cached is not None and now - cached[0] <= 20.0:
             _, data, err = cached
+        else:
+            if pr_url not in self._pr_fetch_inflight:
+                self._pr_fetch_inflight.add(pr_url)
+
+                async def _load_pr_async(u: str = pr_url) -> None:
+                    try:
+                        d_res, e_res = await asyncio.to_thread(_fetch_github_pr_details, u)
+                        self._pr_details_cache[u] = (time.monotonic(), d_res, e_res)
+                    finally:
+                        self._pr_fetch_inflight.discard(u)
+                        if self.is_mounted and self.active_tab == "pr":
+                            self._render_live_board(force=True)
+
+                self.run_worker(_load_pr_async(), exclusive=False)
+            if cached is not None:
+                _, data, err = cached
+            else:
+                blocks.append(
+                    Padding(Text("  Loading PR details…", style="#71717a"), (1, 0, 0, 0))
+                )
+                return Group(*blocks)
 
         if data is None:
             blocks.append(
@@ -7999,14 +8139,19 @@ class MachinaTUI(App[None]):
             self.active_events = []
             self._last_detail_key = None
 
+        if not self.is_mounted:
+            return
         self._update_sidebar(force=force)
         self._render_live_board(force=force)
 
     def _show(self, content: Text | str, *, ttl: float | None = None) -> None:
+        if not self.is_mounted:
+            return
         self._show_gen += 1
         gen = self._show_gen
-        self.query_one("#command-log", Static).update(content)
-        self.query_one("#stream", VerticalScroll).scroll_end(animate=False)
+        with contextlib.suppress(Exception):
+            self.query_one("#command-log", Static).update(content)
+            self.query_one("#stream", VerticalScroll).scroll_end(animate=False)
         if ttl is not None and ttl > 0:
             def _auto_clear() -> None:
                 if self._show_gen == gen and self.is_mounted:
@@ -8118,17 +8263,33 @@ class MachinaTUI(App[None]):
         profile, intent, prompt_text = self._pending_handoff
 
         if widget_id == "ho-copy":
-            pbcopy = shutil.which("pbcopy")
-            if pbcopy:
-                await asyncio.to_thread(
+            copied = False
+            with contextlib.suppress(Exception):
+                self.copy_to_clipboard(prompt_text)
+                copied = True
+            clip_cmd: list[str] | None = None
+            if shutil.which("pbcopy"):
+                clip_cmd = [shutil.which("pbcopy") or "pbcopy"]
+            elif shutil.which("clip"):
+                clip_cmd = [shutil.which("clip") or "clip"]
+            elif shutil.which("wl-copy"):
+                clip_cmd = [shutil.which("wl-copy") or "wl-copy"]
+            elif shutil.which("xclip"):
+                clip_cmd = [shutil.which("xclip") or "xclip", "-selection", "clipboard"]
+            if clip_cmd is not None:
+                res_clip = await asyncio.to_thread(
                     subprocess.run,
-                    [pbcopy],
+                    clip_cmd,
                     input=prompt_text.encode("utf-8"),
+                    capture_output=True,
                     check=False,
                 )
+                if res_clip.returncode == 0:
+                    copied = True
+            if copied:
                 self._show(Text("✓ Copied ready prompt to clipboard.", style="#a6e3a1"))
             else:
-                self._show(Text("pbcopy not available — copy the prompt above.", style="#f38ba8"))
+                self._show(Text("Clipboard tool not available — copy the prompt above.", style="#f38ba8"))
             return
 
         if widget_id == "ho-send-t3":
@@ -8642,7 +8803,7 @@ class MachinaTUI(App[None]):
                         event_callback=_on_event,
                     )
 
-                res = await self._with_store(_exec)
+                res = await self._with_store(_exec, retry=False)
                 with contextlib.suppress(Exception):
                     await self._refresh_state(force=True)
                 return res
@@ -8730,7 +8891,7 @@ class MachinaTUI(App[None]):
                         event_callback=_on_event,
                     )
 
-                res = await self._with_store(_exec)
+                res = await self._with_store(_exec, retry=False)
                 self._planning_in_progress = False
                 self._plan_started_at = None
                 self._update_agent_thread_status()
@@ -8858,7 +9019,13 @@ class MachinaTUI(App[None]):
         """Require user feedback on Reject and route proposed changes back to the Planner."""
         try:
             prompt = self.query_one("#prompt-input", Input)
-            feedback = prompt.value.strip()
+            raw_val = prompt.value
+            expanded = (
+                prompt.expand_pasted(raw_val)
+                if isinstance(prompt, _PromptInput)
+                else raw_val
+            )
+            feedback = expanded.strip()
         except Exception:  # noqa: BLE001
             prompt = None
             feedback = ""
@@ -8878,7 +9045,10 @@ class MachinaTUI(App[None]):
             return
 
         if prompt is not None:
+            if isinstance(prompt, _PromptInput):
+                prompt.clear_pasted()
             prompt.value = ""
+            self._sync_prompt_preview()
         await self._submit_plan_revision(active, feedback)
 
     async def _resume_escalation_via_langgraph(
@@ -9165,6 +9335,7 @@ class MachinaTUI(App[None]):
 
             res = await self._with_store(_submit)
             new_run_id = str(res["run_id"])
+            self._new_run_page = False
             self.active_run_id = new_run_id
             self.active_tab = "overview"
             await self._refresh_state()
@@ -9186,7 +9357,7 @@ class MachinaTUI(App[None]):
             self._planning_in_progress = False
             self._plan_started_at = None
             self._update_agent_thread_status()
-            self.query_one("#guided-bar", Horizontal).display = True
+            self._sync_guided_bar()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id in ("ho-provider", "ho-model", "ho-thread"):

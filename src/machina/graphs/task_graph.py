@@ -157,13 +157,15 @@ def build_task_graph(
     async def human_escalation_node(state: TaskGraphState) -> TaskGraphState:
         run_id = state["run_id"]
         task_id = state["task_id"]
-        await store.update_task(run_id, task_id, status=TaskStatus.ESCALATED)
-        await store.append_event(
-            run_id,
-            "task_escalated",
-            {"attempts": state.get("attempts", 0), "trace": state.get("sanitized_trace", "")},
-            task_id=task_id,
-        )
+        existing_task = await store.get_task(run_id, task_id)
+        if existing_task is None or existing_task.status != TaskStatus.ESCALATED:
+            await store.update_task(run_id, task_id, status=TaskStatus.ESCALATED)
+            await store.append_event(
+                run_id,
+                "task_escalated",
+                {"attempts": state.get("attempts", 0), "trace": state.get("sanitized_trace", "")},
+                task_id=task_id,
+            )
         decision = interrupt(
             {
                 "type": "human_escalation",

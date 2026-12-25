@@ -24,6 +24,7 @@ fi
 # 3. Install Machina globally in an isolated tool environment on PATH
 printf "Installing Machina...\n"
 uv tool install --force --python ">=3.11" --from "git+https://github.com/Pragadeesh-13/Machina.git" machina
+uv tool update-shell >/dev/null 2>&1 || true
 
 printf "\n✓ Machina installed!\n"
 printf "  Run 'machina' inside any Git repository to start.\n\n"

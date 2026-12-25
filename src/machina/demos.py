@@ -278,11 +278,15 @@ def _record_via_playwright(
             if not recordings:
                 return None, "Playwright produced no video file."
             src_video = recordings[0]
-            if shutil.which("ffmpeg") and out_path.suffix.lower() == ".mp4":
+            ffmpeg_bin = _find_tool("ffmpeg")
+            if ffmpeg_bin and out_path.suffix.lower() == ".mp4":
                 ff = subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(src_video), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)],
+                    [ffmpeg_bin, "-y", "-i", str(src_video), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 if ff.returncode == 0 and out_path.exists():
@@ -370,7 +374,7 @@ def _record_via_exec_thread(
     dispatch_fn: Any = None,
 ) -> tuple[Path | None, str]:
     """Ask the existing executor thread to actually use the feature and record the PR video."""
-    if dispatch_fn is None and shutil.which("ffmpeg") is None:
+    if dispatch_fn is None and _find_tool("ffmpeg") is None:
         return None, "PR video skipped: ffmpeg is not installed on PATH."
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.unlink(missing_ok=True)
@@ -402,11 +406,29 @@ def _record_via_exec_thread(
     thread_id = str(getattr(result, "thread_id", "") or exec_thread_id)
     deadline = time.monotonic() + max(1, demo_cfg.timeout_seconds)
     last_thread_check = 0.0
+    last_seen_size = -1
+    stable_ticks = 0
     while time.monotonic() < deadline:
-        if out_path.exists() and out_path.stat().st_size > 0:
-            return out_path, ""
-        # If using the real T3 dispatcher and the thread already finished its turn
-        # without producing the video file, exit early instead of waiting 300s.
+        if out_path.exists():
+            try:
+                cur_size = out_path.stat().st_size
+            except OSError:
+                cur_size = 0
+            if cur_size > 0:
+                if dispatch_fn is not None:
+                    # Synthetic/unit-test dispatchers write the file synchronously.
+                    return out_path, ""
+                if cur_size == last_seen_size:
+                    stable_ticks += 1
+                else:
+                    last_seen_size = cur_size
+                    stable_ticks = 0
+                # Wait for 2s of stable file size (or thread completion below) so we
+                # never grab a half-encoded MP4 while ffmpeg is still writing.
+                if stable_ticks >= 4:
+                    return out_path, ""
+        # If using the real T3 dispatcher and the thread already finished its turn,
+        # return immediately (with the file if present, or early-exit without waiting 300s).
         now = time.monotonic()
         if dispatch_fn is None and thread_id and (now - last_thread_check) >= 4.0:
             last_thread_check = now
@@ -522,7 +544,7 @@ def _trim_leading_blank(video_path: Path) -> Path:
     """Trim leading blank/uniform frames so PR demo videos start on visible content."""
     if video_path.suffix.lower() not in {".mp4", ".webm", ".mov", ".m4v", ".mkv"}:
         return video_path
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _find_tool("ffmpeg")
     if not ffmpeg or not video_path.exists() or not _looks_like_video_file(video_path):
         return video_path
 
@@ -587,14 +609,17 @@ def _parse_github_repo(repo_path: Path) -> str | None:
     proc = subprocess.run(
         ["git", "remote", "get-url", "origin"],
         cwd=repo_path,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
         return None
     url = proc.stdout.strip()
-    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+    match = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
     return match.group(1) if match else None
 
 

@@ -53,56 +53,29 @@ Real Machina TUI footage from `run-b5173651` (`slugify_title` feature, 2026-12-2
 
 ## Benchmarks: Without Machina vs With Machina
 
-All charts and tables below come from fresh **2026-12-25** runs on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) using **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`gemini-helium`, `thought_level=medium`) with Docker-only verification gates (`ruff check --ignore EXE002 .`, `pytest -q`, `pytest /holdouts`).
+Fresh **2026-12-25** runs on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) · **Hydrogen Only** (`antigravity_2`) · **Gemini Helium** (`medium`) · Docker-only gates:
 
 <details open>
-<summary><strong>Benchmark charts (2026-12-25 actual run percentages)</strong></summary>
+<summary><strong>Benchmark charts (actual run percentages)</strong></summary>
 
 ![Contract and holdout correctness](docs/evidence/graph-correctness.svg)
 ![Test coverage depth](docs/evidence/graph-test-depth.svg)
+![Test-to-production ratio](docs/evidence/graph-simplicity.svg)
 ![Unit test breadth](docs/evidence/graph-langgraph-test-depth.svg)
 ![Delivery and verification gates](docs/evidence/graph-modularity.svg)
 ![Orchestration speed (LangGraph vs LLM)](docs/evidence/graph-langgraph-speed.svg)
 
 </details>
 
-### 1. Full-Feature Run: Greeting Template Engine (`run-bench-clean-v3`)
+- **Contract & holdout correctness:** `0%` (`0/58`) → **`100%`** (`58/58` Docker `:ro` holdouts, `pass@1 = 100%`) on `run-bench-clean-v3` (**+100 pts**).
+- **Test-to-production ratio:** `51%` (`1.52×`) → **`99%`** (`2.98×`) on `run-bench-with-machina` (**+48 pts**), and `45%` (`0.89×`) → **`60%`** (`1.20×`) on `run-bench-clean-v3` (**+15 pts**).
+- **Unit test breadth:** `25%` (`8` tests / `10` funcs) → **`91%`** (`29` tests / `18` funcs, **3.6×**) with `34/34` Docker holdouts enforced.
+- **Production code conciseness:** `249` → **`184` prod lines** (**−26.1% LOC**) on `run-bench-clean-v3`, with **100%** modularity (zero existing-file bloat).
+- **Static code quality:** **100%** type annotations, **100%** docstrings, **0** strict Ruff issues (`E,F,W,I,B,UP,SIM,C90,PT`), avg McCabe CC `6.5`, max nesting `3` (template engine CC ≤ 6: `83%` vs `67%`).
+- **Delivery & verification gates:** `0%` (`0/4`) → **`100%`** (`4/4`: isolated worktrees, Docker `:ro` holdouts, clean merged commits, AC `report.md`).
+- **Deterministic LangGraph vs LLM-orchestrated:** **`129.3s` vs `322.2s`** (**−60% / 2.49× faster**, identical 92-line diff, `100%` clean failure escalation vs zombie `running` state).
 
-Identical 2-sentence feature prompt (named placeholders `{name}`, default values `{role|friend}`, safe HTML escaping, whitespace normalization, batch formatting, malformed-template validation) on the exact same base commit (`cf36d0e`):
-
-| Metric | Without Machina (raw T3 thread) | With Machina (LangGraph `run-bench-clean-v3`) | Delta |
-| :--- | :---: | :---: | :---: |
-| **Contract & hidden holdout pass rate** (58 Docker `:ro` cases) | **0%** (`0/58` — no contract, self-graded) | **100%** (`58/58`, `pass@1 = 100%`) | **+100 pts** |
-| **Test-to-production ratio** (2.0× scale) | **45%** (`0.89×`, 221 / 249 lines) | **60%** (`1.20×`, 221 / 184 lines) | **+15 pts** |
-| **Production code conciseness** | `249` prod lines (`2` modules) | **`184` prod lines** (`1` module) | **−26.1% LOC** |
-| **Code modularity** (new prod lines outside existing files) | **100%** | **100%** | Parity |
-| **Simple functions** (McCabe CC ≤ 6) | **83%** (`10/12`, avg CC `4.0`) | **67%** (`4/6`, avg CC `6.67`) | −16 pts |
-| **Delivery & verification gates** (worktree, Docker `:ro` holdouts, clean merge, AC report) | **0%** (`0/4`) | **100%** (`4/4`) | **+100 pts** |
-| **Lint (`ruff check --ignore EXE002 .`)** | Passed | Passed | Parity |
-
-### 2. Explicit-Contract Feature Run (`run-bench-with-machina`)
-
-Same explicit 2-module specification (`extract_initials` + `build_handle`) so both arms run against the exact same 34-case independent Docker `:ro` holdout suite:
-
-| Metric | Without Machina (raw T3 thread) | With Machina (LangGraph `run-bench-with-machina`) | Delta |
-| :--- | :---: | :---: | :---: |
-| **Independent hidden holdouts** (34 Docker `:ro` cases) | **100%** (`34/34`, post-hoc only) | **100%** (`34/34`, enforced gate, `pass@1`) | Enforced in Docker |
-| **Unit test breadth** (% of 32-case target) | **25%** (`8` unit tests) | **91%** (`29` unit tests) | **+66 pts (3.6×)** |
-| **Delivery & verification gates** | **0%** (`0/4`, untracked edits) | **100%** (`4/4`, 2 worktrees → merged + report) | **+100 pts** |
-| **Wall time** | 40.2s *(raw edit only)* | **124.4s** *(Plan → Tester ∥ 2 Exec → Docker DoD → merge)* | Full factory gates |
-
-### 3. Deterministic LangGraph vs LLM-Orchestrated (`run-cmp2-langgraph` vs `run-cmp2-llm`)
-
-Same 2-module task (`format_salutation` + `format_badge`), same provider/model (`gemini-helium`, `medium`), both 100% `pass@1` with identical 92-line diffs:
-
-| Metric | LLM-Orchestrated (`run-cmp2-llm`) | Deterministic LangGraph (`run-cmp2-langgraph`) | Delta |
-| :--- | :---: | :---: | :---: |
-| **End-to-end wall time** (% of baseline) | **100%** (`322.2s`) | **40%** (**`129.3s`**) | **−60% (2.49× faster)** |
-| **Plan phase** | `184.8s` | **`~74s`** | **−60%** |
-| **Exec + Tester + Verify + Merge** | `136.7s` | **`50.4s`** | **−63%** |
-| **Failure-path hygiene** (Round 1) | **0%** (zombie `running`/`in_progress` state) | **100%** (clean `escalated`/`failed` state) | **+100 pts** |
-
-Full raw numbers and methodology: [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
+Full raw data & methodology: [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
 
 ## Quick Start
 

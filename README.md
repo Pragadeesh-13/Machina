@@ -25,7 +25,7 @@ AI coding agents write code fast, but left unguided they routinely miss edge cas
 
 ## Demo — End-to-End Run
 
-Real terminal UI footage from a full feature run (**1 story, 9/9 acceptance criteria verified, 2 parallel tasks merged, all Docker quality gates green**).
+Real terminal UI footage from an end-to-end feature sprint—from plain-English request and plan review to parallel worktree execution, Docker verification, and final delivery summary.
 
 ### 1. Request to live planning
 
@@ -53,24 +53,24 @@ Real terminal UI footage from a full feature run (**1 story, 9/9 acceptance crit
 
 ## Benchmarks: Without Machina vs. With Machina
 
-Measured on a **1,200+ line, three-subsystem feature** (Template & Filter Engine, Audience Segmentation Pipeline, and Campaign Runner & Audit Exporter) using the exact same model and prompt, evaluated with industry-standard code quality and AI-slop metrics (GitClear duplication, SonarQube cognitive and cyclomatic complexity, SlopCodeBench verbosity, and prompt-efficiency defect rates):
+Measured on a multi-subsystem feature benchmark using the exact same model and prompt, evaluated with industry-standard code quality and AI-slop metrics (duplication, cognitive and cyclomatic complexity, verbosity, and verification pass rates):
 
 <details open>
-<summary><strong>AI Slop &amp; Code Quality Charts (Actual Run Results)</strong></summary>
+<summary><strong>AI Slop &amp; Code Quality Charts</strong></summary>
 
 ![Code slop vs. feature size](docs/evidence/bench-slop-vs-scale.png)
-![Peak complexity and function size](docs/evidence/bench-complexity-hygiene.png)
+![Peak complexity vs. feature size](docs/evidence/bench-complexity-hygiene.png)
 ![Verified test depth vs. code scale](docs/evidence/bench-test-depth.png)
-![End-to-end sprint completion time](docs/evidence/bench-orchestration-speed.png)
+![Sprint completion time vs. workflow](docs/evidence/bench-orchestration-speed.png)
 
 </details>
 
-- **Automated post-green slop cleanup:** triggered across all three tasks and cut overall structural slop score by **88%** with zero test regressions.
-- **Duplication &amp; static hygiene:** **82% fewer** duplicate code clone blocks (17 down to 3), **100% fewer** static linter slop findings (9 down to 0), and **100% less** comment noise (10 lines down to 0).
-- **Complexity &amp; maintainability:** **54% lower** peak cyclomatic complexity (26 down to 12), **44% lower** peak cognitive complexity (36 down to 20; average down 26%), and **83% fewer** oversized functions (6 down to 1; max function length cut by 64%).
-- **Independent verification &amp; defect elimination:** **100%** of hidden Docker acceptance tests and lint gates passed (59/59, zero shipped defects), compared to 0% contract conformance and a failed lint gate without Machina.
-- **Test depth:** **3.2× more** unit tests (131 vs. 41) and **2.4× higher** test-to-production code ratio (0.72× vs. 0.30×).
-- **Deterministic orchestration speed:** **2.49× faster** end-to-end than LLM-driven orchestration on identical multi-module workloads (129s vs. 322s), with clean terminal states and zero stalled runs.
+- **Automated post-green slop cleanup:** cuts overall structural slop score by **88%** with zero test regressions.
+- **Duplication &amp; static hygiene:** **82% fewer** duplicate code clone blocks, **100% fewer** static linter slop findings, and **100% less** comment noise.
+- **Complexity &amp; maintainability:** **54% lower** peak cyclomatic complexity, **44% lower** peak cognitive complexity (**26% lower** on average), **83% fewer** oversized functions, and **64% shorter** peak function length.
+- **Independent verification &amp; defect elimination:** **100%** hidden Docker acceptance and lint pass rate with zero shipped defects, compared to unverified code and lint failures without Machina.
+- **Test depth:** **3.2× more** verified unit tests and a **2.4× higher** test-to-production code ratio.
+- **Deterministic orchestration speed:** **2.5× faster** end-to-end than LLM-driven orchestration on identical multi-module workloads, finishing in **40%** of the wall time with zero stalled runs.
 
 Detailed methodology and raw data are available in [`docs/t3-langgraph-benchmark.md`](docs/t3-langgraph-benchmark.md).
 

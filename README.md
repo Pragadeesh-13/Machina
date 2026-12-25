@@ -1,5 +1,15 @@
 # Machina
 
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell or Command Prompt)
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.ps1 | iex"
+```
+
 **A local-first software factory control plane for AI coding agents.**
 
 Machina brings real software engineering discipline to LLM-driven development. Instead of letting a coding agent edit files unguided and grade its own work, Machina orchestrates the full delivery lifecycle—turning a plain-English request into a reviewed engineering plan, isolated Git workspaces, independent hidden acceptance tests, deterministic Docker verification, automated code-quality cleanup, and a merge-ready pull request.
@@ -124,18 +134,6 @@ flowchart LR
 ## Quick Start
 
 **Requirements:** Git, Docker, and [T3 Code](https://t3.codes) (signed in to any model provider).
-
-**Install (one command — no manual virtualenvs):**
-
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.sh | bash
-```
-
-```powershell
-# Windows (PowerShell or Command Prompt)
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.ps1 | iex"
-```
 
 **Launch inside any Git repository:**
 

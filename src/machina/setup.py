@@ -331,6 +331,41 @@ def ensure_postgres_running(repo_path: Path) -> StepResult:
     return StepResult("PostgreSQL", True, "ok", msg)
 
 
+def _t3_settings_path() -> Path | None:
+    """Return the path to T3 Code's local `settings.json` (read-only lookup)."""
+    t3_home = Path(os.environ.get("T3CODE_HOME") or (Path.home() / ".t3"))
+    for rel in ("userdata/settings.json", "settings.json"):
+        p = t3_home / rel
+        if p.exists():
+            return p
+    return None
+
+
+def is_t3_mcp_configured(server_name: str = "machina") -> tuple[bool, str]:
+    """Read-only check whether *server_name* is enabled in T3 Code's MCP config."""
+    settings_path = _t3_settings_path()
+    if settings_path is None:
+        return False, "T3 Code settings not found yet — open T3 Code first"
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "Could not read T3 Code settings"
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return False, "No MCP servers configured in T3 Code yet"
+    target = server_name.lower()
+    for name, cfg in servers.items():
+        if not isinstance(cfg, dict):
+            continue
+        enabled = cfg.get("enabled", True) is not False
+        cmd_blob = f"{cfg.get('command', '')} {' '.join(str(a) for a in (cfg.get('args') or []))}".lower()
+        if str(name).lower() == target or "machina" in cmd_blob:
+            if enabled:
+                return True, f"Connected (`{name}` enabled in T3 Code)"
+            return False, f"`{name}` is disabled in T3 Code — enable it in Settings -> MCP Servers"
+    return False, f"`{server_name}` MCP server not added in T3 Code yet"
+
+
 def check_docker_ready() -> StepResult:
     """Verify the Docker daemon is installed and responsive."""
     try:
@@ -338,3 +373,52 @@ def check_docker_ready() -> StepResult:
         return StepResult("Docker", True, "ok", f"Server {ver}")
     except DockerUnavailableError as exc:
         return StepResult("Docker", False, "failed", str(exc))
+
+
+def probe_setup_checks(
+    *,
+    sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
+) -> list[StepResult]:
+    """Fast non-mutating probe of all 5 required Machina setup prerequisites."""
+    git_bin = shutil.which("git")
+    git_res = StepResult(
+        "Git",
+        bool(git_bin),
+        "ok" if git_bin else "failed",
+        git_bin or "Install Git and ensure it is on PATH",
+    )
+
+    docker_res = check_docker_ready()
+
+    db_url = get_database_url()
+    pg_ok = probe_postgres_ready(db_url, force_refresh=True)
+    pg_res = StepResult(
+        "PostgreSQL",
+        pg_ok,
+        "ok" if pg_ok else "warn",
+        "Online" if pg_ok else "Starting local PostgreSQL container...",
+    )
+
+    img_ok = docker_res.ok and docker_image_exists(sandbox_image)
+    img_res = StepResult(
+        "Sandbox image",
+        img_ok,
+        "ok" if img_ok else "warn",
+        sandbox_image if img_ok else f"Building {sandbox_image}...",
+    )
+
+    t3_bin = find_t3_binary()
+    mcp_ok, mcp_detail = is_t3_mcp_configured("machina")
+    if not t3_bin:
+        t3_res = StepResult(
+            "T3 Code & MCP",
+            False,
+            "warn",
+            "Install T3 Code (https://t3.codes) and connect the `machina` MCP server",
+        )
+    elif not mcp_ok:
+        t3_res = StepResult("T3 Code & MCP", False, "warn", mcp_detail)
+    else:
+        t3_res = StepResult("T3 Code & MCP", True, "ok", mcp_detail)
+
+    return [git_res, docker_res, pg_res, img_res, t3_res]

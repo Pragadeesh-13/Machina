@@ -95,3 +95,120 @@ def test_register_t3_mcp_server_happy_path(
     assert any(c.get("method") == "tools/call" for c in mcp_calls)
     # Revoked the temporary bearer session cleanly
     assert any("revoke" in cmd and "sid-456" in cmd for cmd in commands)
+
+
+def test_is_t3_mcp_configured_reads_enabled_and_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings_file = tmp_path / "settings.json"
+    monkeypatch.setattr(setup_mod, "_t3_settings_path", lambda: settings_file)
+
+    settings_file.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    ok, _ = setup_mod.is_t3_mcp_configured("machina")
+    assert ok is False
+
+    settings_file.write_text(
+        json.dumps({"mcpServers": {"machina": {"enabled": False}}}),
+        encoding="utf-8",
+    )
+    ok_dis, msg_dis = setup_mod.is_t3_mcp_configured("machina")
+    assert ok_dis is False
+    assert "disabled" in msg_dis
+
+    settings_file.write_text(
+        json.dumps({"mcpServers": {"machina": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    ok_en, msg_en = setup_mod.is_t3_mcp_configured("machina")
+    assert ok_en is True
+    assert "Connected" in msg_en
+
+
+@pytest.mark.asyncio
+async def test_tui_setup_gate_blocks_until_all_ticks_and_counts_down(
+    tmp_path: Path,
+) -> None:
+    from textual.widgets import Static
+
+    from machina.setup import StepResult
+    from machina.tui import MachinaTUI
+    from tests.test_tui import InMemoryStore
+
+    mcp_ready = [False]
+
+    def _probe() -> list[StepResult]:
+        return [
+            StepResult("Git", True, "ok", "git"),
+            StepResult("Docker", True, "ok", "Server 29"),
+            StepResult("PostgreSQL", True, "ok", "Online"),
+            StepResult("Sandbox image", True, "ok", "machina-dev:latest"),
+            StepResult(
+                "T3 Code & MCP",
+                mcp_ready[0],
+                "ok" if mcp_ready[0] else "warn",
+                "Connected" if mcp_ready[0] else "`machina` MCP server not added in T3 Code yet",
+            ),
+        ]
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        setup_prober=_probe,
+        setup_gate_countdown_seconds=2,
+    )
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        # Blocked in setup gate while MCP is not connected
+        assert app._setup_gate_active is True
+        assert app.query_one("#setup-gate").display is True
+        assert app.query_one("#main").display is False
+        body = str(app.query_one("#setup-gate-body", Static).render())
+        assert "First-Time Setup Gate" in body
+        assert "Connect Machina MCP in T3 Code" in body
+
+        # User connects MCP in T3 Code -> checklist turns green & countdown starts
+        mcp_ready[0] = True
+        await app._refresh_setup_checks()
+        assert app._setup_countdown == 2
+        body2 = str(app.query_one("#setup-gate-body", Static).render())
+        assert "opening Machina in 2s" in body2
+
+        # Countdown ticks down and automatically opens Machina
+        await app._tick_setup_gate()
+        assert app._setup_countdown == 1
+        await app._tick_setup_gate()
+        assert app._setup_gate_active is False
+        assert app.query_one("#setup-gate").display is False
+        assert app.query_one("#main").display is True
+        assert app.query_one("#sidebar").display is True
+
+
+@pytest.mark.asyncio
+async def test_tui_setup_gate_skips_immediately_when_all_ready(
+    tmp_path: Path,
+) -> None:
+    from machina.setup import StepResult
+    from machina.tui import MachinaTUI
+    from tests.test_tui import InMemoryStore
+
+    def _all_ok() -> list[StepResult]:
+        return [
+            StepResult("Git", True, "ok", "git"),
+            StepResult("Docker", True, "ok", "Server 29"),
+            StepResult("PostgreSQL", True, "ok", "Online"),
+            StepResult("Sandbox image", True, "ok", "machina-dev:latest"),
+            StepResult("T3 Code & MCP", True, "ok", "Connected"),
+        ]
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        setup_prober=_all_ok,
+    )
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        assert app._setup_gate_active is False
+        assert app.query_one("#setup-gate").display is False
+        assert app.query_one("#main").display is True
+

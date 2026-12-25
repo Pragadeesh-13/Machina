@@ -996,6 +996,19 @@ class MachinaTUI(App[None]):
     #prompt-send.-stop:hover {
         color: #fda4af;
     }
+
+    #setup-gate {
+        display: none;
+        width: 1fr;
+        height: 1fr;
+        padding: 2 5;
+        background: #08070c;
+    }
+
+    #setup-gate-body {
+        width: 1fr;
+        height: auto;
+    }
     """
 
     BINDINGS: ClassVar[list[Binding]] = [
@@ -1057,6 +1070,8 @@ class MachinaTUI(App[None]):
         t3_launcher: Any = None,
         t3_runtime: Any = None,
         t3_catalog: list[T3ProviderOption] | None = None,
+        setup_prober: Any = None,
+        setup_gate_countdown_seconds: int = 5,
     ) -> None:
         super().__init__()
         self.repo_path = (repo_path or Path.cwd()).resolve()
@@ -1066,6 +1081,16 @@ class MachinaTUI(App[None]):
         self._injected_t3_launcher = t3_launcher
         self._injected_t3_runtime = t3_runtime
         self._injected_t3_catalog = t3_catalog
+        self._setup_prober = setup_prober
+        self._setup_gate_countdown_seconds = max(0, int(setup_gate_countdown_seconds))
+        self._setup_gate_active: bool = False
+        self._setup_checks: list[Any] = []
+        self._setup_auto_started: bool = False
+        self._setup_auto_busy: set[str] = set()
+        self._setup_countdown: int | None = None
+        self._setup_spinner_idx: int = 0
+        self._setup_tick_count: int = 0
+        self._setup_timer: Any | None = None
         self._t3_catalog: list[T3ProviderOption] = []
         self._visible_model_options: list[tuple[T3ProviderOption, T3ModelOption]] = []
         self._orchestrator_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -1289,6 +1314,185 @@ class MachinaTUI(App[None]):
                 "tab tabs · ^n run · ^b hide\n^l clear · ^c quit",
                 id="sidebar-keys",
             )
+        with VerticalScroll(id="setup-gate"):
+            yield Static("", id="setup-gate-body")
+
+    def _render_setup_gate(self) -> None:
+        """Render the blocking first-run setup checklist and MCP instructions."""
+        frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+        spin = frames[self._setup_spinner_idx % len(frames)]
+        out = Text()
+        out.append_text(_render_logo(80))
+        out.append("\n")
+        out.append("First-Time Setup Gate\n", style="bold #f4f4f5")
+        out.append(
+            "Machina configures Docker, PostgreSQL, and your sandbox automatically. "
+            "Complete every item below to unlock the workspace.\n\n",
+            style="#a1a1aa",
+        )
+
+        needs_mcp = False
+        needs_docker = False
+        for item in self._setup_checks:
+            if item.ok:
+                out.append("  ✓  ", style="bold #a6e3a1")
+                out.append(f"{item.name:<16}", style="bold #f4f4f5")
+                out.append(f"  {item.detail}\n", style="#71717a")
+            elif item.name in self._setup_auto_busy:
+                out.append(f"  {spin}  ", style=f"bold {_BRAND_PURPLE}")
+                out.append(f"{item.name:<16}", style="bold #c4b5fd")
+                out.append(f"  {item.detail}\n", style="#a1a1aa")
+            else:
+                # Show an animated loading spinner for every pending item until
+                # Machina automatically detects it is ready.
+                spin_color = "#f38ba8" if item.status == "failed" else "#fbbf24"
+                out.append(f"  {spin}  ", style=f"bold {spin_color}")
+                out.append(f"{item.name:<16}", style="bold #f4f4f5")
+                out.append(f"  {item.detail}\n", style=spin_color)
+                if item.name == "Docker":
+                    needs_docker = True
+                elif item.name == "T3 Code & MCP":
+                    needs_mcp = True
+
+        out.append("\n")
+        if needs_docker:
+            out.append("Action required — start Docker Desktop\n", style="bold #f38ba8")
+            out.append(
+                "  Start Docker Desktop / Docker Engine, then Machina will automatically "
+                "start PostgreSQL and build the sandbox image.\n\n",
+                style="#a1a1aa",
+            )
+
+        if needs_mcp:
+            out.append("Connect Machina MCP in T3 Code (takes 5 seconds)\n", style=f"bold {_BRAND_PURPLE}")
+            out.append("  1. Fastest — paste this into any T3 Code chat:\n", style="#a1a1aa")
+            out.append(
+                '     Add an MCP server named "machina" with command "machina" and args ["mcp"]\n',
+                style="bold #e4e4e7",
+            )
+            out.append(
+                "  2. Or in T3 Code: Settings -> MCP Servers -> Add Server\n",
+                style="#a1a1aa",
+            )
+            out.append(
+                f"     Name: machina   Command: {sys.executable}   Args: [\"-m\", \"machina.mcp_server\"]\n\n",
+                style="#c4b5fd",
+            )
+
+        if self._setup_countdown is not None:
+            out.append(
+                f"✓ All setup checks passed — opening Machina in {self._setup_countdown}s...",
+                style="bold #a6e3a1",
+            )
+        else:
+            out.append(
+                f"{spin} Watching for setup completion automatically (Ctrl+C to quit)...",
+                style="#71717a",
+            )
+
+        with contextlib.suppress(Exception):
+            self.query_one("#setup-gate-body", Static).update(out)
+
+    def _enter_setup_gate(self, checks: list[Any]) -> None:
+        self._setup_gate_active = True
+        self._setup_checks = list(checks)
+        self._setup_countdown = None
+        with contextlib.suppress(Exception):
+            self.query_one("#main").display = False
+            self.query_one("#sidebar").display = False
+            self.query_one("#setup-gate").display = True
+        self._render_setup_gate()
+        if not self._setup_auto_started and self._setup_prober is None:
+            self._setup_auto_started = True
+            self.run_worker(self._run_auto_setup_tasks(), exclusive=False)
+        if self._setup_timer is None:
+            self._setup_timer = self.set_interval(1.0, self._tick_setup_gate)
+
+    async def _exit_setup_gate(self) -> None:
+        self._setup_gate_active = False
+        self._setup_countdown = None
+        if self._setup_timer is not None:
+            with contextlib.suppress(Exception):
+                self._setup_timer.stop()
+            self._setup_timer = None
+        with contextlib.suppress(Exception):
+            self.query_one("#setup-gate").display = False
+            self.query_one("#main").display = True
+            self.query_one("#sidebar").display = True
+        self._focus_prompt()
+        await self._refresh_state(force=True)
+
+    async def _run_auto_setup_tasks(self) -> None:
+        """Automatically start PostgreSQL and build the sandbox Docker image."""
+        from machina.setup import (
+            build_dev_sandbox_image,
+            check_docker_ready,
+            ensure_postgres_running,
+        )
+
+        docker_ok = await asyncio.to_thread(lambda: check_docker_ready().ok)
+        if not docker_ok:
+            return
+
+        if any(c.name == "PostgreSQL" and not c.ok for c in self._setup_checks):
+            self._setup_auto_busy.add("PostgreSQL")
+            self._render_setup_gate()
+            try:
+                pg_res = await asyncio.to_thread(ensure_postgres_running, self.repo_path)
+                if pg_res.ok:
+                    with contextlib.suppress(Exception):
+                        async with MachinaStore():
+                            pass
+            finally:
+                self._setup_auto_busy.discard("PostgreSQL")
+
+        if any(c.name == "Sandbox image" and not c.ok for c in self._setup_checks):
+            self._setup_auto_busy.add("Sandbox image")
+            self._render_setup_gate()
+            try:
+                await asyncio.to_thread(build_dev_sandbox_image, repo_root=self.repo_path)
+            finally:
+                self._setup_auto_busy.discard("Sandbox image")
+
+        await self._refresh_setup_checks()
+
+    async def _refresh_setup_checks(self) -> None:
+        if not self._setup_gate_active:
+            return
+        if self._setup_prober is not None:
+            checks = list(self._setup_prober())
+        else:
+            from machina.setup import probe_setup_checks
+
+            checks = await asyncio.to_thread(probe_setup_checks)
+        self._setup_checks = checks
+        if checks and all(c.ok for c in checks):
+            if self._setup_countdown is None:
+                self._setup_countdown = self._setup_gate_countdown_seconds
+                if self._setup_countdown <= 0:
+                    await self._exit_setup_gate()
+                    return
+        else:
+            self._setup_countdown = None
+        self._render_setup_gate()
+
+    async def _tick_setup_gate(self) -> None:
+        if not self._setup_gate_active:
+            return
+        self._setup_spinner_idx += 1
+        self._setup_tick_count += 1
+        if self._setup_countdown is not None:
+            if self._setup_countdown <= 1:
+                await self._exit_setup_gate()
+                return
+            self._setup_countdown -= 1
+            self._render_setup_gate()
+            return
+        # Re-probe every 2 seconds while waiting for user / background tasks
+        if self._setup_tick_count % 2 == 0:
+            await self._refresh_setup_checks()
+        else:
+            self._render_setup_gate()
 
     async def on_mount(self) -> None:
         self.query_one("#stream").can_focus = False
@@ -1318,6 +1522,21 @@ class MachinaTUI(App[None]):
         for inp in self.query(Input):
             inp.cursor_blink = False
         self._focus_prompt()
+        if self._setup_prober is not None:
+            checks = list(self._setup_prober())
+            if not (checks and all(c.ok for c in checks)):
+                self._enter_setup_gate(checks)
+                return
+        elif self._injected_store is None:
+            from machina.setup import probe_setup_checks
+
+            checks = await asyncio.to_thread(probe_setup_checks)
+            if not (checks and all(c.ok for c in checks)):
+                self._enter_setup_gate(checks)
+                self.set_interval(1.0, self._poll_live)
+                self.set_interval(0.30, self._tick_shimmer)
+                self.set_interval(0.55, self._advance_turn_reveal)
+                return
         await self._refresh_state()
         if self._injected_store is None:
             if not self.pg_online:

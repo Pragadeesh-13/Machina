@@ -217,13 +217,25 @@ def doctor(
     except (psycopg.Error, OSError, RuntimeError) as exc:
         table.add_row("PostgreSQL", "[red]UNAVAILABLE[/red]", str(exc))
 
-    from machina.setup import DEFAULT_SANDBOX_IMAGE, docker_image_exists, find_t3_binary
+    from machina.setup import (
+        DEFAULT_SANDBOX_IMAGE,
+        docker_image_exists,
+        find_t3_binary,
+        is_t3_mcp_configured,
+    )
 
     t3_bin = find_t3_binary()
     table.add_row(
         "T3 Code CLI",
         "[green]OK[/green]" if t3_bin else "[yellow]MISSING[/yellow]",
         t3_bin or "Install T3 Code and re-run `machina setup`",
+    )
+
+    mcp_ok, mcp_detail = is_t3_mcp_configured("machina")
+    table.add_row(
+        "T3 Code MCP",
+        "[green]OK[/green]" if mcp_ok else "[yellow]NOT CONNECTED[/yellow]",
+        mcp_detail,
     )
 
     sandbox_img = docker_cfg.image or DEFAULT_SANDBOX_IMAGE

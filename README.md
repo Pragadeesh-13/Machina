@@ -59,6 +59,7 @@ Fresh **2026-12-25** runs on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) �
 <summary><strong>Benchmark charts (actual run percentages)</strong></summary>
 
 ![Contract and holdout correctness](docs/evidence/graph-correctness.svg)
+![AI slop reduction](docs/evidence/graph-slop-reduction.svg)
 ![Test coverage depth](docs/evidence/graph-test-depth.svg)
 ![Test-to-production ratio](docs/evidence/graph-simplicity.svg)
 ![Unit test breadth](docs/evidence/graph-langgraph-test-depth.svg)
@@ -70,7 +71,7 @@ Fresh **2026-12-25** runs on `Test_Projects/greeting-kit` (`main` @ `cf36d0e`) �
 - **Contract & holdout correctness:** `0%` (`0/58`) → **`100%`** (`58/58` Docker `:ro` holdouts, `pass@1 = 100%`) on `run-bench-clean-v3` (**+100 pts**).
 - **Test-to-production ratio:** `51%` (`1.52×`) → **`99%`** (`2.98×`) on `run-bench-with-machina` (**+48 pts**), and `45%` (`0.89×`) → **`60%`** (`1.20×`) on `run-bench-clean-v3` (**+15 pts**).
 - **Unit test breadth:** `25%` (`8` tests / `10` funcs) → **`91%`** (`29` tests / `18` funcs, **3.6×**) with `34/34` Docker holdouts enforced.
-- **Production code conciseness:** `249` → **`184` prod lines** (**−26.1% LOC**) on `run-bench-clean-v3`, with **100%** modularity (zero existing-file bloat).
+- **AI slop reduction (−59% avg):** **−48%** prod LOC bloat (`353` → `184` lines), **−63%** repeated code lines (`19` / `11.0%` → `7` / `7.8%`), **−67%** Ruff slop findings (`3` → `1`), `0%` redundant comments on both (`avg CC`: `3.69` / `16` funcs vs `6.67` / `6` funcs).
 - **Static code quality:** **100%** type annotations, **100%** docstrings, **0** strict Ruff issues (`E,F,W,I,B,UP,SIM,C90,PT`), avg McCabe CC `6.5`, max nesting `3` (template engine CC ≤ 6: `83%` vs `67%`).
 - **Delivery & verification gates:** `0%` (`0/4`) → **`100%`** (`4/4`: isolated worktrees, Docker `:ro` holdouts, clean merged commits, AC `report.md`).
 - **Deterministic LangGraph vs LLM-orchestrated:** **`129.3s` vs `322.2s`** (**−60% / 2.49× faster**, identical 92-line diff, `100%` clean failure escalation vs zombie `running` state).

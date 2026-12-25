@@ -1035,17 +1035,6 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
-    #prompt-attach {
-        width: 2;
-        height: 1;
-        color: #a1a1aa;
-        content-align: left middle;
-    }
-
-    #prompt-attach:hover {
-        color: #c4b5fd;
-    }
-
     #prompt-box:focus-within {
         border: round #8b5cf6;
     }
@@ -1334,7 +1323,6 @@ class MachinaTUI(App[None]):
             with VerticalScroll(id="prompt-preview"):
                 yield Static("", id="prompt-preview-text", markup=False)
             with Horizontal(id="prompt-box"):
-                yield Static("+ ", id="prompt-attach")
                 yield Static("▶ ", id="prompt-send")
                 yield _PromptInput(
                     placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
@@ -2927,20 +2915,6 @@ class MachinaTUI(App[None]):
     async def on_click(self, event: events.Click) -> None:
         """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
         wid = event.widget.id if event.widget is not None else None
-        if wid == "prompt-attach":
-            prompt = self.query_one("#prompt-input", Input)
-            if not prompt.value.strip():
-                prompt.value = "/attach "
-                prompt.cursor_position = len(prompt.value)
-            else:
-                self._show(
-                    Text(
-                        "Draft preserved — run /attach <path> or clear the prompt to attach an image.",
-                        style="#a1a1aa",
-                    )
-                )
-            self._focus_prompt()
-            return
         if wid is not None and wid.startswith("att-chip-"):
             try:
                 idx = int(wid.removeprefix("att-chip-"))

@@ -1392,3 +1392,39 @@ async def test_slop_reviewer_cleans_up_and_reverts_when_broken(tmp_path: Path) -
     assert sorted(res2["merged_tasks"]) == ["T1", "T2"]
     ev2 = [ev.event_type for ev in store2.events.get(run2, [])]
     assert "orchestrator_slop_reverted" in ev2
+
+
+@pytest.mark.asyncio
+async def test_fast_graph_runs_and_completes_deterministically(tmp_path: Path) -> None:
+    from machina.workers.t3_orchestrator import run_t3_fast
+
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    cp = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=cp)  # type: ignore[arg-type]
+    run_id = "run-fast-lg"
+    dispatched: list[str] = []
+
+    async def _disp(*, title: str, **_: Any) -> str:
+        dispatched.append(title)
+        return "thr-fast-1"
+
+    async def _snap(tid: str) -> T3ThreadSnapshot:
+        return T3ThreadSnapshot(thread_id=tid, status="completed")
+
+    rt = T3ThreadRuntime(dispatch_fn=_disp, snapshot_fn=_snap)
+    res = await run_t3_fast(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Quick UI polish",
+        poll_interval=0.01,
+    )
+    assert res["status"] == "completed"
+    assert res["thread_id"] == "thr-fast-1"
+    assert dispatched and dispatched[0].startswith("[fast:feature]")
+    run = await store.get_run(run_id)
+    assert run is not None and run.status == RunStatus.COMPLETED
+    assert run.baseline_metrics["orchestrator_mode"] == "t3_langgraph_fast"

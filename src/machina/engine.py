@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from machina.config import holdouts_dir, load_config, run_dir
@@ -89,7 +90,12 @@ class MachinaEngine:
         docker_runner: DockerRunner | None = None,
     ) -> None:
         self.store = store
-        self.checkpointer = checkpointer or store.checkpointer()
+        if checkpointer is not None:
+            self.checkpointer = checkpointer
+        elif hasattr(store, "checkpointer") and callable(store.checkpointer):
+            self.checkpointer = store.checkpointer()
+        else:
+            self.checkpointer = MemorySaver()
         self.docker_runner = docker_runner
         self._fallback_merge_locks: dict[str, asyncio.Lock] = {}
 

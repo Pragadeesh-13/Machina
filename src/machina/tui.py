@@ -71,11 +71,12 @@ from machina.sandbox.docker_runner import (
     probe_postgres_ready,
 )
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
-from machina.t3_runtime import T3ThreadRuntime
+from machina.t3_runtime import T3ThreadRuntime, T3ThreadSnapshot
 from machina.t3_threads import interrupt_t3_threads
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 from machina.workers.t3_orchestrator import (
     resume_t3_sprint,
+    run_t3_fast,
     run_t3_sprint,
     sprint_thread_id,
 )
@@ -7927,7 +7928,20 @@ class MachinaTUI(App[None]):
             thread_id_override or self._t3_exec_thread_id
         )
         if auto_send:
-            await self._handle_handoff_action("ho-send-t3")
+            rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
+            first_line = intent.splitlines()[0].strip() if intent else ""
+            run_title = first_line[:60] or rid
+            self._new_run_page = False
+            self.active_run_id = rid
+            self._launch_langgraph_fast(
+                rid,
+                repo_path=str(self.repo_path),
+                profile=profile.value,
+                intent=intent,
+                title=run_title,
+                prompt_text=prompt_text,
+                existing_thread_id=thread_id_override or self._t3_exec_thread_id or None,
+            )
             return
         title_prefix = (
             f"⚡ Continue {continue_run_id}" if continue_run_id else f"⚡ Fast {profile.value}"
@@ -7967,6 +7981,93 @@ class MachinaTUI(App[None]):
             return
         with contextlib.suppress(Exception):
             asyncio.get_running_loop().create_task(self._refresh_state(force=True))
+
+    def _resolve_t3_runtime(self) -> T3ThreadRuntime | Any:
+        if self._injected_t3_runtime is not None:
+            return self._injected_t3_runtime
+        if self._injected_t3_launcher is not None:
+            launcher = self._injected_t3_launcher
+
+            async def _dispatch_via_launcher(
+                *,
+                repo_path: Any,
+                title: str,
+                prompt_text: str,
+                **_: Any,
+            ) -> str:
+                tid = await launcher(str(repo_path), title, prompt_text)
+                return str(tid or "")
+
+            async def _snap_done(thread_id: str) -> T3ThreadSnapshot:
+                return T3ThreadSnapshot(thread_id=thread_id, status="completed")
+
+            return T3ThreadRuntime(
+                dispatch_fn=_dispatch_via_launcher,
+                snapshot_fn=_snap_done,
+            )
+        return T3ThreadRuntime()
+
+    def _launch_langgraph_fast(
+        self,
+        run_id: str,
+        *,
+        repo_path: str | Path | None = None,
+        profile: str | None = None,
+        intent: str = "",
+        title: str = "",
+        prompt_text: str = "",
+        existing_thread_id: str | None = None,
+    ) -> asyncio.Task[Any]:
+        """Run a Fast Mode burst through LangGraph (`run_t3_fast`) in the background."""
+        self._cancel_orchestrator_task(run_id)
+        prov, model, think_option_id, think_value = self._resolve_tui_t3_options()
+        repo = str(Path(repo_path or self.repo_path).resolve())
+
+        def _on_event(event_type: str, payload: dict[str, Any], _task_id: str | None) -> None:
+            if event_type == "fast_burst_dispatched":
+                tid = str(payload.get("thread_id") or "")
+                if tid:
+                    self._persist_t3_thread("exec", tid)
+            self._schedule_orchestrator_refresh()
+
+        async def _runner() -> dict[str, Any]:
+            try:
+                rt = self._resolve_t3_runtime()
+
+                async def _exec(s: MachinaStore) -> dict[str, Any]:
+                    return await run_t3_fast(
+                        MachinaEngine(s),
+                        run_id,
+                        runtime=rt,
+                        repo_path=repo,
+                        profile=profile,
+                        intent=intent,
+                        title=title,
+                        prompt_text=prompt_text,
+                        existing_thread_id=existing_thread_id,
+                        provider=prov,
+                        model=model,
+                        thought_option_id=think_option_id,
+                        thought_level=think_value,
+                        event_callback=_on_event,
+                    )
+
+                res = await self._with_store(_exec)
+                with contextlib.suppress(Exception):
+                    await self._refresh_state(force=True)
+                return res
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._show(Text(f"✗ Fast burst error: {exc}", style="#f38ba8"), ttl=8.0)
+                return {"run_id": run_id, "status": "failed", "error": str(exc)}
+            finally:
+                if self._orchestrator_tasks.get(run_id) is asyncio.current_task():
+                    self._orchestrator_tasks.pop(run_id, None)
+
+        task = asyncio.create_task(_runner())
+        self._orchestrator_tasks[run_id] = task
+        return task
 
     def _launch_langgraph_sprint(
         self,
@@ -8010,7 +8111,7 @@ class MachinaTUI(App[None]):
                     ttl=4.5,
                 )
             try:
-                rt = self._injected_t3_runtime or T3ThreadRuntime()
+                rt = self._resolve_t3_runtime()
 
                 async def _exec(s: MachinaStore) -> dict[str, Any]:
                     engine_obj = MachinaEngine(s)
@@ -8095,7 +8196,8 @@ class MachinaTUI(App[None]):
         from machina.graphs.sprint_graph import build_sprint_graph
 
         async def _check(s: MachinaStore) -> bool:
-            graph = build_sprint_graph(s, s.checkpointer())
+            eng = MachinaEngine(s)
+            graph = build_sprint_graph(s, eng.checkpointer)
             snap = await graph.aget_state({"configurable": {"thread_id": sprint_thread_id(run_id)}})
             return bool(getattr(snap, "next", None))
 

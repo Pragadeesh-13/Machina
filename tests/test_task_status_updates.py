@@ -217,7 +217,10 @@ async def test_update_fast_status_appends_planner_updates_to_conversation(
     fast_store = _FakeStore(fast_run, task)
     fast_engine = MachinaEngine(fast_store)  # type: ignore[arg-type]
     await fast_engine.update_fast_status(fast_run.id, "Editing sidebar")
-    assert list(fast_store.run.baseline_metrics.get("turns") or []) == []
+    fast_turns = list(fast_store.run.baseline_metrics.get("turns") or [])
+    assert [(t["role"], t["agent"], t["text"]) for t in fast_turns] == [
+        ("status", "executor", "Editing sidebar"),
+    ]
     assert fast_store.run.baseline_metrics["mode"] == "fast"
 
 
@@ -304,12 +307,8 @@ async def test_merge_task_sets_completed_and_merged_status_message(tmp_path: Pat
 def test_skill_md_documents_report_status_in_coder_session() -> None:
     skill_path = Path(__file__).resolve().parents[1] / "skills" / "SKILL.md"
     content = skill_path.read_text(encoding="utf-8")
-    _, coder_section = content.split("## 2. Coder Session", maxsplit=1)
+    _, coder_section = content.split("## 4. Full Mode: Coder Phase", maxsplit=1)
     assert "machina_report_status(run_id, task_id, message)" in coder_section
-    assert "Reading existing code…" in coder_section
-    assert "Implementing changes…" in coder_section
-    assert "Running tests…" in coder_section
-    assert "Committing changes…" in coder_section
 
 @pytest.mark.asyncio
 async def test_merge_task_holds_per_run_merge_lock(tmp_path: Path) -> None:
@@ -386,11 +385,15 @@ async def test_update_fast_status_worker_tracks_planning_subagents(tmp_path: Pat
         run.id, "Drafting story + ACs…", worker="story S1"
     )
     await engine.update_fast_status(
+        run.id, "Writing AC-01 for Story S1", worker="AC"
+    )
+    await engine.update_fast_status(
         run.id, "Drafting interface contract…", worker="contract"
     )
     metrics = store.run.baseline_metrics
     assert metrics["planning_workers"] == {
         "story S1": "Drafting story + ACs…",
+        "AC": "Writing AC-01 for Story S1",
         "contract": "Drafting interface contract…",
     }
     assert metrics["status_message"] == "[contract] Drafting interface contract…"

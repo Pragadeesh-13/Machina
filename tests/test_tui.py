@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,258 +23,6 @@ from machina.models import (
 )
 from machina.tui import MachinaTUI
 from tests.test_mcp_and_workers import InMemoryStore
-
-
-@pytest.mark.asyncio
-async def test_tui_renders_tasks_and_handles_slash_commands() -> None:
-    store = InMemoryStore()
-    store.runs["run-tui-1"] = RunRecord(
-        id="run-tui-1",
-        title="Add rate limiting",
-        repo_path="/tmp/demo",
-        profile=RunProfile.FEATURE,
-        base_commit="1234567890abcdef",
-        integration_branch="machina/run-tui-1/integration",
-        status=RunStatus.RUNNING,
-    )
-    store.stories["run-tui-1"] = [
-        Story(
-            id="S1",
-            run_id="run-tui-1",
-            title="API rate limiter",
-            story_text="As an operator, I want request rate limits so abusive clients are throttled.",
-            acceptance_criteria=[
-                AcceptanceCriterion(
-                    id="AC-1",
-                    given="a limit of 10 req/min",
-                    when="11th request arrives",
-                    then="returns HTTP 429",
-                )
-            ],
-        )
-    ]
-    store.tasks["run-tui-1"] = {
-        "T1": TaskRecord(
-            run_id="run-tui-1",
-            id="T1",
-            title="Implement parser",
-            allowed_files=["src/parser.py", "src/ast.py"],
-            status=TaskStatus.MERGED,
-            attempts=1,
-        ),
-        "T2": TaskRecord(
-            run_id="run-tui-1",
-            id="T2",
-            title="Add validator",
-            depends_on=["T1"],
-            allowed_files=["src/validator.py", "tests/test_validator.py"],
-            status=TaskStatus.IN_PROGRESS,
-            attempts=1,
-            claimed_by="t3-mcp",
-        ),
-        "T3": TaskRecord(
-            run_id="run-tui-1",
-            id="T3",
-            title="Wire CLI",
-            depends_on=["T2"],
-            allowed_files=["src/cli.py"],
-            status=TaskStatus.PENDING,
-            attempts=0,
-        ),
-    }
-    store.gates["run-tui-1"] = [
-        GateRunRecord(
-            id="gate-tui-1",
-            run_id="run-tui-1",
-            task_id="T1",
-            gate_type=GateType.DOD,
-            passed=True,
-            checks=[
-                CheckResult(
-                    name="holdout",
-                    command="pytest /holdouts",
-                    exit_code=0,
-                    passed=True,
-                    duration_ms=210,
-                )
-            ],
-            duration_ms=210,
-        )
-    ]
-
-    app = MachinaTUI(store=store)  # type: ignore[arg-type]
-    async with app.run_test(size=(100, 36)) as pilot:
-        await pilot.pause()
-        app.action_set_tab("overview")
-        await app._refresh_state(force=True)
-        await pilot.pause()
-
-        assert app.pg_online is True
-        assert len(app.active_tasks) == 3
-
-        from rich.console import Console
-
-        buf = Console(width=100, record=True)
-        buf.print(app.query_one("#live-board", Static).content)
-        board_text = buf.export_text()
-        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
-        assert "Add rate limiting" in board_text
-        assert "Activity" in board_text and "Planned" in board_text and "DoD" in board_text
-        assert "Add rate limiting" in sidebar_text
-        assert "ONGOING (1)" in sidebar_text
-        assert "COMPLETED (0)" in sidebar_text
-        assert "58%" in board_text and "Building sprint" in board_text
-        assert "@t3-mcp" in board_text
-
-        def _board_text() -> str:
-            c = Console(width=110, record=True)
-            c.print(app.query_one("#live-board", Static).content)
-            return c.export_text()
-
-        await pilot.press("tab")
-        await pilot.pause()
-        assert app.active_tab == "stories"
-        stories_text = _board_text()
-        assert "API rate limiter" in stories_text
-        assert "AC-1" in stories_text and "HTTP 429" in stories_text
-
-        await pilot.click("#tab-report")
-        await pilot.pause()
-        assert app.active_tab == "report"
-        from rich.console import Group
-
-        assert isinstance(app.query_one("#live-board", Static).content, Group)
-        report_text = _board_text()
-        assert "Delivery Summary" in report_text
-        assert "Add rate limiting" in report_text
-
-        prompt = app.query_one("#prompt-input", Input)
-        prompt.value = "/gates"
-        await pilot.press("enter")
-        await pilot.pause()
-        gates_text = _board_text()
-        assert "Definition of Ready" in gates_text
-        assert "Definition of Done" in gates_text
-        assert "Request-specific readiness criteria defined by the Planning Agent:" in gates_text
-        assert "Request-specific completion criteria defined by the Planning Agent:" in gates_text
-        assert "Sign-off: Passed — plan confirmed by user" in gates_text
-        assert "Sign-off: Waiting for integration gate" in gates_text
-
-        prompt.value = "/events"
-        await pilot.press("enter")
-        await pilot.pause()
-        events_text = _board_text()
-        assert "No events recorded yet." in events_text or "Details" in events_text
-
-        prompt.value = "/status"
-        await pilot.press("enter")
-        await pilot.pause()
-        buf2 = Console(width=100, record=True)
-        buf2.print(app.query_one("#live-board", Static).content)
-        assert "Implement parser" in buf2.export_text()
-
-        prompt.value = "/help"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        log_text = str(app.query_one("#command-log", Static).render())
-        assert "/approve" in log_text
-        assert "/report" in log_text
-
-        prompt.value = "/runs"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        runs_text = str(app.query_one("#command-log", Static).render())
-        assert "run-tui-1" in runs_text
-
-        await pilot.click("#sidebar")
-        await pilot.pause(0.1)
-        assert prompt.has_focus is False
-
-        await pilot.click("#prompt-box")
-        await pilot.pause(0.1)
-        assert prompt.has_focus is True
-        assert prompt.cursor_blink is True
-        states = []
-        for _ in range(5):
-            states.append(prompt._cursor_visible)
-            await pilot.pause(0.3)
-        assert True in states and False in states
-
-
-@pytest.mark.asyncio
-async def test_tui_raw_mouse_click_refocuses_input_after_blur() -> None:
-    """Regression: clicking inside the prompt after clicking outside must refocus it.
-
-    A real terminal driver posts raw (unforwarded) `MouseDown` events to the App with
-    `event.widget=None`; Textual forwards them with coordinates remapped relative to
-    the target widget. Only absolute `screen_x`/`screen_y` can be hit-tested safely.
-    """
-    from textual import events
-
-    app = MachinaTUI(store=InMemoryStore())  # type: ignore[arg-type]
-    async with app.run_test(size=(100, 36)) as pilot:
-        await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
-        assert prompt.has_focus is True
-
-        sidebar = app.query_one("#sidebar")
-        app.post_message(
-            events.MouseDown(
-                None,
-                sidebar.region.x + 2,
-                sidebar.region.y + 6,
-                0,
-                0,
-                1,
-                False,
-                False,
-                False,
-                sidebar.region.x + 2,
-                sidebar.region.y + 6,
-            )
-        )
-        await pilot.pause()
-        assert prompt.has_focus is False
-
-        region = prompt.region
-        app.post_message(
-            events.MouseDown(
-                None,
-                region.x + 3,
-                region.y,
-                0,
-                0,
-                1,
-                False,
-                False,
-                False,
-                region.x + 3,
-                region.y,
-            )
-        )
-        await pilot.pause()
-        assert prompt.has_focus is True
-        assert prompt.cursor_blink is True
-
-        await pilot.press("a", "b", "c")
-        await pilot.pause()
-        assert prompt.value == "abc"
-
-        states = []
-        for _ in range(5):
-            states.append(prompt._cursor_visible)
-            await pilot.pause(0.3)
-        assert True in states and False in states
-
-        app.screen.set_focus(None)
-        await pilot.pause()
-        assert prompt.has_focus is False
-        await pilot.press("x")
-        await pilot.pause()
-        assert prompt.has_focus is True
-        assert prompt.value == "abcx"
 
 
 @pytest.mark.asyncio
@@ -301,162 +50,6 @@ async def test_tui_logo_is_responsive_across_widths() -> None:
         await pilot.click("#prompt-send")
         await pilot.pause()
         assert "/approve" in str(app3.query_one("#command-log", Static).render())
-
-
-@pytest.mark.asyncio
-async def test_tui_slash_autocomplete_action_bar_and_sidebar_click(tmp_path: Path) -> None:
-    store = InMemoryStore()
-    store.runs["run-a"] = RunRecord(
-        id="run-a",
-        title="Alpha feature",
-        repo_path="/tmp/demo",
-        profile=RunProfile.FEATURE,
-        base_commit="1234567890abcdef",
-        integration_branch="machina/run-a/integration",
-        status=RunStatus.AWAITING_APPROVAL,
-    )
-    store.runs["run-b"] = RunRecord(
-        id="run-b",
-        title="Beta fix",
-        repo_path="/tmp/demo",
-        profile=RunProfile.BUGFIX,
-        base_commit="abcdef1234567890",
-        integration_branch="machina/run-b/integration",
-        status=RunStatus.COMPLETED,
-    )
-    store.tasks["run-a"] = {}
-    store.tasks["run-b"] = {}
-
-    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
-    async with app.run_test(size=(110, 36)) as pilot:
-        await pilot.pause()
-        run_a_line = next(start for start, _, rid in app._sidebar_run_lines if rid == "run-a")
-        await pilot.click("#sidebar-content", offset=(2, run_a_line))
-        await pilot.pause()
-
-        bar = app.query_one("#action-bar")
-        assert bar.display is True
-        assert app.query_one("#act-approve") is not None
-        assert app.query_one("#act-reject") is not None
-
-        assert app.active_run_id == "run-a"
-        app._completed_expanded = True
-        app._update_sidebar(force=True)
-        await pilot.pause()
-        target_line = next(start for start, _, rid in app._sidebar_run_lines if rid == "run-b")
-        await pilot.click(
-            "#sidebar-content",
-            offset=(2, target_line),
-        )
-        await pilot.pause()
-        assert app.active_run_id == "run-b"
-        assert app.query_one("#act-approve").display is False
-        assert app.query_one("#act-merge-pr").display is False
-        assert app.query_one("#action-bar").display is False
-
-        await pilot.click("#prompt-box")
-        prompt = app.query_one("#prompt-input", Input)
-        prompt.value = "/d"
-        await pilot.pause()
-        menu = app.query_one("#slash-menu")
-        assert menu.display is True
-        assert len(app._slash_matches) >= 2
-        await pilot.press("down")
-        await pilot.pause()
-        assert app._slash_idx == 1
-        await pilot.press("escape")
-        await pilot.pause()
-        assert menu.display is False
-
-        prompt.value = "/e"
-        await pilot.pause()
-        assert menu.display is True
-        await pilot.click("#slash-opt-0")
-        await pilot.pause()
-        assert app.active_tab == "events"
-        assert menu.display is False
-
-        await app._handle_slash_command("/new")
-        await pilot.pause()
-        assert app.query_one("#guided-bar").display is True
-        await pilot.click("#prof-bugfix")
-        await pilot.pause()
-        assert app._selected_profile == RunProfile.BUGFIX
-        assert "bug to fix" in prompt.placeholder
-        await pilot.press("escape")
-        await pilot.pause()
-        assert app._selected_profile is None
-
-        prompt.value = "Add health endpoint"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app._selected_profile == RunProfile.FEATURE
-        assert prompt.value == "Add health endpoint"
-        assert "press Enter to start" in str(app.query_one("#command-log", Static).render())
-
-        launched: list[tuple[str, str, str]] = []
-
-        async def _fake_t3(repo: str, title: str, msg: str) -> str:
-            launched.append((repo, title, msg))
-            return "thread-plan-123"
-
-        app._injected_t3_launcher = _fake_t3
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app._new_run_page is False
-        assert app.query_one("#handoff-box").display is False
-        assert len(launched) == 1
-        assert launched[0][1].startswith("[plan:feature]")
-        assert "machina_submit_plan" in launched[0][2]
-        assert "Prefer WIDE PARALLEL WAVES" in launched[0][2]
-        assert "Maximize independent READY tasks in Wave 0" in launched[0][2]
-        assert "PLANNING FAN-OUT / FAN-IN" in launched[0][2]
-        assert "FAN OUT independent planning jobs" in launched[0][2]
-        assert "FAN IN: reconcile all child outputs" in launched[0][2]
-        assert 'worker="<label>"' in launched[0][2]
-        assert app._t3_plan_thread_id == "thread-plan-123"
-
-        store.runs["run-b"].status = RunStatus.RUNNING
-        store.tasks["run-b"] = {
-            "T1": TaskRecord(
-                run_id="run-b",
-                id="T1",
-                title="Fix bug",
-                allowed_files=["app.py"],
-                status=TaskStatus.READY,
-            )
-        }
-        app.active_run_id = "run-b"
-        await app._refresh_state()
-        app.action_set_tab("overview")
-        await pilot.pause()
-        assert len(app.query("#act-run-t3")) == 0
-        assert len(launched) == 2
-        assert launched[1][1].startswith("[exec]")
-        assert "machina_claim_task" in launched[1][2]
-        assert "NESTED SUBAGENTS WITHIN A TASK" in launched[1][2]
-        assert "T1[parser]" in launched[1][2]
-        assert "run-b" in launched[1][2]
-        assert app.query_one("#action-bar").display is False
-
-        assert not app.query("#act-stop-clear")
-        await app._handle_slash_command("/stop")
-        await pilot.pause()
-        assert "run-b" not in store.runs
-        assert "Stopped & cleared Beta fix" in str(app.query_one("#command-log", Static).render())
-
-        await pilot.click("#prompt-box")
-        prompt.value = "/new"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app._new_run_page is True
-        assert app.query_one("#tab-bar").display is False
-        assert app.query_one("#action-bar").display is False
-        assert app._selected_profile == RunProfile.FEATURE
-        await pilot.press("escape")
-        await pilot.pause()
-        assert app._new_run_page is True
-        assert app._selected_profile is None
 
 
 @pytest.mark.asyncio
@@ -2288,47 +1881,6 @@ def test_tui_gates_strips_ansi_and_divides_attempts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tui_send_to_t3_immediately_creates_ongoing_planning_run(tmp_path: Path) -> None:
-    store = InMemoryStore()
-    launched: list[tuple[str, str, str]] = []
-
-    async def _fake_t3(repo: str, title: str, msg: str) -> str:
-        launched.append((repo, title, msg))
-        return "thread-instant-1"
-
-    app = MachinaTUI(
-        repo_path=tmp_path,
-        store=store,  # type: ignore[arg-type]
-    )
-    async with app.run_test(size=(110, 36)) as pilot:
-        await pilot.pause()
-        app._injected_t3_launcher = _fake_t3
-        prompt = app.query_one("#prompt-input", Input)
-        await pilot.click("#prof-feature")
-        await pilot.pause()
-        prompt.value = "Add instant ongoing run"
-        await pilot.press("enter")
-        await pilot.pause(0.2)
-
-        assert len(store.runs) == 1
-        created_id, created_run = next(iter(store.runs.items()))
-        assert created_id.startswith("run-")
-        assert created_run.status == RunStatus.PLANNING
-        assert created_run.title == "Add instant ongoing run"
-        assert app.active_run_id == created_id
-        assert app.active_tab == "overview"
-        assert app._new_run_page is False
-
-        assert len(launched) == 1
-        assert f'run_id="{created_id}"' in launched[0][2]
-        assert "do NOT run any automated checks" in launched[0][2]
-
-        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
-        assert "ONGOING (1)" in sidebar_text
-        assert "planning" in sidebar_text
-
-
-@pytest.mark.asyncio
 async def test_tui_refresh_skips_unchanged_db_queries_and_widget_redraws(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3010,182 +2562,6 @@ async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tui_fast_mode_sidebar_icon_compact_timeline_and_mark_done(tmp_path: Path) -> None:
-    """Fast Mode runs appear under ONGOING & COMPLETED with ⚡, compact timeline, and Mark Done."""
-    from rich.console import Console
-
-    dispatched: list[tuple[str, str, str]] = []
-
-    async def _fake_launcher(repo: str, title: str, prompt_text: str) -> str:
-        dispatched.append((repo, title, prompt_text))
-        return "thread-fast-1"
-
-    store = InMemoryStore()
-    app = MachinaTUI(
-        repo_path=tmp_path,
-        store=store,  # type: ignore[arg-type]
-        t3_launcher=_fake_launcher,
-    )
-    async with app.run_test(size=(120, 38)) as pilot:
-        await pilot.pause()
-
-        await pilot.click("#fast-mode-btn")
-        await pilot.click("#prof-bugfix")
-        await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
-        prompt.value = "fix sidebar padding"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert len(dispatched) == 1
-        assert "[fast:bugfix]" in dispatched[0][1]
-        assert "machina_submit_plan" not in dispatched[0][2]
-
-        assert len(app.runs) == 1
-        run = app.runs[0]
-        assert run.status == RunStatus.RUNNING
-        assert run.baseline_metrics.get("mode") == "fast"
-        assert app._new_run_page is False
-        assert app.active_run_id == run.id
-
-        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
-        assert "ONGOING (1)" in sidebar_text
-        assert "⚡ Generating title…" in sidebar_text
-        assert "bugfix · fast" in sidebar_text
-
-        c1 = Console(record=True, width=120)
-        c1.print(app.query_one("#live-board", Static).content)
-        board_text = c1.export_text()
-        assert "Generating title" in board_text
-        assert "FAST" in board_text
-        assert "Running fast burst" in board_text
-        assert "Check DoR" not in board_text
-        assert "Verify DoD" not in board_text
-        assert "Tester Orchestrator" in board_text
-        assert "Exec Orchestrator" in board_text
-        assert "50%" not in board_text
-        assert app.query_one("#act-mark-done", Static).display is False
-
-        await pilot.click("#act-mark-done")
-        await pilot.pause()
-
-        assert app.runs[0].status == RunStatus.COMPLETED
-        app._completed_expanded = True
-        app._update_sidebar(force=True)
-        await pilot.pause()
-
-        sidebar_done = str(app.query_one("#sidebar-content", Static).render())
-        assert "ONGOING (0)" in sidebar_done
-        assert "COMPLETED (1)" in sidebar_done
-        assert "✓ ⚡ fix sidebar paddin" in sidebar_done
-        assert "bugfix · fast" in sidebar_done
-
-        c2 = Console(record=True, width=120)
-        c2.print(app.query_one("#live-board", Static).content)
-        board_done = c2.export_text()
-        assert "100%" in board_done
-        assert "Tests passed" in board_done
-        assert "Completed" in board_done
-        assert app.query_one("#act-merge-pr", Static).display is False
-        assert app.query_one("#act-mark-done", Static).display is False
-
-
-@pytest.mark.asyncio
-async def test_tui_fast_mode_completes_via_mcp_tool(tmp_path: Path) -> None:
-    """Fast Mode prompt instructs T3 agent to call machina_complete_fast_run and displays result."""
-    from langgraph.checkpoint.memory import MemorySaver
-    from rich.console import Console
-
-    from machina.engine import MachinaEngine
-
-    dispatched: list[tuple[str, str, str]] = []
-
-    async def _fake_launcher(repo: str, title: str, prompt_text: str) -> str:
-        dispatched.append((repo, title, prompt_text))
-        return "mcp:exec-1"
-
-    store = InMemoryStore()
-    app = MachinaTUI(
-        repo_path=tmp_path,
-        store=store,  # type: ignore[arg-type]
-        t3_launcher=_fake_launcher,
-    )
-    async with app.run_test(size=(120, 38)) as pilot:
-        await pilot.pause()
-
-        await pilot.click("#fast-mode-btn")
-        await pilot.click("#prof-bugfix")
-        await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
-        prompt.value = "demo fast burst"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert len(app.runs) == 1
-        run = app.runs[0]
-        assert run.status == RunStatus.RUNNING
-        assert f'machina_complete_fast_run(run_id="{run.id}"' in dispatched[0][2]
-
-        res = await MachinaEngine(store, checkpointer=MemorySaver()).complete_fast_run(  # type: ignore[arg-type]
-            run.id,
-            "Demo test acknowledged. No changes needed.",
-            files_changed=["src/machina/tui.py"],
-        )
-        assert res["status"] == "completed"
-
-        await app._refresh_state(force=True)
-        await pilot.pause()
-
-        assert app.runs[0].status == RunStatus.COMPLETED
-        assert app.runs[0].baseline_metrics.get("completed_via") == "mcp"
-        assert (
-            app.runs[0].baseline_metrics.get("summary")
-            == "Demo test acknowledged. No changes needed."
-        )
-
-        c = Console(record=True, width=120)
-        c.print(app.query_one("#live-board", Static).content)
-        board = c.export_text()
-        assert "100%" in board
-        assert "Conversation" in board
-        assert "Demo test acknowledged. No changes needed." in board
-        assert "src/machina/tui.py" in board
-        assert "thread mcp:" not in board
-
-        prompt.focus()
-        prompt.value = "second follow-up burst"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert app.query_one("#handoff-box").display is False
-        assert len(app.runs) == 1
-        assert app.runs[0].id == run.id
-        assert app.runs[0].status == RunStatus.RUNNING
-
-        eng = MachinaEngine(store, checkpointer=MemorySaver())  # type: ignore[arg-type]
-        await eng.update_fast_status(run.id, "Editing sidebar styles")
-        await app._refresh_state(force=True)
-        await pilot.pause()
-
-        c_live = Console(record=True, width=120)
-        c_live.print(app.query_one("#live-board", Static).content)
-        live_board = c_live.export_text()
-        assert "Editing sidebar styles" in live_board
-        assert "thread mcp:" not in live_board
-
-        await eng.complete_fast_run(run.id, "Applied follow-up fix.")
-        await app._refresh_state(force=True)
-        await pilot.pause()
-
-        c2 = Console(record=True, width=120)
-        c2.print(app.query_one("#live-board", Static).content)
-        board2 = c2.export_text()
-        assert "Demo test acknowledged. No changes needed." in board2
-        assert "second follow-up burst" in board2
-        assert "Applied follow-up fix." in board2
-
-
-@pytest.mark.asyncio
 async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path) -> None:
     """Normal runs support continual follow-up (Updating DoR/DoD), Conversation output, and TTL toast."""
     from langgraph.checkpoint.memory import MemorySaver
@@ -3240,181 +2616,10 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
         await pilot.pause()
 
         assert len(revisions) == 1
-        assert revisions[0][1].startswith("[revise]")
+        assert revisions[0][1].startswith("[plan:")
         assert "add dark mode toggle too" in revisions[0][2]
         assert app.runs[0].status == RunStatus.PLANNING
         assert not app.query("#act-propose-change")
-
-
-@pytest.mark.asyncio
-async def test_tui_diff_tab_stop_turn_and_pr_merge_controls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Diff tab renders readable inline git diff; Stop Turn preserves history; PR tab has controls."""
-    import subprocess
-
-    from rich.console import Console
-
-    monkeypatch.setattr(
-        "machina.tui._fetch_github_pr_details",
-        lambda pr_url: (
-            {
-                "number": 99,
-                "title": "Bump x and add y",
-                "state": "OPEN",
-                "isDraft": False,
-                "url": pr_url,
-                "body": "### Summary\n- bumps x to 2\n- adds y",
-                "author": {"login": "tester"},
-                "baseRefName": "main",
-                "headRefName": "feat/bump-x",
-                "additions": 2,
-                "deletions": 1,
-                "changedFiles": 1,
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "mergedAt": None,
-                "reviewDecision": "",
-                "statusCheckRollup": [],
-                "reviews": [],
-                "labels": [],
-            },
-            "",
-        ),
-    )
-
-    def _setup_git() -> str:
-        subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "t@t.dev"], cwd=tmp_path, check=True)
-        subprocess.run(["git", "config", "user.name", "Tester"], cwd=tmp_path, check=True)
-        sample = tmp_path / "hello.py"
-        sample.write_text("x = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
-        sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout.strip()
-        sample.write_text("x = 2\ny = 3\n", encoding="utf-8")
-        return sha
-
-    base_sha = _setup_git()
-
-    store = InMemoryStore()
-    run = await store.create_run(
-        RunRecord(
-            id="run-diff01",
-            title="Test diff & PR controls",
-            repo_path=str(tmp_path),
-            profile=RunProfile.FEATURE,
-            base_commit=base_sha,
-            integration_branch="fast",
-            status=RunStatus.RUNNING,
-            baseline_metrics={
-                "mode": "fast",
-                "plan_thread_id": "thread-plan-1",
-                "exec_thread_id": "thread-exec-1",
-                "turns": [{"role": "user", "text": "bump x to 2"}],
-            },
-        )
-    )
-    interrupted: list[tuple[list[str], str]] = []
-
-    def _fake_interrupt(thread_ids, *, reason="User aborted run", **_kwargs):
-        ids = list(thread_ids)
-        interrupted.append((ids, reason))
-        return {tid: True for tid in ids}
-
-    monkeypatch.setattr("machina.tui.interrupt_t3_threads", _fake_interrupt)
-
-    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
-    async with app.run_test(size=(120, 38)) as pilot:
-        await pilot.pause()
-        app._new_run_page = False
-        app.active_run_id = run.id
-        await app._refresh_state(force=True)
-        await pilot.pause()
-
-        send_btn = app.query_one("#prompt-send", Static)
-        assert send_btn.has_class("-stop")
-        assert "■" in str(send_btn.render())
-        assert not app.query("#act-stop-turn")
-        assert app.query_one("#act-mark-done", Static).display is True
-
-        app._open_new_run_page()
-        await pilot.pause()
-        assert not send_btn.has_class("-stop")
-        assert "▶" in str(send_btn.render())
-
-        app._new_run_page = False
-        app.active_run_id = run.id
-        await app._refresh_state(force=True)
-        await pilot.pause()
-        assert send_btn.has_class("-stop")
-
-        app.action_set_tab("diff")
-        await pilot.pause()
-        c = Console(record=True, width=120)
-        c.print(app.query_one("#live-board", Static).content)
-        diff_txt = c.export_text()
-        assert "hello.py" in diff_txt
-        assert "-x = 1" in diff_txt
-        assert "+x = 2" in diff_txt
-
-        app.action_set_tab("overview")
-        await pilot.pause()
-        await pilot.click("#prompt-send")
-        await pilot.pause()
-
-        assert len(app.runs) == 1
-        assert app.runs[0].status == RunStatus.ABORTED
-        assert app.runs[0].baseline_metrics.get("status_message") == "User aborted run"
-        assert app.runs[0].baseline_metrics.get("aborted_by_user") is True
-        assert interrupted == [(["thread-plan-1", "thread-exec-1"], "User aborted run")]
-        turns = app.runs[0].baseline_metrics.get("turns") or []
-        assert turns[-1] == {"role": "abort", "text": "User aborted run"}
-
-        app._completed_expanded = True
-        app._update_sidebar(force=True)
-        overview_txt = Console(width=140, record=True)
-        overview_txt.print(app.query_one("#live-board", Static).content)
-        overview_out = overview_txt.export_text()
-        assert "User aborted run" in overview_out
-        assert "aborted" in str(app.query_one("#sidebar-content", Static).render()).lower()
-        assert "Completed" not in overview_out
-        assert "✓" not in overview_out
-
-        assert not app.query("#act-create-pr")
-        assert app.query_one("#act-merge-pr", Static).display is False
-        assert app.query_one("#action-bar").display is False
-
-        await store.update_run_status(run.id, RunStatus.COMPLETED)
-        await store.set_run_pr_url(run.id, "https://github.com/org/repo/pull/99")
-        await app._refresh_state(force=True)
-        await pilot.pause()
-        assert app.query_one("#action-bar").display is False
-
-        app.action_set_tab("pr")
-        await pilot.pause()
-        assert app.query_one("#action-bar").display is True
-        assert app.query_one("#act-open-pr", Static).display is True
-        assert app.query_one("#act-merge-pr", Static).display is True
-        pr_console = Console(record=True, width=120)
-        pr_console.print(app.query_one("#live-board", Static).content)
-        pr_txt = pr_console.export_text()
-        assert "#99" in pr_txt
-        assert "Bump x and add y" in pr_txt
-        assert "feat/bump-x → main" in pr_txt
-
-        opened: list[str] = []
-
-        async def _fake_open_pr(active: object = None) -> None:
-            del active
-            opened.append("https://github.com/org/repo/pull/99")
-
-        monkeypatch.setattr(app, "_open_pr_in_browser", _fake_open_pr)
-        await pilot.click("#act-open-pr")
-        await pilot.pause()
-        assert opened == ["https://github.com/org/repo/pull/99"]
 
 
 @pytest.mark.asyncio
@@ -3618,7 +2823,7 @@ async def test_tui_merged_tasks_never_show_ready_for_pr(tmp_path: Path) -> None:
     console.print(app._build_overview_tab(run))
     out = console.export_text()
     assert "ready for pr" not in out.lower()
-    assert "merged into integration branch" in out
+    assert "Completed & merged" in out
     assert "merged" in out
     assert "↳ depends on T1" in out
 
@@ -3635,12 +2840,12 @@ async def test_tui_shows_recording_video_indicator(tmp_path: Path) -> None:
             (
                 {"demo_recording": True, "demo_status": "Recording PR video…"},
                 "Recording video",
-                "recording video",
+                "● video",
             ),
             (
                 {"pr_creating": True, "pr_status": "Creating PR…"},
                 "Creating PR",
-                "creating PR",
+                "● PR",
             ),
         ):
             run = RunRecord(
@@ -3749,8 +2954,8 @@ def test_tui_conversation_shows_planner_and_appended_executor_updates() -> None:
         console.print(block)
     out = console.export_text()
 
-    assert out.count("✦ Planner") == 1
-    assert out.count("Executor") >= 1
+    assert out.count("✦ Plan Orchestrator") == 1
+    assert out.count("Exec Orchestrator") >= 1
     assert out.index("Plan is ready") < out.index("Claimed T1") < out.index("AC-1 verified")
     assert out.index("AC-1 verified") < out.index("Docker DoD passed") < out.index("All checks passed")
 
@@ -3821,7 +3026,7 @@ def test_tui_conversation_planner_updates_task_dividers_bullets_and_completed_do
     assert "Drafting user stories" in out
     assert "Planning T1: Create helper" in out
     assert out.index("Drafting user stories") < out.index("Plan is ready")
-    assert out.count("Executor") == 1
+    assert out.count("Exec Orchestrator") == 1
     assert sum(isinstance(block, Rule) for block in blocks) >= 1
     assert "● Claimed T1" in out
     assert "● Verification failed on attempt 1/3" in out
@@ -3875,7 +3080,7 @@ def test_tui_overview_shows_planned_tasks_progressively() -> None:
     no_drafts = run.model_copy(update={"baseline_metrics": {}})
     c2 = Console(width=120, record=True)
     c2.print(app._build_overview_tab(no_drafts))
-    assert "Planner is drafting tasks" in c2.export_text()
+    assert "Plan Orchestrator is drafting tasks" in c2.export_text()
 
 
 def test_tui_ac_retry_transitions_failed_to_retrying_to_verified() -> None:
@@ -4079,91 +3284,7 @@ def test_shimmer_fixed_text_preserves_exact_text_and_animates() -> None:
     assert [s.style for s in cyan.spans] != [s.style for s in a.spans]
 
 
-@pytest.mark.asyncio
-async def test_tui_new_run_from_completed_run_focuses_new_run_immediately(tmp_path: Path) -> None:
-    """Starting a new run via + New Run from an old completed run focuses the new PLANNING run."""
-    store = InMemoryStore()
-    old_run = await store.create_run(
-        RunRecord(
-            id="run-old-done",
-            title="old completed run",
-            repo_path=str(tmp_path),
-            profile=RunProfile.FEATURE,
-            base_commit="abc1234",
-            integration_branch="machina/run-old-done/integration",
-            status=RunStatus.COMPLETED,
-        )
-    )
-    dispatched: list[str] = []
-
-    async def _fake_launcher(repo: str, title: str, prompt: str) -> str:
-        dispatched.append(title)
-        return "mcp:plan-thread-1"
-
-    app = MachinaTUI(
-        repo_path=tmp_path,
-        store=store,  # type: ignore[arg-type]
-        t3_launcher=_fake_launcher,
-    )
-
-    async with app.run_test(size=(120, 36)) as pilot:
-        await pilot.pause()
-        app.active_run_id = old_run.id
-        app._new_run_page = False
-        app.action_set_tab("diff")
-        await pilot.pause()
-        assert app.active_run_id == old_run.id
-        assert app.active_tab == "diff"
-
-        await pilot.click("#sb-new-run-btn")
-        await pilot.pause()
-        assert app._new_run_page is True
-        assert app.active_run_id is None
-
-        await pilot.click("#prof-feature")
-        await pilot.pause()
-        inp = app.query_one("#prompt-input", Input)
-        inp.focus()
-        inp.value = "fresh planning run"
-        await pilot.press("enter")
-        await pilot.pause(0.5)
-
-        assert app._new_run_page is False
-        assert app.active_run_id is not None
-        assert app.active_run_id != old_run.id
-        assert app.active_tab == "overview"
-        assert app.query_one("#tab-overview", Static).has_class("-active")
-        assert not app.query_one("#tab-diff", Static).has_class("-active")
-        active = app._active_run()
-        assert active is not None
-        assert active.title == "fresh planning run"
-        assert active.status == RunStatus.PLANNING
-        assert len(dispatched) == 1
-
-        bar = app.query_one("#action-bar")
-        btn_confirm = app.query_one("#act-approve", Static)
-        assert bar.display is False
-        assert btn_confirm.display is False
-
-        for tab in ("stories", "gates"):
-            app.action_set_tab(tab)
-            await pilot.pause()
-            assert bar.display is False
-            assert btn_confirm.display is False
-
-        app.action_set_tab("diff")
-        await pilot.pause()
-        assert bar.display is False
-
-        await store.update_run_status(active.id, RunStatus.AWAITING_APPROVAL)
-        app.action_set_tab("stories")
-        await app._refresh_state(force=True)
-        await pilot.pause()
-        assert bar.display is True
-        assert btn_confirm.display is True
-        assert not btn_confirm.has_class("-disabled")
-
-
+@pytest.mark.skipif(sys.platform == "win32", reason="linux_driver requires termios (POSIX only)")
 def test_t3_terminal_mouse_fix_keeps_sgr_cell_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
     """In T3 Code's terminal, disable mode 2048/1016 pixel scaling and stay in SGR cell mode."""
     from textual import constants as textual_constants

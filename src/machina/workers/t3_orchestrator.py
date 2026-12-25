@@ -10,6 +10,7 @@ from langgraph.types import Command
 
 from machina.config import load_config, run_dir
 from machina.engine import MachinaEngine
+from machina.graphs.fast_graph import build_fast_graph, fast_thread_id
 from machina.graphs.sprint_graph import build_sprint_graph, resume_sprint_graph, sprint_thread_id
 from machina.t3_runtime import T3ThreadRuntime
 
@@ -240,12 +241,85 @@ async def summarize_sprint_state(
     return summary
 
 
+async def run_t3_fast(
+    engine: MachinaEngine,
+    run_id: str,
+    *,
+    runtime: T3ThreadRuntime | Any | None = None,
+    repo_path: str | Path | None = None,
+    profile: str | None = None,
+    intent: str = "",
+    title: str = "",
+    prompt_text: str = "",
+    existing_thread_id: str | None = None,
+    provider: str = "",
+    model: str = "",
+    thought_option_id: str = "thought_level",
+    thought_level: str | None = None,
+    timeout_seconds: float = 600.0,
+    poll_interval: float = 0.5,
+    event_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic LangGraph Fast Mode burst via a T3 Code thread."""
+    rt = runtime or T3ThreadRuntime()
+    defaults = await resolve_sprint_defaults(
+        engine,
+        run_id,
+        repo_path=repo_path,
+        profile=profile,
+        intent=intent,
+        title=title,
+        provider=provider,
+        model=model,
+        thought_level=thought_level,
+    )
+    graph = build_fast_graph(
+        engine.store,
+        engine.checkpointer,
+        runtime=rt,
+        event_callback=event_callback,
+    )
+    initial: dict[str, Any] = {
+        "run_id": run_id,
+        "repo_path": defaults["repo_path"],
+        "profile": defaults["profile"],
+        "intent": defaults["intent"],
+        "title": defaults["title"],
+        "prompt_text": prompt_text,
+        "existing_thread_id": existing_thread_id,
+        "provider": defaults["provider"],
+        "model": defaults["model"],
+        "thought_option_id": thought_option_id,
+        "thought_level": defaults["thought_level"],
+        "timeout_seconds": float(timeout_seconds),
+        "poll_interval": float(poll_interval),
+    }
+    try:
+        state = await graph.ainvoke(
+            initial,
+            config={"configurable": {"thread_id": fast_thread_id(run_id)}},
+        )
+    except BaseException:
+        if hasattr(rt, "interrupt_active"):
+            with contextlib.suppress(Exception):
+                await rt.interrupt_active(reason="Machina fast burst cancelled")
+        raise
+    return {
+        "run_id": run_id,
+        "status": str(state.get("status") or "unknown"),
+        "thread_id": str(state.get("thread_id") or ""),
+        "error": str(state.get("error") or ""),
+    }
+
+
 # Re-export for callers that only need the resume helper.
 __all__ = [
     "T3ThreadRuntime",
+    "fast_thread_id",
     "resolve_sprint_defaults",
     "resume_sprint_graph",
     "resume_t3_sprint",
+    "run_t3_fast",
     "run_t3_sprint",
     "sprint_thread_id",
     "summarize_sprint_state",

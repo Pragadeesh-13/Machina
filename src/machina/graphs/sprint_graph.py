@@ -1506,9 +1506,7 @@ def build_sprint_graph(
                 other_unmerged = [
                     t
                     for t in current_tasks
-                    if t.id != task_id
-                    and t.status
-                    not in (TaskStatus.MERGED, TaskStatus.FAILED, TaskStatus.ESCALATED)
+                    if t.id != task_id and t.status != TaskStatus.MERGED
                 ]
                 # Run the Docker integration gate once the final task lands, so all
                 # parallel-wave holdouts are present on the integration branch.

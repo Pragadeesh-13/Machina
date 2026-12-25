@@ -266,10 +266,13 @@ def analyze_worktree_slop(
                 check=False,
                 timeout=15,
             )
-            for ln in (proc.stdout or "").splitlines():
-                clean_ln = ln.strip()
-                if clean_ln and not clean_ln.startswith(("Found ", "[*]", "No fixes")):
-                    ruff_findings.append(clean_ln)
+            if proc.returncode != 0:
+                for ln in (proc.stdout or "").splitlines():
+                    clean_ln = ln.strip()
+                    if clean_ln and not clean_ln.startswith(
+                        ("Found ", "[*]", "No fixes", "All checks passed")
+                    ):
+                        ruff_findings.append(clean_ln)
         except (OSError, subprocess.SubprocessError):
             pass
 

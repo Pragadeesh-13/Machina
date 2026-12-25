@@ -123,21 +123,27 @@ flowchart LR
 
 ## Quick Start
 
-**Requirements:** Python 3.11+, Git, Docker, and [T3 Code](https://t3.codes) (signed in to any model provider).
+**Requirements:** Git, Docker, and [T3 Code](https://t3.codes) (signed in to any model provider).
+
+**Install (one command — no manual virtualenvs):**
 
 ```bash
-# Install once (pick either)
-uv tool install git+https://github.com/Pragadeesh-13/Machina.git
-# or from a local clone:
-git clone https://github.com/Pragadeesh-13/Machina.git && cd Machina && pip install -e .
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.sh | bash
+```
 
-# Launch inside any Git repository
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Pragadeesh-13/Machina/main/install.ps1 | iex
+```
+
+**Launch inside any Git repository:**
+
+```bash
 machina
 ```
 
-**Zero manual setup:** the first time you run `machina` in any Git repository, it automatically starts a local PostgreSQL container, initializes database and checkpoint schemas, builds the offline Docker verification image on first use, detects your repo's lint and test commands, selects your active T3 Code model, and works without any manual MCP configuration.
-
-*(Optional: run `machina setup` once if you want to pre-warm PostgreSQL and the verification Docker image ahead of your first sprint.)*
+On first launch, Machina's **First-Time Setup Gate** automatically starts PostgreSQL, initializes database and checkpoint schemas, builds the offline Docker verification image, and walks you through connecting Machina's MCP server in T3 Code with live auto-detection. Once all checks turn green, Machina opens automatically—and skips the gate on every future launch.
 
 ### Common Commands
 

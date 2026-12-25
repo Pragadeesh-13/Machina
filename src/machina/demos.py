@@ -396,9 +396,27 @@ def _record_via_exec_thread(
 
     thread_id = str(getattr(result, "thread_id", "") or exec_thread_id)
     deadline = time.monotonic() + max(1, demo_cfg.timeout_seconds)
+    last_thread_check = 0.0
     while time.monotonic() < deadline:
         if out_path.exists() and out_path.stat().st_size > 0:
             return out_path, ""
+        # If using the real T3 dispatcher and the thread already finished its turn
+        # without producing the video file, exit early instead of waiting 300s.
+        now = time.monotonic()
+        if dispatch_fn is None and thread_id and (now - last_thread_check) >= 4.0:
+            last_thread_check = now
+            snap = None
+            with suppress(Exception):
+                from machina.t3_runtime import show_t3_thread_snapshot
+
+                snap = show_t3_thread_snapshot(thread_id)
+            if snap is not None and snap.is_terminal:
+                if out_path.exists() and out_path.stat().st_size > 0:
+                    return out_path, ""
+                return (
+                    None,
+                    f"Exec agent (thread {thread_id}) finished without producing {out_path.name}.",
+                )
         time.sleep(0.5)
     detail = f" (thread {thread_id})" if thread_id else ""
     return (

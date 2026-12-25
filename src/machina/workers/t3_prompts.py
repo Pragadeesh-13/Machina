@@ -10,6 +10,22 @@ from __future__ import annotations
 from typing import Any
 
 
+def build_title_prompt(
+    *,
+    run_id: str,
+    intent: str,
+) -> str:
+    """Tiny dedicated prompt for the parallel Title subagent: set a 3-6 word title ASAP."""
+    return (
+        f"You are Machina's Title subagent for run `{run_id}`.\n\n"
+        f"User request:\n{intent}\n\n"
+        "Your ONLY job is to rephrase this request into a crisp 3-6 word title (max 45 chars) "
+        f'and immediately call `machina_set_title(run_id="{run_id}", title="<short title>")` '
+        f'(or run `machina set-title "{run_id}" "<short title>"` if MCP is unavailable).\n'
+        "Do NOT inspect files, do NOT plan, and do NOT write code. Call it once and stop."
+    )
+
+
 def build_plan_prompt(
     *,
     run_id: str,
@@ -25,10 +41,10 @@ def build_plan_prompt(
         f"(`{profile}`) in `{repo_path}`.\n\n"
         f"User request:\n{intent}\n\n"
         f"{title_note}"
-        f"FIRST STEP: immediately call `machina_set_title(run_id=\"{run_id}\", "
-        'title="<short 3-6 word summary>")` so the UI updates from "Generating title..." right away.\n\n'
         "Inspect the repository (conventions, tests, entrypoints) and produce a complete Agile "
-        "plan. Do not implement application code or run Docker gates.\n\n"
+        "plan. Do not implement application code or run Docker gates.\n"
+        "As you draft each task, call `machina_plan_task(run_id=\""
+        f"{run_id}\", task_id=\"T1\", title=\"...\")` so the Tasks panel updates live.\n\n"
         "Required deliverables passed to `machina_submit_plan`:\n"
         "- `stories`: user stories with Given/When/Then acceptance criteria.\n"
         "- `contract`: exact, unambiguous interface contract that BOTH Tester and Exec treat "

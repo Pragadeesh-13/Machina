@@ -12,13 +12,21 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 }
 
-# 2. Release any existing machina binary/tool locks before upgrading
+# 2. Ensure `ffmpeg` is installed (used for optional PR demo video recording)
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "Installing ffmpeg via winget..." -ForegroundColor Cyan
+        winget install --id Gyan.FFmpeg -e --silent --accept-package-agreements --accept-source-agreements 2>$null | Out-Null
+    }
+}
+
+# 3. Release any existing machina binary/tool locks before upgrading
 Get-Process -Name "machina" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.ExecutablePath -like "*\uv\tools\machina\*" -or $_.CommandLine -like "*machina.mcp_server*" } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-# 3. Install Machina globally in an isolated tool environment on PATH
+# 4. Install Machina globally in an isolated tool environment on PATH
 Write-Host "Installing Machina..." -ForegroundColor Cyan
 uv tool install --force --python ">=3.11" --from "git+https://github.com/Pragadeesh-13/Machina.git" machina
 if ($LASTEXITCODE -ne 0) {

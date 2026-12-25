@@ -1444,6 +1444,12 @@ class MachinaTUI(App[None]):
                     with contextlib.suppress(Exception):
                         async with MachinaStore():
                             pass
+                else:
+                    self._setup_checks = [
+                        pg_res if c.name == "PostgreSQL" else c
+                        for c in self._setup_checks
+                    ]
+                    self._render_setup_gate()
             finally:
                 self._setup_auto_busy.discard("PostgreSQL")
 

@@ -83,10 +83,20 @@ def test_run_command_exact_argv() -> None:
 def test_find_compose_dir_checks_repo_root_only(tmp_path: Path) -> None:
     nested = tmp_path / "nested"
     nested.mkdir()
-    (nested / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (nested / "docker-compose.yml").write_text(
+        "services:\n  postgres:\n    container_name: machina-postgres\n",
+        encoding="utf-8",
+    )
     assert find_compose_dir(tmp_path) is None
 
-    (tmp_path / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    # Unrelated project docker-compose.yml must NOT be hijacked
+    (tmp_path / "compose.yaml").write_text("services:\n  db:\n    image: postgres\n", encoding="utf-8")
+    assert find_compose_dir(tmp_path) is None
+
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n  postgres:\n    container_name: machina-postgres\n",
+        encoding="utf-8",
+    )
     assert find_compose_dir(tmp_path) == tmp_path.resolve()
 
 
@@ -110,7 +120,10 @@ def test_start_postgres_service_without_compose_uses_builtin_run(tmp_path: Path)
 
 
 def test_start_postgres_service_prefers_repo_compose(tmp_path: Path) -> None:
-    (tmp_path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  postgres:\n    container_name: machina-postgres\n",
+        encoding="utf-8",
+    )
     command = ["docker", "compose", "up", "-d"]
     docker = FakeDocker([_completed(command)])
 
@@ -124,7 +137,10 @@ def test_start_postgres_service_prefers_repo_compose(tmp_path: Path) -> None:
 
 
 def test_start_postgres_service_compose_failure_raises_with_detail(tmp_path: Path) -> None:
-    (tmp_path / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n  postgres:\n    container_name: machina-postgres\n",
+        encoding="utf-8",
+    )
     command = ["docker", "compose", "up", "-d"]
     docker = FakeDocker([_completed(command, 1, stderr="compose boom")])
 
@@ -137,6 +153,7 @@ def test_start_postgres_service_recovers_from_container_name_conflict(
 ) -> None:
     run_cmd = postgres_run_command(postgres_settings_from_url(URL))
     start_cmd = ["docker", "start", "machina-postgres"]
+    port_cmd = ["docker", "port", "machina-postgres", "5432/tcp"]
     docker = FakeDocker(
         [
             _completed(
@@ -148,23 +165,27 @@ def test_start_postgres_service_recovers_from_container_name_conflict(
                 ),
             ),
             _completed(start_cmd),
+            _completed(port_cmd, stdout="0.0.0.0:55432\n"),
         ]
     )
 
     result = start_postgres_service(tmp_path, database_url=URL, run_fn=docker)
 
     assert result == "start"
-    assert [call[0] for call in docker.calls] == [run_cmd, start_cmd]
+    assert [call[0] for call in docker.calls] == [run_cmd, start_cmd, port_cmd]
     assert "cwd" not in docker.calls[1][1]
 
 
 def test_start_postgres_service_raises_when_start_also_fails(tmp_path: Path) -> None:
     run_cmd = postgres_run_command(postgres_settings_from_url(URL))
     start_cmd = ["docker", "start", "machina-postgres"]
+    rm_cmd = ["docker", "rm", "-f", "machina-postgres"]
     docker = FakeDocker(
         [
             _completed(run_cmd, 125, stderr="Conflict: container name already in use"),
             _completed(start_cmd, 1, stderr="start exploded"),
+            _completed(rm_cmd),
+            _completed(run_cmd, 125, stderr="recreate exploded"),
         ]
     )
 
@@ -174,6 +195,7 @@ def test_start_postgres_service_raises_when_start_also_fails(tmp_path: Path) -> 
     message = str(exc_info.value)
     assert "already in use" in message
     assert "start exploded" in message
+    assert "recreate exploded" in message
 
 
 def test_start_postgres_service_non_conflict_failure_does_not_start(tmp_path: Path) -> None:

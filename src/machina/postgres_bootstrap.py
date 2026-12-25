@@ -67,11 +67,17 @@ def postgres_run_command(settings: PostgresContainerSettings) -> list[str]:
 
 
 def find_compose_dir(repo_path: Path) -> Path | None:
-    """Return the resolved repository root when it contains a compose file."""
+    """Return the resolved repository root only when its compose file defines Machina's Postgres."""
     root = repo_path.resolve()
     for filename in ("docker-compose.yml", "compose.yaml"):
-        if (root / filename).exists():
-            return root
+        candidate = root / filename
+        if candidate.exists():
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if DEFAULT_POSTGRES_CONTAINER in text:
+                return root
     return None
 
 
@@ -137,8 +143,22 @@ def start_postgres_service(
 
     start_proc = _invoke(["docker", "start", DEFAULT_POSTGRES_CONTAINER])
     if start_proc.returncode == 0:
-        return "start"
+        # Verify the existing container is bound to the expected host port; if it
+        # was created on an older/conflicting port (e.g. 5432), recreate it cleanly
+        # while keeping the persistent `machina_pgdata` volume intact.
+        port_proc = _invoke(["docker", "port", DEFAULT_POSTGRES_CONTAINER, "5432/tcp"])
+        port_out = (port_proc.stdout or "").strip()
+        if not port_out or f":{settings.port}" in port_out:
+            return "start"
+    # Existing `machina-postgres` container failed to start (e.g. bound to an
+    # occupied port like 5432) or uses a different port -> recreate on settings.port.
+    _invoke(["docker", "rm", "-f", DEFAULT_POSTGRES_CONTAINER])
+    retry_proc = _invoke(postgres_run_command(settings))
+    if retry_proc.returncode == 0:
+        return "run"
     start_detail = _output_detail(start_proc)
+    retry_detail = _output_detail(retry_proc)
     raise RuntimeError(
-        f"docker run failed: {run_detail}; docker start failed: {start_detail}"
+        f"docker run failed: {run_detail}; docker start failed: {start_detail}; "
+        f"recreate failed: {retry_detail}"
     )

@@ -687,6 +687,40 @@ class MachinaEngine:
             "holdouts_status": final_metrics["holdouts_status"],
         }
 
+    @staticmethod
+    def _summarize_failure_trace(trace: str, max_len: int = 110) -> str:
+        """Extract a concise 1-line `<gate>: <detail>` summary from a sanitized DoD trace."""
+        raw = (trace or "").strip()
+        if not raw:
+            return ""
+        gate_name = ""
+        detail = ""
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        for ln in lines:
+            m = re.match(r"^===\s*([a-zA-Z0-9_-]+)\s*\(exit\s+\d+\)\s*===$", ln)
+            if m:
+                gate_name = m.group(1)
+                continue
+            if ln.startswith(("E   ", "AssertionError", "FAILED ", "ERROR ", "ModuleNotFoundError")):
+                detail = re.sub(r"^E\s+", "", ln)
+                break
+        if not detail:
+            for ln in lines:
+                if ln.startswith(("===", "platform ", "rootdir:", "configfile:", "testpaths:", "plugins:", "asyncio:", "collected ")):
+                    continue
+                if set(ln) <= {"=", "-", "_"}:
+                    continue
+                detail = ln
+                break
+        if gate_name and detail:
+            combined = f"{gate_name}: {detail}"
+        else:
+            combined = detail or gate_name
+        combined = " ".join(combined.split())
+        if len(combined) > max_len:
+            return combined[: max_len - 1].rstrip() + "…"
+        return combined
+
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""
         run = await self.store.get_run(run_id)
@@ -740,15 +774,17 @@ class MachinaEngine:
         else:
             attempts_now = int(state.get("attempts") or attempt_num)
             max_now = int(state.get("max_retries") or max_retries)
+            reason = self._summarize_failure_trace(str(state.get("sanitized_trace") or ""))
+            reason_suffix = f" ({reason})" if reason else ""
             if attempts_now < max_now:
                 status_msg = (
-                    f"Verification failed on attempt {attempts_now}/{max_now} — "
-                    "fixing issues & retrying…"
+                    f"Verification failed on attempt {attempts_now}/{max_now}"
+                    f"{reason_suffix} — retrying…"
                 )
             else:
                 status_msg = (
-                    f"Verification failed on attempt {attempts_now}/{max_now} — "
-                    "escalating for manual fix…"
+                    f"Verification failed on attempt {attempts_now}/{max_now}"
+                    f"{reason_suffix} — escalating for manual fix…"
                 )
         await self.update_task_status(run_id, task_id, status_msg)
         task = await self.store.get_task(run_id, task_id)

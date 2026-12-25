@@ -1243,8 +1243,13 @@ def build_sprint_graph(
             else:
                 consecutive_holdout_failures = 0
 
-            if consecutive_holdout_failures >= 2 and not arbiter_used:
+            if consecutive_holdout_failures >= 1 and not arbiter_used:
                 arbiter_used = True
+                await _update_task_status(
+                    run_id,
+                    task_id,
+                    "Neutral Arbiter reviewing holdout failure…",
+                )
                 arbiter_prompt = build_arbiter_prompt(
                     run_id=run_id,
                     task_id=task_id,
@@ -1401,6 +1406,11 @@ def build_sprint_graph(
                                     max_recorded = int(verify.get("max_retries") or max_retries)
                         elif hint:
                             arbiter_hint = hint
+                            await _update_task_status(
+                                run_id,
+                                task_id,
+                                f"Neutral Arbiter hint: {hint[:140]}",
+                            )
                 except T3ThreadCancelled as exc:
                     await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
                     return {
@@ -1460,11 +1470,6 @@ def build_sprint_graph(
                         }
                     ],
                 }
-            await _update_task_status(
-                run_id,
-                task_id,
-                f"Verification failed (attempt {attempt}/{max_retries}) — retrying with T3 worker.",
-            )
 
         await _set_worker(run_id, task_id, status="verified", thread_ids=thread_ids)
         await _event(

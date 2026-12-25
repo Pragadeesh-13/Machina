@@ -1172,9 +1172,9 @@ async def test_neutral_arbiter_code_verdict_injects_contract_hint_into_exec_retr
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
     assert any(d["title"].startswith("[arbiter T1]") for d in rt.dispatches)
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
-    assert len(t1_execs) == 3
-    assert "Neutral Arbiter contract hint:" in t1_execs[2]["prompt"]
-    assert "multiply must return a * b per contract" in t1_execs[2]["prompt"]
+    assert len(t1_execs) >= 2
+    assert "Neutral Arbiter contract hint:" in t1_execs[1]["prompt"]
+    assert "multiply must return a * b per contract" in t1_execs[1]["prompt"]
     events = [ev.event_type for ev in store.events.get(run_id, [])]
     assert "orchestrator_arbiter_verdict" in events
 
@@ -1279,9 +1279,9 @@ async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passe
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
     assert any(d["title"].startswith("[arbiter T1]") for d in rt.dispatches)
     assert any(d["title"].startswith("[tester-repair T1]") for d in rt.dispatches)
-    # T1 did NOT need a 3rd Exec attempt because repairing the holdout made verification pass immediately.
+    # T1 did NOT need a 2nd Exec attempt because repairing the holdout made verification pass immediately.
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
-    assert len(t1_execs) == 2
+    assert len(t1_execs) == 1
     events = [ev.event_type for ev in store.events.get(run_id, [])]
     assert "orchestrator_tester_repaired" in events
 

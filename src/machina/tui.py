@@ -8933,20 +8933,26 @@ class MachinaTUI(App[None]):
                 self._planning_in_progress = False
                 self._plan_started_at = None
                 self._update_agent_thread_status()
-                err_msg = f"✗ Orchestrator error: {exc}"
+                user_msg = "✗ Sprint stopped due to an internal error (see Events tab for details)."
+                exc_detail = str(exc)[:800]
                 with contextlib.suppress(Exception):
                     async def _mark_err(s: MachinaStore) -> None:
                         await s.update_run_status(run_id, RunStatus.FAILED)
+                        await s.append_event(
+                            run_id,
+                            "orchestrator_error",
+                            {"error": exc_detail},
+                        )
                         await MachinaEngine(s).record_run_output(
                             run_id,
-                            err_msg,
+                            user_msg,
                             role="status",
                             agent="executor",
                         )
 
                     await self._with_store(_mark_err, retry=False)
                     await self._refresh_state(force=True)
-                self._show(Text(err_msg, style="#f38ba8"), ttl=12.0)
+                self._show(Text(user_msg, style="#f38ba8"), ttl=8.0)
                 return {"run_id": run_id, "status": "failed", "error": str(exc)}
             finally:
                 if self._orchestrator_tasks.get(run_id) is asyncio.current_task():

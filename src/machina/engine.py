@@ -688,38 +688,37 @@ class MachinaEngine:
         }
 
     @staticmethod
-    def _summarize_failure_trace(trace: str, max_len: int = 110) -> str:
-        """Extract a concise 1-line `<gate>: <detail>` summary from a sanitized DoD trace."""
+    def _summarize_failure_trace(trace: str) -> str:
+        """Return a clean, user-friendly label for which verification gate failed."""
         raw = (trace or "").strip()
         if not raw:
             return ""
-        gate_name = ""
-        detail = ""
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        for ln in lines:
-            m = re.match(r"^===\s*([a-zA-Z0-9_-]+)\s*\(exit\s+\d+\)\s*===$", ln)
-            if m:
-                gate_name = m.group(1)
+        gate_labels = {
+            "lint": "Lint check failed",
+            "typecheck": "Typecheck failed",
+            "test": "Unit tests failed",
+            "holdout": "Holdout tests failed",
+            "benchmark": "Benchmark target missed",
+            "bugfix_red_first": "Bugfix repro check failed",
+            "baseline_test": "Baseline tests failed",
+        }
+        low = raw.lower()
+        if "timed out" in low:
+            return "Docker verification timed out"
+        failed_labels: list[str] = []
+        for ln in raw.splitlines():
+            m = re.match(r"^===\s*([a-zA-Z0-9_-]+)\s*\(exit\s+(\d+)\)\s*===$", ln.strip())
+            if not m:
                 continue
-            if ln.startswith(("E   ", "AssertionError", "FAILED ", "ERROR ", "ModuleNotFoundError")):
-                detail = re.sub(r"^E\s+", "", ln)
-                break
-        if not detail:
-            for ln in lines:
-                if ln.startswith(("===", "platform ", "rootdir:", "configfile:", "testpaths:", "plugins:", "asyncio:", "collected ")):
-                    continue
-                if set(ln) <= {"=", "-", "_"}:
-                    continue
-                detail = ln
-                break
-        if gate_name and detail:
-            combined = f"{gate_name}: {detail}"
-        else:
-            combined = detail or gate_name
-        combined = " ".join(combined.split())
-        if len(combined) > max_len:
-            return combined[: max_len - 1].rstrip() + "…"
-        return combined
+            gate_key = m.group(1).lower()
+            exit_code = int(m.group(2))
+            if exit_code in (125, 126, 127):
+                lbl = "Docker environment error"
+            else:
+                lbl = gate_labels.get(gate_key, f"{m.group(1)} check failed")
+            if lbl not in failed_labels:
+                failed_labels.append(lbl)
+        return ", ".join(failed_labels) if failed_labels else "Docker verification failed"
 
     async def verify_task(self, run_id: str, task_id: str) -> dict[str, Any]:
         """Resume a task's `task_graph` to run the Docker DoD gate."""

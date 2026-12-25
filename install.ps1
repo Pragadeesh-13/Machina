@@ -12,8 +12,11 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 }
 
-# 2. Stop any existing machina binary locks before upgrading
+# 2. Release any existing machina binary/tool locks before upgrading
 Get-Process -Name "machina" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -like "*\uv\tools\machina\*" -or $_.CommandLine -like "*machina.mcp_server*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # 3. Install Machina globally in an isolated tool environment on PATH
 Write-Host "Installing Machina..." -ForegroundColor Cyan

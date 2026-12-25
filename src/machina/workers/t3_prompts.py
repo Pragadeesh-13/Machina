@@ -241,9 +241,11 @@ def build_code_review_prompt(
         "set verdict='code' and write a concise, actionable hint for Exec. NEVER quote holdout "
         "file names, test names, or test source code in the hint.\n"
         "- If a holdout test contradicts the contract or asserts behavior not required by the "
-        "contract, set verdict='holdout' and explain exactly what the Tester must fix in the holdout.\n\n"
+        "contract, set verdict='holdout' and explain exactly what the Tester must fix in the holdout.\n"
+        "- If the plan or interface contract itself is ambiguous/contradictory and needs clarification "
+        "before Exec can fix the task, set verdict='planner' and explain what the Planner must clarify.\n\n"
         "Reply with ONLY a JSON object:\n"
-        '{"verdict": "code" | "holdout", "hint": "<concise guidance>"}'
+        '{"verdict": "code" | "holdout" | "planner", "hint": "<concise guidance>"}'
     )
 
 
@@ -283,7 +285,8 @@ def build_slop_reviewer_prompt(
 ) -> str:
     """Prompt for the read-only Slop Reviewer after a task passes Docker DoD + holdouts."""
     return (
-        f"You are Machina's read-only Slop Reviewer for task `{task_id}` of run `{run_id}`.\n\n"
+        f"You are Machina's read-only Code Review agent performing the post-green code quality "
+        f"& slop review for task `{task_id}` of run `{run_id}`.\n\n"
         "The Exec worker's implementation ALREADY PASSED all Docker DoD and hidden holdout tests, "
         "but Machina's deterministic static slop gate flagged structural issues.\n\n"
         f"Task worktree (read-only): `{worktree_path}`\n"

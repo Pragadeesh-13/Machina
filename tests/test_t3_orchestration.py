@@ -1061,9 +1061,9 @@ async def test_tui_escalation_grant_retries_button_resumes_langgraph(tmp_path: P
         MachinaEngine.__init__ = orig_init  # type: ignore[method-assign]
 
 
-def test_prompts_enforce_tighter_contract_and_arbiter_guidance() -> None:
+def test_prompts_enforce_tighter_contract_and_code_review_guidance() -> None:
     from machina.workers.t3_prompts import (
-        build_arbiter_prompt,
+        build_code_review_prompt,
         build_plan_prompt,
         build_task_prompt,
         build_tester_prompt,
@@ -1088,12 +1088,12 @@ def test_prompts_enforce_tighter_contract_and_arbiter_guidance() -> None:
         attempt=3,
         max_retries=3,
         sanitized_trace="=== holdout (exit 1) ===\nAssertionError",
-        arbiter_hint="Return product a * b for negative inputs too.",
+        code_review_hint="Return product a * b for negative inputs too.",
     )
-    assert "Neutral Arbiter contract hint:" in exec_prompt
+    assert "Code Review agent hint:" in exec_prompt
     assert "Return product a * b" in exec_prompt
 
-    arb = build_arbiter_prompt(
+    review = build_code_review_prompt(
         run_id="run-1",
         task_id="T1",
         worktree_path="/wt",
@@ -1102,25 +1102,26 @@ def test_prompts_enforce_tighter_contract_and_arbiter_guidance() -> None:
         contract="multiply(a, b) -> int",
         sanitized_trace="=== holdout (exit 1) ===",
     )
-    assert "READ-ONLY" in arb
-    assert '"verdict": "code" | "holdout"' in arb
+    assert "Code Review agent" in review
+    assert "READ-ONLY" in review
+    assert '"verdict": "code" | "holdout"' in review
 
 
 @pytest.mark.asyncio
-async def test_neutral_arbiter_code_verdict_injects_contract_hint_into_exec_retry(
+async def test_code_review_agent_code_verdict_injects_hint_into_exec_retry(
     tmp_path: Path,
 ) -> None:
-    """After 2 consecutive holdout-only failures, Arbiter verdict='code' injects a hint for attempt 3."""
+    """After a verification failure, Code Review agent verdict='code' injects a hint for retry."""
     _init_repo(tmp_path)
     store = InMemoryStore()
     checkpointer = MemorySaver()
     engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
-    run_id = "run-arb-code"
+    run_id = "run-review-code"
 
-    class _ArbiterCodeRuntime(ScriptedT3Runtime):
+    class _CodeReviewCodeRuntime(ScriptedT3Runtime):
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "arbiter" in thread_id:
+            if "code-review" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",
@@ -1155,7 +1156,7 @@ async def test_neutral_arbiter_code_verdict_injects_contract_hint_into_exec_retr
         run_id,
         {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"},
     )
-    rt = _ArbiterCodeRuntime(
+    rt = _CodeReviewCodeRuntime(
         engine, repo_path=tmp_path, run_id=run_id, on_exec=fail_twice_then_fix
     )
     summary = await run_t3_sprint(
@@ -1170,24 +1171,110 @@ async def test_neutral_arbiter_code_verdict_injects_contract_hint_into_exec_retr
     )
     assert summary["status"] == "completed"
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
-    assert any(d["title"].startswith("[arbiter T1]") for d in rt.dispatches)
+    assert any(d["title"].startswith("[code-review T1]") for d in rt.dispatches)
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
     assert len(t1_execs) >= 2
-    assert "Neutral Arbiter contract hint:" in t1_execs[1]["prompt"]
+    assert "Code Review agent hint:" in t1_execs[1]["prompt"]
     assert "multiply must return a * b per contract" in t1_execs[1]["prompt"]
     events = [ev.event_type for ev in store.events.get(run_id, [])]
-    assert "orchestrator_arbiter_verdict" in events
+    assert "orchestrator_code_review_verdict" in events
 
 
 @pytest.mark.asyncio
-async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passes(
+async def test_code_review_agent_runs_on_non_holdout_test_failure(
     tmp_path: Path,
 ) -> None:
-    """When Arbiter rules verdict='holdout', Tester repairs the holdout and T1 merges without another Exec retry."""
+    """Any Exec verification failure (including regular `test` gate) triggers Code Review agent."""
     _init_repo(tmp_path)
     store = InMemoryStore()
     checkpointer = MemorySaver()
-    run_id = "run-arb-holdout"
+    run_id = "run-review-test-fail"
+
+    class _TestFailOnceDocker(DockerRunner):
+        def __init__(self) -> None:
+            super().__init__(DockerConfig())
+            self.t1_calls = 0
+
+        def run_command(  # type: ignore[override]
+            self,
+            *,
+            name: str,
+            command: str,
+            worktree_path: Path,
+            holdouts_path: Path | None = None,
+            setup_commands: list[str] | None = None,
+            timeout_seconds: int | None = None,
+            extra_env: dict[str, str] | None = None,
+        ) -> CheckResult:
+            if name == "test" and "T1" in str(worktree_path):
+                self.t1_calls += 1
+                ok = self.t1_calls >= 2
+                return CheckResult(
+                    name=name,
+                    command=command,
+                    exit_code=0 if ok else 1,
+                    passed=ok,
+                    stdout="" if ok else "FAILED test_app.py::test_mul - AssertionError",
+                    duration_ms=5,
+                )
+            return CheckResult(name=name, command=command, exit_code=0, passed=True, duration_ms=5)
+
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_TestFailOnceDocker())  # type: ignore[arg-type]
+
+    class _ReviewRuntime(ScriptedT3Runtime):
+        async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
+            snap = await super().wait(thread_id, **kwargs)
+            if "code-review" in thread_id:
+                return T3ThreadSnapshot(
+                    thread_id=thread_id,
+                    status="completed",
+                    raw={
+                        "messages": [
+                            {
+                                "role": "assistant",
+                                "text": '{"verdict": "code", "hint": "Fix assertion in multiply implementation"}',
+                            }
+                        ]
+                    },
+                )
+            return snap
+
+    plan = _plan_kwargs(tmp_path, run_id, max_retries_t1=3)
+    await engine.submit_plan(**plan)
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"},
+    )
+    rt = _ReviewRuntime(engine, repo_path=tmp_path, run_id=run_id)
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        auto_approve=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert summary["status"] == "completed"
+    assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
+    assert any(d["title"].startswith("[code-review T1]") for d in rt.dispatches)
+    t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
+    assert len(t1_execs) == 2
+    assert "Code Review agent hint:" in t1_execs[1]["prompt"]
+    assert "Fix assertion in multiply implementation" in t1_execs[1]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_code_review_agent_holdout_verdict_routes_to_tester_repair_and_passes(
+    tmp_path: Path,
+) -> None:
+    """When Code Review agent rules verdict='holdout', Tester repairs the holdout and T1 merges without another Exec retry."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    run_id = "run-review-holdout"
 
     class _HoldoutAwareDocker(DockerRunner):
         def __init__(self) -> None:
@@ -1222,7 +1309,7 @@ async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passe
 
     engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_HoldoutAwareDocker())  # type: ignore[arg-type]
 
-    class _ArbiterHoldoutRuntime(ScriptedT3Runtime):
+    class _CodeReviewHoldoutRuntime(ScriptedT3Runtime):
         async def dispatch(self, *, title: str, **kwargs: Any) -> T3DispatchResult:
             res = await super().dispatch(title=title, **kwargs)
             if title.startswith("[tester-repair T1]"):
@@ -1235,7 +1322,7 @@ async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passe
 
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "arbiter" in thread_id:
+            if "code-review" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",
@@ -1264,7 +1351,7 @@ async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passe
         task_id="T2",
     )
 
-    rt = _ArbiterHoldoutRuntime(engine, repo_path=tmp_path, run_id=run_id)
+    rt = _CodeReviewHoldoutRuntime(engine, repo_path=tmp_path, run_id=run_id)
     summary = await run_t3_sprint(
         engine,
         run_id,
@@ -1277,7 +1364,7 @@ async def test_neutral_arbiter_holdout_verdict_routes_to_tester_repair_and_passe
     )
     assert summary["status"] == "completed"
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
-    assert any(d["title"].startswith("[arbiter T1]") for d in rt.dispatches)
+    assert any(d["title"].startswith("[code-review T1]") for d in rt.dispatches)
     assert any(d["title"].startswith("[tester-repair T1]") for d in rt.dispatches)
     # T1 did NOT need a 2nd Exec attempt because repairing the holdout made verification pass immediately.
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
@@ -1347,7 +1434,7 @@ async def test_slop_reviewer_cleans_up_and_reverts_when_broken(tmp_path: Path) -
 
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "slop-review" in thread_id:
+            if "code-review" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",

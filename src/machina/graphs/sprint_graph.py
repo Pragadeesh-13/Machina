@@ -46,7 +46,7 @@ from machina.t3_runtime import (
     T3ThreadTimeout,
 )
 from machina.workers.t3_prompts import (
-    build_arbiter_prompt,
+    build_code_review_prompt,
     build_plan_prompt,
     build_slop_cleanup_prompt,
     build_slop_reviewer_prompt,
@@ -96,13 +96,22 @@ def _extract_last_assistant_text(raw: dict[str, Any] | None) -> str:
     return ""
 
 
-def _parse_arbiter_verdict(snapshot: Any) -> tuple[str, str]:
-    """Parse `{\"verdict\": \"code\"|\"holdout\", \"hint\": \"...\"}` from an Arbiter snapshot."""
+def _normalize_review_verdict(raw_verdict: str) -> str:
+    v = (raw_verdict or "").strip().lower()
+    if v in ("holdout", "tester"):
+        return "holdout"
+    if v in ("planner", "plan"):
+        return "planner"
+    return "code"
+
+
+def _parse_code_review_verdict(snapshot: Any) -> tuple[str, str]:
+    """Parse `{\"verdict\": \"code\"|\"holdout\"|\"planner\", \"hint\": \"...\"}` from a Code Review snapshot."""
     raw = getattr(snapshot, "raw", None)
     text = _extract_last_assistant_text(raw)
     if not text and isinstance(raw, dict) and raw.get("verdict"):
-        verdict = str(raw.get("verdict") or "code").strip().lower()
-        return ("holdout" if verdict == "holdout" else "code", str(raw.get("hint") or "").strip())
+        verdict = _normalize_review_verdict(str(raw.get("verdict") or "code"))
+        return (verdict, str(raw.get("hint") or "").strip())
     if text:
         candidates = [text]
         for match in re.finditer(r"\{[^{}]*\"verdict\"[^{}]*\}", text, flags=re.DOTALL):
@@ -113,9 +122,9 @@ def _parse_arbiter_verdict(snapshot: Any) -> tuple[str, str]:
             except ValueError:
                 continue
             if isinstance(parsed, dict) and parsed.get("verdict"):
-                verdict = str(parsed.get("verdict") or "code").strip().lower()
+                verdict = _normalize_review_verdict(str(parsed.get("verdict") or "code"))
                 hint = str(parsed.get("hint") or "").strip()
-                return ("holdout" if verdict == "holdout" else "code", hint)
+                return (verdict, hint)
     return ("code", "")
 
 
@@ -862,10 +871,10 @@ def build_sprint_graph(
 
         thread_id = ""
         thread_ids: list[str] = []
+        code_review_thread_id = ""
         trace = ""
-        arbiter_hint = ""
+        code_review_hint = ""
         consecutive_holdout_failures = 0
-        arbiter_used = False
         attempt = 0
         max_retries = max(1, int(task.max_retries or 3))
 
@@ -893,9 +902,9 @@ def build_sprint_graph(
                 attempt=attempt,
                 max_retries=max_retries,
                 sanitized_trace=trace,
-                arbiter_hint=arbiter_hint,
+                code_review_hint=code_review_hint,
             )
-            arbiter_hint = ""
+            code_review_hint = ""
             previous_run_id = ""
             if thread_id:
                 try:
@@ -1243,14 +1252,15 @@ def build_sprint_graph(
             else:
                 consecutive_holdout_failures = 0
 
-            if consecutive_holdout_failures >= 1 and not arbiter_used:
-                arbiter_used = True
+            # Mandatory Code Review on every failed verification attempt (reuses the single
+            # Code Review thread for this task and routes fixes to Exec, Tester, or Planner).
+            if not await _is_aborted(run_id):
                 await _update_task_status(
                     run_id,
                     task_id,
-                    "Neutral Arbiter reviewing holdout failure…",
+                    "Code Review agent reviewing failure…",
                 )
-                arbiter_prompt = build_arbiter_prompt(
+                code_review_prompt = build_code_review_prompt(
                     run_id=run_id,
                     task_id=task_id,
                     worktree_path=worktree_path,
@@ -1260,51 +1270,59 @@ def build_sprint_graph(
                     sanitized_trace=trace,
                 )
                 try:
-                    arb_disp = await rt.dispatch(
+                    prev_review_run_id = ""
+                    if code_review_thread_id:
+                        with contextlib.suppress(Exception):
+                            prev_rev = await rt.snapshot(code_review_thread_id)
+                            prev_review_run_id = str(getattr(prev_rev, "latest_run_id", "") or "")
+                    review_disp = await rt.dispatch(
                         repo_path=repo_path,
-                        title=f"[arbiter {task_id}] {(run.title or run_id)[:36]}",
-                        prompt_text=arbiter_prompt,
+                        title=f"[code-review {task_id}] {(run.title or run_id)[:32]}",
+                        prompt_text=code_review_prompt,
+                        existing_thread_id=code_review_thread_id or None,
                         provider=provider,
                         model=model,
                         thought_option_id=thought_option_id,
                         thought_level=thought_level,
                     )
-                    arb_tid = str(arb_disp.thread_id or "")
-                    if arb_tid:
+                    review_tid = str(review_disp.thread_id or code_review_thread_id or "")
+                    if review_tid:
+                        code_review_thread_id = review_tid
                         await _set_worker(
                             run_id,
-                            f"arbiter:{task_id}",
-                            role="arbiter",
+                            f"code-review:{task_id}",
+                            role="code_review",
                             task_id=task_id,
-                            thread_id=arb_tid,
+                            thread_id=review_tid,
                             status="running",
                         )
                         await _event(
                             run_id,
-                            "orchestrator_arbiter_dispatched",
-                            {"thread_id": arb_tid, "attempt": attempt},
+                            "orchestrator_code_review_dispatched",
+                            {"thread_id": review_tid, "attempt": attempt},
                             task_id=task_id,
                         )
-                        arb_snap = await rt.wait(
-                            arb_tid,
+                        review_snap = await rt.wait(
+                            review_tid,
                             timeout_seconds=timeout,
                             poll_interval=poll_interval,
                             abort_check=lambda: _is_aborted(run_id),
-                            reason=f"Machina run aborted during arbiter for {task_id}",
+                            reason=f"Machina run aborted during code review for {task_id}",
+                            previous_run_id=prev_review_run_id,
                         )
-                        verdict, hint = _parse_arbiter_verdict(arb_snap)
+                        verdict, hint = _parse_code_review_verdict(review_snap)
                         await _set_worker(
                             run_id,
-                            f"arbiter:{task_id}",
-                            status=arb_snap.status,
+                            f"code-review:{task_id}",
+                            status=review_snap.status,
                             verdict=verdict,
                             hint=hint[:400],
                         )
                         await _event(
                             run_id,
-                            "orchestrator_arbiter_verdict",
+                            "orchestrator_code_review_verdict",
                             {
-                                "thread_id": arb_tid,
+                                "thread_id": review_tid,
                                 "verdict": verdict,
                                 "hint": hint[:400],
                             },
@@ -1316,18 +1334,30 @@ def build_sprint_graph(
                                 task_id=task_id,
                                 holdouts_dir=str(holdouts_dir(repo_path, run_id)),
                                 contract=str(brief.get("contract") or ""),
-                                arbiter_hint=hint,
+                                code_review_hint=hint,
                             )
+                            latest_for_tester = await store.get_run(run_id)
+                            existing_tester_tid = str(
+                                ((latest_for_tester.baseline_metrics or {}).get("tester_thread_id"))
+                                if latest_for_tester is not None
+                                else ""
+                            ).strip()
+                            prev_tester_run_id = ""
+                            if existing_tester_tid:
+                                with contextlib.suppress(Exception):
+                                    prev_t = await rt.snapshot(existing_tester_tid)
+                                    prev_tester_run_id = str(getattr(prev_t, "latest_run_id", "") or "")
                             rep_disp = await rt.dispatch(
                                 repo_path=repo_path,
                                 title=f"[tester-repair {task_id}] {(run.title or run_id)[:30]}",
                                 prompt_text=repair_prompt,
+                                existing_thread_id=existing_tester_tid or None,
                                 provider=provider,
                                 model=model,
                                 thought_option_id=thought_option_id,
                                 thought_level=thought_level,
                             )
-                            rep_tid = str(rep_disp.thread_id or "")
+                            rep_tid = str(rep_disp.thread_id or existing_tester_tid or "")
                             if rep_tid:
                                 await _set_worker(
                                     run_id,
@@ -1341,7 +1371,7 @@ def build_sprint_graph(
                                     async with metrics_lock:
                                         await engine.record_run_output(
                                             run_id,
-                                            f"Repairing holdout test for {task_id} per Neutral Arbiter finding…",
+                                            f"Repairing holdout test for {task_id} per Code Review finding…",
                                             role="status",
                                             task_id=task_id,
                                             agent="tester",
@@ -1354,6 +1384,7 @@ def build_sprint_graph(
                                     poll_interval=poll_interval,
                                     abort_check=lambda: _is_aborted(run_id),
                                     reason=f"Machina run aborted during holdout repair for {task_id}",
+                                    previous_run_id=prev_tester_run_id,
                                 )
                                 await _set_worker(
                                     run_id,
@@ -1404,12 +1435,59 @@ def build_sprint_graph(
                                     verify_status = str(verify.get("status") or "")
                                     attempts_recorded = int(verify.get("attempts") or attempt)
                                     max_recorded = int(verify.get("max_retries") or max_retries)
-                        elif hint:
-                            arbiter_hint = hint
+                        elif verdict == "planner":
+                            planner_hint = hint or "Clarify contract/plan scope for failing verification."
+                            latest_for_plan = await store.get_run(run_id)
+                            existing_plan_tid = str(
+                                ((latest_for_plan.baseline_metrics or {}).get("plan_thread_id"))
+                                if latest_for_plan is not None
+                                else ""
+                            ).strip()
                             await _update_task_status(
                                 run_id,
                                 task_id,
-                                f"Neutral Arbiter hint: {hint[:140]}",
+                                f"Code Review routed plan/contract issue to Planner: {planner_hint[:120]}",
+                            )
+                            if existing_plan_tid:
+                                prev_plan_run_id = ""
+                                with contextlib.suppress(Exception):
+                                    prev_p = await rt.snapshot(existing_plan_tid)
+                                    prev_plan_run_id = str(getattr(prev_p, "latest_run_id", "") or "")
+                                plan_clarify_prompt = (
+                                    f"Code Review flagged a plan/contract ambiguity on task `{task_id}` "
+                                    f"of run `{run_id}`:\n{planner_hint}\n\n"
+                                    "Reply concisely with the exact clarified contract/scope requirement "
+                                    "so Exec can fix the task cleanly."
+                                )
+                                plan_disp = await rt.dispatch(
+                                    repo_path=repo_path,
+                                    title=f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}",
+                                    prompt_text=plan_clarify_prompt,
+                                    existing_thread_id=existing_plan_tid,
+                                    provider=provider,
+                                    model=model,
+                                    thought_option_id=thought_option_id,
+                                    thought_level=thought_level,
+                                )
+                                plan_tid = str(plan_disp.thread_id or existing_plan_tid)
+                                plan_snap = await rt.wait(
+                                    plan_tid,
+                                    timeout_seconds=timeout,
+                                    poll_interval=poll_interval,
+                                    abort_check=lambda: _is_aborted(run_id),
+                                    reason=f"Machina run aborted during plan clarification for {task_id}",
+                                    previous_run_id=prev_plan_run_id,
+                                )
+                                clarified = _extract_last_assistant_text(getattr(plan_snap, "raw", None))
+                                code_review_hint = clarified or planner_hint
+                            else:
+                                code_review_hint = planner_hint
+                        elif hint:
+                            code_review_hint = hint
+                            await _update_task_status(
+                                run_id,
+                                task_id,
+                                f"Code Review guidance for Exec: {hint[:140]}",
                             )
                 except T3ThreadCancelled as exc:
                     await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
@@ -1428,14 +1506,14 @@ def build_sprint_graph(
                 except T3ThreadTimeout as exc:
                     await _event(
                         run_id,
-                        "orchestrator_arbiter_timeout",
+                        "orchestrator_code_review_timeout",
                         {"error": str(exc)[:400]},
                         task_id=task_id,
                     )
                 except Exception as exc:  # noqa: BLE001
                     await _event(
                         run_id,
-                        "orchestrator_arbiter_failed",
+                        "orchestrator_code_review_failed",
                         {"error": str(exc)[:400]},
                         task_id=task_id,
                     )
@@ -1554,22 +1632,29 @@ def build_sprint_graph(
                         slop_summary=before_slop.format_summary(),
                     )
                     wt_root = Path(worktree_path) if worktree_path and Path(worktree_path).exists() else repo_path
+                    prev_slop_rev_run_id = ""
+                    if code_review_thread_id:
+                        with contextlib.suppress(Exception):
+                            prev_sr = await rt.snapshot(code_review_thread_id)
+                            prev_slop_rev_run_id = str(getattr(prev_sr, "latest_run_id", "") or "")
                     rev_disp = await rt.dispatch(
                         repo_path=wt_root,
-                        title=f"[slop-review {task_id}] {(run.title or run_id)[:32]}",
+                        title=f"[code-review {task_id}] {(run.title or run_id)[:32]}",
                         prompt_text=reviewer_prompt,
+                        existing_thread_id=code_review_thread_id or None,
                         provider=provider,
                         model=model,
                         thought_option_id=thought_option_id,
                         thought_level=thought_level,
                     )
-                    rev_tid = str(rev_disp.thread_id or "")
+                    rev_tid = str(rev_disp.thread_id or code_review_thread_id or "")
                     reviewer_feedback = ""
                     if rev_tid:
+                        code_review_thread_id = rev_tid
                         await _set_worker(
                             run_id,
-                            f"slop-reviewer:{task_id}",
-                            role="slop_reviewer",
+                            f"code-review:{task_id}",
+                            role="code_review",
                             task_id=task_id,
                             thread_id=rev_tid,
                             status="running",
@@ -1587,10 +1672,11 @@ def build_sprint_graph(
                             poll_interval=poll_interval,
                             abort_check=lambda: _is_aborted(run_id),
                             reason=f"Machina run aborted during slop review for {task_id}",
+                            previous_run_id=prev_slop_rev_run_id,
                         )
                         await _set_worker(
                             run_id,
-                            f"slop-reviewer:{task_id}",
+                            f"code-review:{task_id}",
                             status=rev_snap.status,
                         )
                         if rev_snap.is_success:

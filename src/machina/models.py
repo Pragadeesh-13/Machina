@@ -28,6 +28,49 @@ class RunStatus(StrEnum):
     ABORTED = "aborted"
 
 
+TERMINAL_RUN_STATUSES = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED})
+PLANNING_RUN_STATUSES = frozenset({RunStatus.PLANNING, RunStatus.DOR_PENDING})
+PRE_EXECUTION_RUN_STATUSES = frozenset(
+    {RunStatus.PLANNING, RunStatus.DOR_PENDING, RunStatus.AWAITING_APPROVAL}
+)
+EXECUTING_RUN_STATUSES = frozenset({RunStatus.RUNNING, RunStatus.INTEGRATING})
+ACTIVE_RUN_STATUSES = PRE_EXECUTION_RUN_STATUSES | EXECUTING_RUN_STATUSES
+BEYONDER_WORKER_ROLES = frozenset({"code_review", "slop_reviewer", "beyonder"})
+
+ROUND_RESET_METRIC_KEYS: tuple[str, ...] = (
+    "user_approved",
+    "orchestrator_tester_done",
+    "orchestrator_tester_ok",
+    "orchestrator_workers",
+    "orchestrator_state",
+    "orchestrator_status",
+    "orchestrator_status_seq",
+    "worker_status_seq",
+    "holdouts_status",
+    "holdouts_ready_tasks",
+    "holdouts_by_task",
+    "holdout_files",
+    "holdouts_workers",
+    "planning_workers",
+    "plan_pipeline",
+    "planned_tasks",
+    "fast_workers",
+    "fast_status",
+    "demo_recording",
+    "demo_status",
+    "pr_creating",
+    "pr_status",
+    "status_message",
+    "plan_status",
+)
+
+
+def reset_round_metrics(metrics: dict[str, Any]) -> None:
+    """Clear per-round transient keys from `baseline_metrics` before starting a new round."""
+    for key in ROUND_RESET_METRIC_KEYS:
+        metrics.pop(key, None)
+
+
 class TaskStatus(StrEnum):
     PENDING = "pending"
     READY = "ready"
@@ -100,6 +143,40 @@ class RunRecord(BaseModel):
     pr_url: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @property
+    def is_aborted(self) -> bool:
+        return self.status == RunStatus.ABORTED or bool(
+            (self.baseline_metrics or {}).get("aborted_by_user")
+        )
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.is_aborted or self.status in TERMINAL_RUN_STATUSES
+
+    @property
+    def is_ongoing(self) -> bool:
+        return not self.is_terminal and self.status in ACTIVE_RUN_STATUSES
+
+    @property
+    def is_planning(self) -> bool:
+        return self.status in PLANNING_RUN_STATUSES
+
+    @property
+    def is_pre_execution(self) -> bool:
+        return self.status in PRE_EXECUTION_RUN_STATUSES
+
+    @property
+    def is_executing(self) -> bool:
+        return self.status in EXECUTING_RUN_STATUSES
+
+    @property
+    def iteration(self) -> int:
+        return max(1, int((self.baseline_metrics or {}).get("iteration") or 1))
+
+    @property
+    def mode_policy(self) -> RunModePolicy:
+        return get_run_mode_policy(self)
 
 
 class CheckResult(BaseModel):

@@ -465,7 +465,7 @@ def build_sprint_graph(
             if policy.is_fast
             else f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
         )
-        iteration = max(1, int(run_metrics.get("iteration") or 1))
+        iteration = run.iteration
         is_revision = str(state.get("plan_status") or "") == "revise"
         revision_feedback = str(state.get("revision_feedback") or "").strip()
         existing_branch = (
@@ -668,11 +668,7 @@ def build_sprint_graph(
                 await _event(run_id, "orchestrator_plan_rejected", {})
                 return {"status": "aborted"}
 
-        if run.status in (
-            RunStatus.PLANNING,
-            RunStatus.DOR_PENDING,
-            RunStatus.AWAITING_APPROVAL,
-        ):
+        if run.is_pre_execution:
             result = await engine.approve_run(run_id, approved=True)
             await _event(
                 run_id,

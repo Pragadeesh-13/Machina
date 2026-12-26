@@ -115,10 +115,7 @@ class MachinaEngine:
 
     @staticmethod
     def _is_run_aborted(run: RunRecord | None) -> bool:
-        if run is None:
-            return False
-        metrics = run.baseline_metrics or {}
-        return run.status == RunStatus.ABORTED or bool(metrics.get("aborted_by_user"))
+        return bool(run is not None and run.is_aborted)
 
     @classmethod
     def _ensure_run_not_aborted(cls, run: RunRecord | None, run_id: str) -> None:
@@ -133,9 +130,9 @@ class MachinaEngine:
 
     @classmethod
     def _ensure_execution_allowed(cls, run: RunRecord | None, run_id: str, action: str) -> None:
-        if run is None or not get_run_mode_policy(run).require_approval:
+        if run is None or not run.mode_policy.require_approval:
             return
-        if run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING, RunStatus.AWAITING_APPROVAL):
+        if run.is_pre_execution:
             raise ValueError(
                 f"{action} is blocked while run {run_id} is in {run.status.value!r} "
                 "— approve the plan first."
@@ -158,9 +155,7 @@ class MachinaEngine:
 
     @staticmethod
     def _run_iteration(run: RunRecord | None) -> int:
-        if run is None:
-            return 1
-        return max(1, int((run.baseline_metrics or {}).get("iteration") or 1))
+        return run.iteration if run is not None else 1
 
     async def _mutate_metrics(
         self,

@@ -61,6 +61,7 @@ from machina.git_sync import (
     sync_git_branch,
 )
 from machina.models import (
+    BEYONDER_WORKER_ROLES,
     CheckResult,
     EventRecord,
     GateRunRecord,
@@ -72,6 +73,7 @@ from machina.models import (
     TaskRecord,
     TaskStatus,
     get_run_mode_policy,
+    reset_round_metrics,
 )
 from machina.postgres_bootstrap import find_compose_dir, start_postgres_service
 from machina.repo_setup import ensure_repo_config, ensure_t3_selection
@@ -2936,43 +2938,29 @@ class MachinaTUI(App[None]):
                 active = self._active_run()
                 if active is not None:
                     prompt = self.query_one("#prompt-input", _PromptInput)
-                    if self._is_aborted_run(active):
+                    if active.is_aborted:
                         prompt.placeholder = (
                             "Run aborted — read-only (use /new or + New Run for a fresh run)"
                         )
-                    elif self._is_fast_run(active) and active.status in (
-                        RunStatus.PLANNING,
-                        RunStatus.DOR_PENDING,
-                        RunStatus.RUNNING,
-                        RunStatus.INTEGRATING,
-                    ):
+                    elif active.mode_policy.is_fast and active.is_ongoing:
                         prompt.placeholder = (
                             "⚡ Fast run in progress — click ■ Stop above to stop…"
                         )
-                    elif self._is_fast_run(active):
-                        next_round = (
-                            max(1, int((active.baseline_metrics or {}).get("iteration") or 1)) + 1
-                        )
+                    elif active.mode_policy.is_fast:
                         prompt.placeholder = (
-                            f"⚡ Continue this fast run (Round {next_round}) — or /new for a fresh run"
+                            f"⚡ Continue this fast run (Round {active.iteration + 1}) — or /new for a fresh run"
                         )
-                    elif active.status in (
-                        RunStatus.PLANNING,
-                        RunStatus.DOR_PENDING,
-                    ):
+                    elif active.is_planning:
                         prompt.placeholder = "Type to steer the live plan, or click ■ Stop…"
                     elif active.status == RunStatus.AWAITING_APPROVAL:
                         prompt.placeholder = (
                             "Type changes to revise Stories / ACs / DoR, or click Confirm…"
                         )
-                    elif active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING):
+                    elif active.is_executing:
                         prompt.placeholder = "Sprint running — click ■ Stop above to stop…"
                     else:
-                        next_round = (
-                            max(1, int((active.baseline_metrics or {}).get("iteration") or 1)) + 1
-                        )
                         prompt.placeholder = (
-                            f"Continue this run (Round {next_round}) — or /new for a fresh run"
+                            f"Continue this run (Round {active.iteration + 1}) — or /new for a fresh run"
                         )
 
     def _open_new_run_page(self) -> None:
@@ -3403,20 +3391,15 @@ class MachinaTUI(App[None]):
 
     @staticmethod
     def _is_aborted_run(run: RunRecord) -> bool:
-        return run.status == RunStatus.ABORTED or bool(
-            (run.baseline_metrics or {}).get("aborted_by_user")
-        )
+        return run.is_aborted
 
     @staticmethod
     def _is_completed_run(run: RunRecord) -> bool:
-        return (
-            run.status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.ABORTED)
-            or MachinaTUI._is_aborted_run(run)
-        )
+        return run.is_terminal
 
     @staticmethod
     def _is_fast_run(run: RunRecord) -> bool:
-        return get_run_mode_policy(run).is_fast
+        return run.mode_policy.is_fast
 
     @staticmethod
     def _is_recording_video(run: RunRecord) -> bool:
@@ -4017,7 +4000,7 @@ class MachinaTUI(App[None]):
                 active_exec is not None
                 and any(
                     isinstance(w, dict)
-                    and str(w.get("role") or "") in ("code_review", "slop_reviewer", "beyonder")
+                    and str(w.get("role") or "") in BEYONDER_WORKER_ROLES
                     and str(w.get("status") or "") == "running"
                     for w in orch_workers.values()
                 )
@@ -5157,15 +5140,7 @@ class MachinaTUI(App[None]):
         is_active_ongoing = bool(
             active is not None
             and not self._new_run_page
-            and not self._is_aborted_run(active)
-            and active.status
-            in (
-                RunStatus.PLANNING,
-                RunStatus.DOR_PENDING,
-                RunStatus.AWAITING_APPROVAL,
-                RunStatus.RUNNING,
-                RunStatus.INTEGRATING,
-            )
+            and active.is_ongoing
         )
         is_plan_state = (
             active is not None
@@ -9396,26 +9371,12 @@ class MachinaTUI(App[None]):
                 # Reopen existing Fast Mode run for a new continuation round.
                 existing_fast = next((r for r in self.runs if r.id == rid), None)
                 m = dict((existing_fast.baseline_metrics or {}) if existing_fast else {})
-                next_iter = max(1, int(m.get("iteration") or 1)) + 1
+                next_iter = (existing_fast.iteration if existing_fast else 1) + 1
                 m["iteration"] = next_iter
                 m["round_started_at"] = datetime.now(UTC).isoformat()
                 m["mode"] = "fast"
                 m["orchestrator_mode"] = "t3_langgraph_fast"
-                for _stale_key in (
-                    "orchestrator_workers",
-                    "orchestrator_state",
-                    "orchestrator_status",
-                    "orchestrator_status_seq",
-                    "worker_status_seq",
-                    "holdouts_workers",
-                    "holdouts_status",
-                    "planning_workers",
-                    "planned_tasks",
-                    "fast_workers",
-                    "fast_status",
-                    "status_message",
-                ):
-                    m.pop(_stale_key, None)
+                reset_round_metrics(m)
                 turns = list(m.get("turns") or [])
                 turns.append({"role": "divider", "text": f"Round {next_iter}"})
                 if intent:
@@ -10089,30 +10050,10 @@ class MachinaTUI(App[None]):
             return
 
         metrics = dict(active.baseline_metrics or {})
-        next_iteration = max(1, int(metrics.get("iteration") or 1)) + 1
+        next_iteration = active.iteration + 1
         metrics["iteration"] = next_iteration
         metrics["round_started_at"] = datetime.now(UTC).isoformat()
-        for _stale_key in (
-            "user_approved",
-            "orchestrator_tester_done",
-            "orchestrator_tester_ok",
-            "holdouts_status",
-            "holdouts_ready_tasks",
-            "holdouts_by_task",
-            "holdout_files",
-            "holdouts_workers",
-            "planning_workers",
-            "plan_pipeline",
-            "planned_tasks",
-            "orchestrator_workers",
-            "demo_recording",
-            "demo_status",
-            "pr_creating",
-            "pr_status",
-            "status_message",
-            "plan_status",
-        ):
-            metrics.pop(_stale_key, None)
+        reset_round_metrics(metrics)
 
         formatted_follow_up = format_intent_with_attachments(follow_up, self._attached_images)
         turns = list(metrics.get("turns") or [])

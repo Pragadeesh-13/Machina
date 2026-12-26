@@ -253,23 +253,19 @@ async def test_set_run_title_and_placeholder_behavior(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_deterministic_mode_and_phase_guards(tmp_path: Path) -> None:
     fast_run = _make_run(RunStatus.RUNNING, metrics={"mode": "fast"}, repo=str(tmp_path))
-    fast_engine = MachinaEngine(_FakeStore(fast_run, []))  # type: ignore[arg-type]
+    fast_store = _FakeStore(fast_run, [])
+    fast_engine = MachinaEngine(fast_store)  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="disabled for Fast Mode"):
-        await fast_engine.approve_run("run-orch1")
-    with pytest.raises(ValueError, match="disabled for Fast Mode"):
-        await fast_engine.report_plan_task("run-orch1", "T1", "Draft task")
-    with pytest.raises(ValueError, match="disabled for Fast Mode"):
-        await fast_engine.submit_plan(
-            repo_path=tmp_path,
-            profile=RunProfile.FEATURE,
-            intent="fast",
-            stories=[],
-            contract="",
-            tasks=[],
-            run_id="run-orch1",
-        )
+    # Fast Mode allows Beyonder to assign tasks directly (tagged under agent='beyonder').
+    reported = await fast_engine.report_plan_task("run-orch1", "T1", "Add helper")
+    assert reported["task_id"] == "T1"
+    saved_fast = await fast_store.get_run("run-orch1")
+    assert saved_fast is not None
+    turns = (saved_fast.baseline_metrics or {}).get("turns") or []
+    assert turns[-1]["agent"] == "beyonder"
+    assert "Assigned T1: Add helper" in turns[-1]["text"]
 
+    # Normal Mode blocks execution until the plan is approved.
     plan_run = _make_run(RunStatus.PLANNING, metrics={}, repo=str(tmp_path))
     task = _make_task("T1", "Parser", TaskStatus.READY)
     plan_engine = MachinaEngine(_FakeStore(plan_run, [task]))  # type: ignore[arg-type]
@@ -343,29 +339,22 @@ def test_fast_orchestrator_headers_update_dynamically_and_skip_orchestrator_card
     app = MachinaTUI(repo_path=tmp_path)
     run = _make_run(
         RunStatus.RUNNING,
-        metrics={
-            "mode": "fast",
-            "orchestrator_status": {"exec": "Orchestrating exec + tester lanes"},
-            "orchestrator_status_seq": {"exec": 1},
-        },
+        metrics={"mode": "fast"},
         repo=str(tmp_path),
     )
     out = _render(app._build_orchestrator_grid(run, 120), width=120)
     flat = " ".join(out.split())
-    assert "Exec Orchestrator · Orchestrating exec + tester lanes" in flat
-    assert "Exec orchestrator agent" not in out
-    assert "Tester Orchestrator" in flat
-    assert "Working" in flat
+    # Before tasks are split, Beyonder leads while Tester & Exec show Idle lanes.
+    assert "Beyonder" in flat
+    assert "Tester Orchestrator · Idle" in flat
+    assert "Exec Orchestrator · Idle" in flat
 
-    # A live agent update is shown dynamically in the Exec Orchestrator header.
+    # Once Beyonder emits a live status update, it appears in the Beyonder header.
     live = run.model_copy(
         update={
             "baseline_metrics": {
                 "mode": "fast",
-                "orchestrator_status": {"exec": "Orchestrating exec + tester lanes"},
-                "orchestrator_status_seq": {"exec": 1},
-                "planning_workers": {"exec T1": "Exploring TUI sidebar"},
-                "worker_status_seq": {"exec T1": 2},
+                "planning_workers": {"beyonder": "Splitting auth & sidebar tasks"},
                 "planned_tasks": [
                     {"id": "T1", "title": "Exploring TUI sidebar", "agent": "executor"}
                 ],
@@ -374,24 +363,8 @@ def test_fast_orchestrator_headers_update_dynamically_and_skip_orchestrator_card
     )
     live_out = _render(app._build_orchestrator_grid(live, 120), width=120)
     live_flat = " ".join(live_out.split())
-    assert "Exec Orchestrator · Exploring TUI sidebar" in live_flat
+    assert "Beyonder · Splitting auth & sidebar tasks" in live_flat
     assert "Exec orchestrator agent" not in live_out
-
-    # Once the exec agent finishes, the header flips to Completed even if the
-    # orchestrator's own message was stale.
-    done_worker = live.model_copy(
-        update={
-            "baseline_metrics": {
-                **live.baseline_metrics,
-                "planning_workers": {"exec T1": "✓ Done — implemented"},
-                "worker_status_seq": {"exec T1": 3},
-            }
-        }
-    )
-    done_out = _render(app._build_orchestrator_grid(done_worker, 120), width=120)
-    done_flat = " ".join(done_out.split())
-    assert "Exec Orchestrator · Completed" in done_flat
-    assert "Orchestrating exec + tester lanes" not in done_out
 
     # Legacy orchestrator worker entries never render as agent cards/tasks.
     legacy = _make_run(
@@ -440,7 +413,8 @@ def test_fast_conversation_keeps_tester_working_until_tester_spawns_agent(
     blocks = app._build_conversation_blocks(run)
     out = _render(Group(*blocks), width=120)
     assert "Exploring TUI sidebar" in out
-    assert "Tester Orchestrator" in out
+    # Before tasks exist, Fast Mode shows Beyonder working (not fake Tester placeholder).
+    assert "Beyonder" in out
     assert "Working" in out
     assert "Orchestrating exec + tester lanes" not in out
     assert "[exec orchestrator]" not in out

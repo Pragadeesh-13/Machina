@@ -235,37 +235,57 @@ def _record_via_playwright(
 
 
 def _extract_story_checklist(plan_dir: Path) -> str:
-    """Read `stories.yaml` from `plan_dir` and return a concise checklist of stories & ACs."""
-    stories_file = plan_dir / "stories.yaml"
-    if not stories_file.exists():
-        return ""
-    try:
-        import yaml
+    """Read `stories.yaml` (or fall back to `tasks.yaml` / `intent.md` in Fast Mode) for a demo checklist."""
+    import yaml
 
-        raw = yaml.safe_load(stories_file.read_text(encoding="utf-8", errors="replace"))
-    except Exception:  # noqa: BLE001
-        return ""
-    items = raw.get("stories") if isinstance(raw, dict) else raw
-    if not isinstance(items, list) or not items:
-        return ""
     lines: list[str] = []
-    for idx, st in enumerate(items, start=1):
-        if not isinstance(st, dict):
-            continue
-        sid = str(st.get("id") or f"US-{idx}").strip()
-        title = str(st.get("title") or st.get("story_text") or "").strip()
-        if not title:
-            continue
-        lines.append(f"  {idx}. [{sid}] {title}")
-        acs = st.get("acceptance_criteria") or []
-        if isinstance(acs, list):
-            for ac in acs[:3]:
-                if isinstance(ac, dict):
-                    ac_id = str(ac.get("id") or "").strip()
-                    then_txt = str(ac.get("then") or "").strip()
-                    if then_txt:
-                        prefix = f"{ac_id}: " if ac_id else ""
-                        lines.append(f"     - {prefix}{then_txt[:140]}")
+    stories_file = plan_dir / "stories.yaml"
+    if stories_file.exists():
+        try:
+            raw = yaml.safe_load(stories_file.read_text(encoding="utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001
+            raw = None
+        items = raw.get("stories") if isinstance(raw, dict) else raw
+        if isinstance(items, list) and items:
+            for idx, st in enumerate(items, start=1):
+                if not isinstance(st, dict):
+                    continue
+                sid = str(st.get("id") or f"US-{idx}").strip()
+                title = str(st.get("title") or st.get("story_text") or "").strip()
+                if not title:
+                    continue
+                lines.append(f"  {idx}. [{sid}] {title}")
+                acs = st.get("acceptance_criteria") or []
+                if isinstance(acs, list):
+                    for ac in acs[:3]:
+                        if isinstance(ac, dict):
+                            ac_id = str(ac.get("id") or "").strip()
+                            then_txt = str(ac.get("then") or "").strip()
+                            if then_txt:
+                                prefix = f"{ac_id}: " if ac_id else ""
+                                lines.append(f"     - {prefix}{then_txt[:140]}")
+    if not lines:
+        tasks_file = plan_dir / "tasks.yaml"
+        if tasks_file.exists():
+            try:
+                raw_t = yaml.safe_load(tasks_file.read_text(encoding="utf-8", errors="replace"))
+            except Exception:  # noqa: BLE001
+                raw_t = None
+            t_items = raw_t.get("tasks") if isinstance(raw_t, dict) else raw_t
+            if isinstance(t_items, list):
+                for idx, tk in enumerate(t_items, start=1):
+                    if not isinstance(tk, dict):
+                        continue
+                    tid = str(tk.get("id") or f"T{idx}").strip()
+                    title = str(tk.get("title") or "").strip()
+                    if title:
+                        lines.append(f"  {idx}. [{tid}] {title}")
+    if not lines:
+        intent_file = plan_dir / "intent.md"
+        if intent_file.exists():
+            intent_txt = intent_file.read_text(encoding="utf-8", errors="replace").strip()
+            if intent_txt:
+                lines.append(f"  1. {intent_txt[:220]}")
     if not lines:
         return ""
     return (
@@ -355,8 +375,11 @@ def _build_pr_video_thread_prompt(
         "65%, 90%) or read the MP4 directly and **inspect what the video actually shows** to confirm:\n"
         "   - Frame 0 opens immediately on the live rendered UI (zero loading/shell dead air, "
         "zero raw `Segment(...)`, `repr()`, blank frames, or crashes).\n"
-        "   - **EVERY story in the checklist** visibly shows a real interaction AND its resulting "
-        "UI change (reject & re-record if the screen looks passive/static across frames or misses any story).\n"
+        "   - **EVERY story in the checklist** visibly shows a real interaction AND its exact "
+        "intended outcome (do NOT rubber-stamp just because 'something changed on screen' — "
+        "e.g. if clicking a delete/trash button opened the item instead of deleting it and "
+        "decrementing the count, **that is a REAL BUG**: fix the root cause in code, commit, "
+        "and re-record until the intended outcome visibly succeeds in the frames!).\n"
         f"{fix_instructions}"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
         "single PR immediately after your visual verification finishes with zero issues.\n\n"

@@ -2799,12 +2799,13 @@ class MachinaTUI(App[None]):
         sidebar = self.query_one("#sidebar")
         if not sidebar.display:
             return None
-        if not sidebar_content.region.contains(int(event.screen_x), int(event.screen_y)):
+        content_reg = sidebar_content.content_region
+        if not content_reg.contains(int(event.screen_x), int(event.screen_y)):
             return None
-        line_idx = int(event.screen_y) - sidebar_content.region.y
-        col_idx = int(event.screen_x) - sidebar_content.region.x
+        line_idx = int(event.screen_y) - content_reg.y
+        col_idx = int(event.screen_x) - content_reg.x
         for target_line, start_col, end_col, run_id in self._sidebar_delete_lines:
-            if line_idx == target_line and start_col <= col_idx < end_col:
+            if line_idx == target_line and start_col <= col_idx <= end_col:
                 return run_id
         return None
 
@@ -2822,7 +2823,7 @@ class MachinaTUI(App[None]):
         if self.active_run_id == run.id:
             self.active_run_id = None
         await self._refresh_state()
-        self._show(Text(f"✓ Deleted {label}", style="#a6e3a1"))
+        self._show(Text(f"✓ Deleted {label}", style="#a6e3a1"), ttl=4.0)
 
     def _set_fast_mode(self, enabled: bool) -> None:
         self._fast_mode = enabled

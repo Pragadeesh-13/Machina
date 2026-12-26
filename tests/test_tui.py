@@ -3975,6 +3975,339 @@ async def test_tui_continue_completed_fast_run_reopens_and_renders_round_2(
         assert "Round 2" in c.export_text()
 
 
+@pytest.mark.asyncio
+async def test_sidebar_delete_icon_completed_only_and_truncation() -> None:
+    from rich.cells import cell_len
+    from rich.text import Text
+
+    from machina.tui import _DELETE_RUN_ICON
+
+    def _mk_run(rid: str, title: str, profile: RunProfile, status: RunStatus) -> RunRecord:
+        return RunRecord(
+            id=rid,
+            title=title,
+            repo_path="/tmp/demo",
+            profile=profile,
+            base_commit="1234567890abcdef",
+            integration_branch=f"machina/{rid}/integration",
+            status=status,
+        )
+
+    runs = [
+        _mk_run("r-plan", "Plan run", RunProfile.FEATURE, RunStatus.PLANNING),
+        _mk_run("r-dor", "DoR run", RunProfile.OPTIMIZE, RunStatus.DOR_PENDING),
+        _mk_run("r-app", "Approve run", RunProfile.FEATURE, RunStatus.AWAITING_APPROVAL),
+        _mk_run("r-run", "Active run", RunProfile.FEATURE, RunStatus.RUNNING),
+        _mk_run("r-int", "Merging run", RunProfile.BUGFIX, RunStatus.INTEGRATING),
+        _mk_run("r-ok", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED),
+        _mk_run("r-fail", "Fail run", RunProfile.OPTIMIZE, RunStatus.FAILED),
+        _mk_run("r-abt", "", RunProfile.FEATURE, RunStatus.ABORTED),
+    ]
+    store = InMemoryStore()
+    for r in runs:
+        store.runs[r.id] = r
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.runs = runs
+
+        # Collapsed completed group records no delete hits.
+        app._completed_expanded = False
+        app._update_sidebar(force=True)
+        assert app._sidebar_delete_hits == []
+
+        # Expanded completed group records hits only for completed/failed/aborted runs.
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        sb_widget = app.query_one("#sidebar-content", Static)
+        rendered = sb_widget.content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+
+        assert [rid for _, _, _, rid in app._sidebar_delete_hits] == [
+            "r-ok",
+            "r-fail",
+            "r-abt",
+        ]
+        for line_idx, start_col, end_col, rid in app._sidebar_delete_hits:
+            assert end_col == start_col + cell_len(_DELETE_RUN_ICON)
+            assert _DELETE_RUN_ICON in lines[line_idx]
+            if rid == "r-abt":
+                assert "r-abt" in lines[line_idx]
+
+        # Ongoing runs never have bin icon or hit-test entries.
+        ongoing_ids = {"r-plan", "r-dor", "r-app", "r-run", "r-int"}
+        for start_line, end_line, rid in app._sidebar_run_lines:
+            assert end_line == start_line + 1
+            if rid in ongoing_ids:
+                assert _DELETE_RUN_ICON not in lines[start_line]
+
+        # Empty completed group shows no delete hits.
+        app.runs = [r for r in runs if r.id in ongoing_ids]
+        app._update_sidebar(force=True)
+        assert app._sidebar_delete_hits == []
+
+        # AC-1.3: Narrow 24-col sidebar + long title truncates label, keeps icon & exact sublines.
+        long_runs = [
+            _mk_run(
+                "r-ok",
+                "Extremely long completed run title that must truncate cleanly",
+                RunProfile.BUGFIX,
+                RunStatus.COMPLETED,
+            ),
+            _mk_run(
+                "r-fail",
+                "Extremely long failed run title that must truncate cleanly",
+                RunProfile.OPTIMIZE,
+                RunStatus.FAILED,
+            ),
+            _mk_run(
+                "r-abt",
+                "Extremely long aborted run title that must truncate cleanly",
+                RunProfile.FEATURE,
+                RunStatus.ABORTED,
+            ),
+        ]
+        app.runs = long_runs
+        app.query_one("#sidebar").styles.width = 24
+        await pilot.pause()
+        app._update_sidebar(force=True)
+        narrow_rendered = sb_widget.content
+        assert isinstance(narrow_rendered, Text)
+        narrow_lines = narrow_rendered.plain.split("\n")
+        assert [rid for _, _, _, rid in app._sidebar_delete_hits] == [
+            "r-ok",
+            "r-fail",
+            "r-abt",
+        ]
+        for line_idx, start_col, end_col, _rid in app._sidebar_delete_hits:
+            assert "…" in narrow_lines[line_idx]
+            assert narrow_lines[line_idx].endswith(_DELETE_RUN_ICON)
+            assert end_col == start_col + cell_len(_DELETE_RUN_ICON)
+        for _start_line, end_line, rid in app._sidebar_run_lines:
+            subline = narrow_lines[end_line]
+            if rid == "r-ok":
+                assert subline == "  bugfix"
+            elif rid == "r-fail":
+                assert subline == "  optimize · failed"
+            elif rid == "r-abt":
+                assert subline == "  feature · aborted"
+
+
+@pytest.mark.asyncio
+async def test_sidebar_delete_icon_click_deletes_without_opening() -> None:
+    def _mk_run(rid: str, title: str, status: RunStatus) -> RunRecord:
+        return RunRecord(
+            id=rid,
+            title=title,
+            repo_path="",
+            profile=RunProfile.BUGFIX,
+            base_commit="1234567890abcdef",
+            integration_branch=f"machina/{rid}/integration",
+            status=status,
+        )
+
+    ongoing = _mk_run("r-run", "Running", RunStatus.RUNNING)
+    done = _mk_run("r-ok", "Finished", RunStatus.COMPLETED)
+    store = InMemoryStore()
+    store.runs[ongoing.id] = ongoing
+    store.runs[done.id] = done
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.runs = [ongoing, done]
+        app._new_run_page = False
+        app.active_run_id = ongoing.id
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        sb = app.query_one("#sidebar-content", Static)
+        pad_x = sb.content_region.x - sb.region.x
+        assert len(app._sidebar_delete_hits) == 1
+        hit_line, start_col, _end_col, hit_rid = app._sidebar_delete_hits[0]
+        assert hit_rid == "r-ok"
+
+        # Clicking on the bin icon deletes the run without selecting/opening it.
+        await pilot.click("#sidebar-content", offset=(pad_x + start_col, hit_line))
+        await pilot.pause()
+        assert "r-ok" not in store.runs
+        assert app.active_run_id == "r-run"
+
+        # Clicking on a second completed run's title (left of icon) selects it normally.
+        done2 = _mk_run("r-ok2", "Finished Two", RunStatus.COMPLETED)
+        store.runs[done2.id] = done2
+        app.runs = [ongoing, done2]
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        hit_line2, start_col2, _end_col2, hit_rid2 = app._sidebar_delete_hits[0]
+        assert hit_rid2 == "r-ok2"
+        await pilot.click("#sidebar-content", offset=(pad_x + 1, hit_line2))
+        await pilot.pause()
+        assert "r-ok2" in store.runs
+        assert app.active_run_id == "r-ok2"
+
+        # Hidden sidebar returns None from _click_hits_sidebar_delete.
+        class _Evt:
+            def __init__(self, x: int, y: int) -> None:
+                self.screen_x = x
+                self.screen_y = y
+
+        app.query_one("#sidebar").display = False
+        assert (
+            app._click_hits_sidebar_delete(
+                _Evt(sb.content_region.x + start_col2, sb.region.y + hit_line2)  # type: ignore[arg-type]
+            )
+            is None
+        )
+        # Out-of-bounds click also returns None.
+        app.query_one("#sidebar").display = True
+        assert app._click_hits_sidebar_delete(_Evt(-5, -5)) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_delete_completed_run_cleans_artifacts_and_active_id(tmp_path: Path) -> None:
+    import asyncio
+    import subprocess
+
+    def _git(*args: str, cwd: Path) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _setup_repo() -> tuple[Path, Path]:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git("init", cwd=repo)
+        _git("config", "user.email", "test@example.com", cwd=repo)
+        _git("config", "user.name", "Test", cwd=repo)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        _git("add", ".", cwd=repo)
+        _git("commit", "-m", "init", cwd=repo)
+        run_dir = repo / ".machina" / "runs" / "run-act"
+        (run_dir / "worktrees").mkdir(parents=True)
+        (run_dir / "state.json").write_text("{}", encoding="utf-8")
+        _git("branch", "machina/run-act/integration", cwd=repo)
+        return repo, run_dir
+
+    repo, run_dir = await asyncio.to_thread(_setup_repo)
+
+    run_active = RunRecord(
+        id="run-act",
+        title="Active Done",
+        repo_path=str(repo),
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-act/integration",
+        status=RunStatus.COMPLETED,
+    )
+    run_inactive = RunRecord(
+        id="run-inact",
+        title="Inactive Failed",
+        repo_path="",
+        profile=RunProfile.BUGFIX,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-inact/integration",
+        status=RunStatus.FAILED,
+    )
+
+    store = InMemoryStore()
+    store.runs[run_active.id] = run_active
+    store.runs[run_inactive.id] = run_inactive
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.runs = [run_active, run_inactive]
+        app.active_run_id = run_active.id
+
+        # Deleting active completed run resets active_run_id to None and cleans disk/branches.
+        await app._delete_completed_run(run_active)
+        assert run_active.id not in store.runs
+        assert app.active_run_id is None
+        assert not run_dir.exists()
+        branches = await asyncio.to_thread(
+            _git, "for-each-ref", f"refs/heads/machina/{run_active.id}/", cwd=repo
+        )
+        assert branches == ""
+        toast = str(app.query_one("#command-log", Static).render())
+        assert "✓ Deleted run: Active Done" in toast
+
+        # Deleting inactive run with empty repo_path preserves active_run_id.
+        other = RunRecord(
+            id="run-other",
+            title="Other",
+            repo_path="",
+            profile=RunProfile.FEATURE,
+            base_commit="1234567890abcdef",
+            integration_branch="machina/run-other/integration",
+            status=RunStatus.RUNNING,
+        )
+        store.runs[other.id] = other
+        app.runs = [other, run_inactive]
+        app._new_run_page = False
+        app.active_run_id = other.id
+        await app._delete_completed_run(run_inactive)
+        assert run_inactive.id not in store.runs
+        assert app.active_run_id == other.id
+        toast2 = str(app.query_one("#command-log", Static).render())
+        assert "✓ Deleted run: Inactive Failed" in toast2
+
+
+@pytest.mark.asyncio
+async def test_delete_completed_run_guard_and_store_error() -> None:
+    ongoing = RunRecord(
+        id="run-live",
+        title="Live Run",
+        repo_path="",
+        profile=RunProfile.FEATURE,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-live/integration",
+        status=RunStatus.RUNNING,
+    )
+    done = RunRecord(
+        id="run-done",
+        title="Done Run",
+        repo_path="",
+        profile=RunProfile.BUGFIX,
+        base_commit="1234567890abcdef",
+        integration_branch="machina/run-done/integration",
+        status=RunStatus.ABORTED,
+    )
+    store = InMemoryStore()
+    store.runs[ongoing.id] = ongoing
+    store.runs[done.id] = done
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.runs = [ongoing, done]
+
+        # Guard refuses deletion of ongoing run without touching DB.
+        await app._delete_completed_run(ongoing)
+        assert ongoing.id in store.runs
+        warn = str(app.query_one("#command-log", Static).render())
+        assert "Only completed runs can be deleted" in warn
+
+        # Store failure is caught cleanly and displayed without crashing.
+        async def _boom(_run_id: str) -> None:
+            raise RuntimeError("db unavailable")
+
+        store.delete_run = _boom  # type: ignore[method-assign]
+        await app._delete_completed_run(done)
+        assert done.id in store.runs
+        err = str(app.query_one("#command-log", Static).render())
+        assert "Delete run failed: db unavailable" in err
+
+
+
 
 
 

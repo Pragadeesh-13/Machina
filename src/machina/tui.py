@@ -20,6 +20,7 @@ from typing import Any, ClassVar
 
 import psycopg
 from rich import box
+from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
@@ -99,6 +100,7 @@ LOGO_MEDIUM = [
 
 _BRAND_PURPLE = "#8b5cf6"
 _BRAND_SHADOW = "#2e1065"
+_DELETE_RUN_ICON: str = "🗑"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 
@@ -1214,6 +1216,7 @@ class MachinaTUI(App[None]):
         self._last_board_key: tuple[Any, ...] | None = None
         self._refresh_gen: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
+        self._sidebar_delete_hits: list[tuple[int, int, int, str]] = []
         self._sidebar_start_pg_line: int | None = None
         self._sidebar_ongoing_header_line: int | None = None
         self._sidebar_completed_header_line: int | None = None
@@ -2724,6 +2727,24 @@ class MachinaTUI(App[None]):
                 return run_id
         return None
 
+    def _click_hits_sidebar_delete(self, event: events.MouseEvent) -> str | None:
+        sidebar_content = self.query_one("#sidebar-content", Static)
+        if not sidebar_content.display:
+            return None
+        sidebar = self.query_one("#sidebar")
+        if not sidebar.display:
+            return None
+        sx = int(event.screen_x)
+        sy = int(event.screen_y)
+        if not sidebar_content.region.contains(sx, sy):
+            return None
+        line_idx = sy - sidebar_content.region.y
+        col = sx - sidebar_content.content_region.x
+        for hit_line, start_col, end_col, run_id in self._sidebar_delete_hits:
+            if line_idx == hit_line and start_col <= col < end_col:
+                return run_id
+        return None
+
     def _set_fast_mode(self, enabled: bool) -> None:
         self._fast_mode = enabled
         with contextlib.suppress(Exception):
@@ -2941,6 +2962,13 @@ class MachinaTUI(App[None]):
         if group_hit == "completed":
             self._completed_expanded = not self._completed_expanded
             self._update_sidebar(force=True)
+            return
+        delete_run_id = self._click_hits_sidebar_delete(event)
+        if delete_run_id is not None:
+            self.screen.set_focus(None)
+            target = next((r for r in self.runs if r.id == delete_run_id), None)
+            if target is not None:
+                await self._delete_completed_run(target)
             return
         run_id = self._click_hits_sidebar_run(event)
         if run_id is not None:
@@ -3530,6 +3558,7 @@ class MachinaTUI(App[None]):
         ongoing, completed = self._partition_runs()
         active = self._active_run()
         self._sidebar_run_lines = []
+        self._sidebar_delete_hits = []
         self._sidebar_ongoing_header_line = None
         self._sidebar_completed_header_line = None
 
@@ -3567,14 +3596,20 @@ class MachinaTUI(App[None]):
                     sb_width = max(24, self.query_one("#sidebar").size.width)
                 except Exception:  # noqa: BLE001
                     sb_width = 30
+                show_delete = group_key == "completed"
+                delete_reserve = (1 + cell_len(_DELETE_RUN_ICON)) if show_delete else 0
                 prefix_cols = 4 if is_fast else 2
-                max_len = max(18, sb_width - prefix_cols - 3)
+                if show_delete:
+                    max_len = max(4, sb_width - prefix_cols - 3 - delete_reserve - 4)
+                else:
+                    max_len = max(18, sb_width - prefix_cols - 3)
                 short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
                 is_active_stage = r.status in (
                     RunStatus.RUNNING,
                     RunStatus.INTEGRATING,
                     RunStatus.DOR_PENDING,
                 )
+                line_start_pos = len(txt.plain)
                 if r.status == RunStatus.AWAITING_APPROVAL:
                     txt.append("◆ ", style="#c4b5fd")
                 elif is_active_stage:
@@ -3592,10 +3627,24 @@ class MachinaTUI(App[None]):
 
                 if is_fast:
                     txt.append("⚡ ", style="bold #fbbf24")
-                txt.append(
-                    f"{short_label}\n",
-                    style="bold #f4f4f5" if is_active else "#a1a1aa",
-                )
+                if show_delete:
+                    txt.append(
+                        short_label,
+                        style="bold #f4f4f5" if is_active else "#a1a1aa",
+                    )
+                    txt.append(" ")
+                    icon_start_col = cell_len(txt.plain[line_start_pos:])
+                    icon_width = cell_len(_DELETE_RUN_ICON)
+                    txt.append(_DELETE_RUN_ICON, style="#f38ba8")
+                    txt.append("\n")
+                    self._sidebar_delete_hits.append(
+                        (start_line, icon_start_col, icon_start_col + icon_width, r.id)
+                    )
+                else:
+                    txt.append(
+                        f"{short_label}\n",
+                        style="bold #f4f4f5" if is_active else "#a1a1aa",
+                    )
                 txt.append("  ", style="#52525b")
                 txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
                 r_iter = max(1, int((r.baseline_metrics or {}).get("iteration") or 1))
@@ -4494,52 +4543,80 @@ class MachinaTUI(App[None]):
         self._plan_started_at = None
         self._update_agent_thread_status()
 
+    @staticmethod
+    def _cleanup_run_artifacts(run: RunRecord) -> None:
+        """Remove local worktrees, run directory, and machina/<run.id>/* branches."""
+        repo = Path(run.repo_path) if run.repo_path else None
+        if repo is None or not repo.exists():
+            return
+        runs_dir = repo / ".machina" / "runs" / run.id
+        wt_dir = runs_dir / "worktrees"
+        if wt_dir.exists():
+            for child in wt_dir.iterdir():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(child)],
+                    cwd=str(repo),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                )
+        subprocess.run(
+            ["git", "worktree", "prune"],
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        if runs_dir.exists():
+            shutil.rmtree(runs_dir, ignore_errors=True)
+        prefix = f"refs/heads/machina/{run.id}/"
+        res = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)", prefix],
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for branch in res.stdout.splitlines():
+            branch = branch.strip()
+            if branch:
+                subprocess.run(
+                    ["git", "branch", "-D", branch],
+                    cwd=str(repo),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                )
+
+    async def _delete_completed_run(self, run: RunRecord) -> None:
+        if not self._is_completed_run(run):
+            self._show(
+                Text(
+                    "Only completed runs can be deleted from the sidebar.",
+                    style="#fbbf24",
+                )
+            )
+            return
+        label = run.title or run.id
+        try:
+            await asyncio.to_thread(self._cleanup_run_artifacts, run)
+            await self._with_store(lambda s: s.delete_run(run.id))
+            if self.active_run_id == run.id:
+                self.active_run_id = None
+                self._new_run_page = True
+                self.active_stories = []
+                self.active_tasks = []
+                self.active_gates = []
+                self.active_events = []
+                self._last_detail_key = None
+            await self._refresh_state()
+            self._show(Text(f"✓ Deleted run: {label}", style="#a6e3a1"))
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Delete run failed: {exc}", style="#f38ba8"))
+
     async def _stop_and_clear_run(self, run: RunRecord) -> None:
         label = run.title or run.id
-        repo = Path(run.repo_path) if run.repo_path else None
-
-        def _cleanup_git() -> None:
-            if repo is None or not repo.exists():
-                return
-            runs_dir = repo / ".machina" / "runs" / run.id
-            wt_dir = runs_dir / "worktrees"
-            if wt_dir.exists():
-                for child in wt_dir.iterdir():
-                    subprocess.run(
-                        ["git", "worktree", "remove", "--force", str(child)],
-                        cwd=str(repo),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        check=False,
-                    )
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=str(repo),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-            )
-            if runs_dir.exists():
-                shutil.rmtree(runs_dir, ignore_errors=True)
-            prefix = f"refs/heads/machina/{run.id}/"
-            res = subprocess.run(
-                ["git", "for-each-ref", "--format=%(refname:short)", prefix],
-                cwd=str(repo),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            for branch in res.stdout.splitlines():
-                branch = branch.strip()
-                if branch:
-                    subprocess.run(
-                        ["git", "branch", "-D", branch],
-                        cwd=str(repo),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        check=False,
-                    )
 
         try:
             self._cancel_orchestrator_task(run.id)
@@ -4552,7 +4629,7 @@ class MachinaTUI(App[None]):
                 if thread_ids
                 else None
             )
-            await asyncio.to_thread(_cleanup_git)
+            await asyncio.to_thread(self._cleanup_run_artifacts, run)
 
             async def _delete(s: MachinaStore) -> None:
                 await s.delete_run(run.id)

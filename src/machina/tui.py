@@ -54,6 +54,12 @@ from machina.attachments import (
 from machina.config import DockerConfig, detect_repo_config, load_config, save_config
 from machina.db.store import MachinaStore, get_database_url
 from machina.engine import MachinaEngine, is_orchestrator_worker_label, worker_lane
+from machina.git_sync import (
+    GitSyncStatus,
+    format_git_sync_label,
+    get_git_sync_status,
+    sync_git_branch,
+)
 from machina.models import (
     CheckResult,
     EventRecord,
@@ -801,7 +807,7 @@ class MachinaTUI(App[None]):
 
     #guided-bar {
         height: 1;
-        margin: 0;
+        margin: 0 0 1 0;
         background: #08070c;
         align: left middle;
         display: none;
@@ -1073,7 +1079,7 @@ class MachinaTUI(App[None]):
 
     #attachments-bar {
         height: auto;
-        margin: 0 0 0 1;
+        margin: 0 0 1 1;
         background: #08070c;
         align: left middle;
         display: none;
@@ -1278,11 +1284,14 @@ class MachinaTUI(App[None]):
         self._refresh_gen: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
         self._sidebar_start_pg_line: int | None = None
+        self._sidebar_git_sync_line: int | None = None
         self._sidebar_ongoing_header_line: int | None = None
         self._sidebar_completed_header_line: int | None = None
         self._ongoing_expanded: bool = True
         self._completed_expanded: bool = False
         self._starting_postgres: bool = False
+        self._git_sync_status: GitSyncStatus | None = None
+        self._git_syncing: bool = False
         self._t3_selection_auto: bool = False
         self._slash_matches: list[tuple[str, str, bool]] = []
         self._slash_idx: int = 0
@@ -1625,6 +1634,7 @@ class MachinaTUI(App[None]):
         self.set_interval(1.0, self._poll_live)
         self.set_interval(0.30, self._tick_shimmer)
         self.set_interval(0.55, self._advance_turn_reveal)
+        self.set_interval(60.0, self._schedule_git_sync_refresh)
 
     async def _run_auto_setup_tasks(self) -> None:
         """Automatically start PostgreSQL and build the sandbox Docker image."""
@@ -1753,6 +1763,7 @@ class MachinaTUI(App[None]):
             self.run_worker(self._bootstrap_on_mount(), exclusive=False)
         else:
             await self._refresh_state()
+        self._schedule_git_sync_refresh()
         if os.environ.get("TERM_PROGRAM") == "t3code":
             self._reassert_t3_terminal_mouse_mode()
         else:
@@ -3001,6 +3012,9 @@ class MachinaTUI(App[None]):
         if self._click_hits_sidebar_start_pg(event):
             await self._start_postgres()
             return
+        if self._click_hits_sidebar_git_sync(event):
+            self._trigger_git_sync()
+            return
         if self._click_hits_prompt(event):
             self._focus_prompt()
         else:
@@ -3414,6 +3428,58 @@ class MachinaTUI(App[None]):
         line_idx = int(event.screen_y) - sidebar_content.region.y
         return line_idx == self._sidebar_start_pg_line
 
+    def _click_hits_sidebar_git_sync(self, event: events.MouseEvent) -> bool:
+        if self._sidebar_git_sync_line is None or self._git_syncing:
+            return False
+        sidebar_content = self.query_one("#sidebar-content", Static)
+        sidebar = self.query_one("#sidebar")
+        if not sidebar_content.display or not sidebar.display:
+            return False
+        if not sidebar_content.region.contains(int(event.screen_x), int(event.screen_y)):
+            return False
+        line_idx = int(event.screen_y) - sidebar_content.region.y
+        return line_idx == self._sidebar_git_sync_line
+
+    def _schedule_git_sync_refresh(self) -> None:
+        if not self.is_mounted:
+            return
+        self.run_worker(self._refresh_git_sync(fetch=True), exclusive=False)
+
+    async def _refresh_git_sync(self, *, fetch: bool = True) -> None:
+        try:
+            status = await asyncio.to_thread(
+                get_git_sync_status, self.repo_path, fetch=fetch
+            )
+        except Exception as exc:  # noqa: BLE001
+            status = GitSyncStatus(is_repo=False, branch="", error=str(exc))
+        if not self.is_mounted:
+            return
+        self._git_sync_status = status
+        self._update_sidebar()
+
+    def _trigger_git_sync(self) -> None:
+        if self._git_syncing:
+            return
+        self._git_syncing = True
+        self._update_sidebar(force=True)
+        self.run_worker(self._run_git_sync_worker(), exclusive=False)
+
+    async def _run_git_sync_worker(self) -> None:
+        try:
+            result = await asyncio.to_thread(sync_git_branch, self.repo_path)
+            self._git_sync_status = result.status
+            self.notify(
+                result.message,
+                severity="information" if result.ok else "error",
+                timeout=6.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.notify(f"Git sync failed: {exc}", severity="error", timeout=6.0)
+        finally:
+            self._git_syncing = False
+            if self.is_mounted:
+                self._update_sidebar(force=True)
+
     def _find_compose_dir(self) -> Path | None:
         return find_compose_dir(self.repo_path)
 
@@ -3506,6 +3572,8 @@ class MachinaTUI(App[None]):
             self.pg_online,
             self._starting_postgres,
             bool(self.docker_version),
+            self._git_sync_status,
+            self._git_syncing,
             self._t3_model,
             self._t3_thought_option_id,
             self._t3_thought_level,
@@ -3573,6 +3641,25 @@ class MachinaTUI(App[None]):
             "online\n" if self.docker_version else "offline\n",
             style="#a6e3a1" if self.docker_version else "#f38ba8",
         )
+
+        self._sidebar_git_sync_line = txt.plain.count("\n")
+        git_status = self._git_sync_status
+        git_label = format_git_sync_label(git_status, syncing=self._git_syncing)
+        if self._git_syncing:
+            git_style = "#c4b5fd"
+        elif git_status is None or not git_status.is_repo:
+            git_style = "#71717a"
+        elif git_status.error:
+            git_style = "#f38ba8"
+        elif git_status.branch == "HEAD" or not git_status.has_upstream:
+            git_style = "#fbbf24"
+        elif git_status.behind == 0 and git_status.ahead == 0:
+            git_style = "#a6e3a1"
+        else:
+            git_style = "#fbbf24"
+        txt.append("● ", style=git_style)
+        txt.append("Git ", style="#e4e4e7")
+        txt.append(f"{git_label}\n", style=git_style)
 
         ongoing, completed = self._partition_runs()
         active = self._active_run()
@@ -5133,6 +5220,29 @@ class MachinaTUI(App[None]):
             "DONE": _diff_secs(t_merge or active.created_at, t_done),
         }
 
+    @staticmethod
+    def _split_user_turn_attachments(text: str) -> tuple[str, list[str]]:
+        """Split a user turn into prompt body text and attached image basenames."""
+        if not text:
+            return "", []
+        match = re.search(r"(?:^|\n\n)Attached images:\s*\n", text, flags=re.IGNORECASE)
+        if match is None:
+            return text.strip(), []
+        body = text[: match.start()].strip()
+        attachments_raw = text[match.end() :]
+        names: list[str] = []
+        for line in attachments_raw.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("- "):
+                continue
+            raw_path = stripped[2:].strip()
+            if not raw_path:
+                continue
+            normalized = raw_path.replace("\\", "/").rstrip("/")
+            basename = normalized.rsplit("/", 1)[-1].strip() if normalized else ""
+            names.append(basename or raw_path)
+        return body, names
+
     def _build_conversation_blocks(self, active: RunRecord) -> list[RenderableType]:
         """Render persistent multi-turn conversation: Planner review, then Executor milestones & summary.
 
@@ -5236,9 +5346,17 @@ class MachinaTUI(App[None]):
                     blocks.append(Text(""))
                 hdr = Text("You ◂", style="bold #c4b5fd", justify="right")
                 blocks.append(Padding(hdr, (0, 2, 0, 0)))
-                if text:
+                body, attachment_names = self._split_user_turn_attachments(text)
+                if body:
                     blocks.append(
-                        Padding(Text(text, style="#e4e4e7", justify="right"), (0, 2, 0, 8))
+                        Padding(Text(body, style="#e4e4e7", justify="right"), (0, 2, 0, 8))
+                    )
+                for att_name in attachment_names:
+                    blocks.append(
+                        Padding(
+                            Text(f"🖼 {att_name}", style="#c4b5fd", justify="right"),
+                            (0, 2, 0, 8),
+                        )
                     )
                 continue
 
@@ -9421,6 +9539,30 @@ class MachinaTUI(App[None]):
         )
         has_interrupt = await self._has_sprint_interrupt(active.id)
         if has_interrupt:
+            metrics = dict(active.baseline_metrics or {})
+            raw_turns = metrics.get("turns")
+            turns = (
+                [t for t in raw_turns if isinstance(t, dict)]
+                if isinstance(raw_turns, list)
+                else []
+            )
+            turns.append({"role": "divider", "text": "Plan Revision"})
+            turns.append({"role": "user", "text": formatted})
+            metrics["turns"] = turns[-120:]
+
+            async def _save_revision_turn(
+                s: MachinaStore, rid_val: str = active.id, m_val: dict[str, Any] = metrics
+            ) -> None:
+                await s.update_run_metrics(rid_val, m_val)
+
+            with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
+                await self._with_store(_save_revision_turn)
+            self.runs = [
+                r.model_copy(update={"baseline_metrics": metrics}) if r.id == active.id else r
+                for r in self.runs
+            ]
+            self._last_detail_key = None
+            await self._refresh_state(force=True)
             self._launch_langgraph_sprint(
                 active.id,
                 repo_path=active.repo_path or str(self.repo_path),
@@ -9603,9 +9745,10 @@ class MachinaTUI(App[None]):
         ):
             metrics.pop(_stale_key, None)
 
+        formatted_follow_up = format_intent_with_attachments(follow_up, self._attached_images)
         turns = list(metrics.get("turns") or [])
         turns.append({"role": "divider", "text": f"Round {next_iteration}"})
-        turns.append({"role": "user", "text": follow_up})
+        turns.append({"role": "user", "text": formatted_follow_up})
         metrics["turns"] = turns[-120:]
 
         # Reset UI progress, stale diff/PR caches, and jump back to Overview for the new round
@@ -9633,7 +9776,6 @@ class MachinaTUI(App[None]):
             await self._with_store(_reopen_for_plan)
             await self._refresh_state(force=True)
 
-        formatted_follow_up = format_intent_with_attachments(follow_up, self._attached_images)
         self._attached_images.clear()
         await self._refresh_attachments_bar()
         self._launch_langgraph_sprint(
@@ -9702,6 +9844,7 @@ class MachinaTUI(App[None]):
             return "pending"
 
         base_commit = await asyncio.to_thread(_resolve_head)
+        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
         run_rec = RunRecord(
             id=rid,
             title=run_title,
@@ -9710,7 +9853,11 @@ class MachinaTUI(App[None]):
             base_commit=base_commit,
             integration_branch="pending",
             status=RunStatus.PLANNING,
-            baseline_metrics={"turns": [{"role": "user", "text": intent}]} if intent else {},
+            baseline_metrics=(
+                {"turns": [{"role": "user", "text": formatted_intent}]}
+                if formatted_intent
+                else {}
+            ),
         )
         try:
             async def _create(s: MachinaStore) -> RunRecord:
@@ -9737,7 +9884,6 @@ class MachinaTUI(App[None]):
             self._show(Text(f"✗ Could not create run: {exc}", style="#f38ba8"))
             return
 
-        formatted_intent = format_intent_with_attachments(intent, self._attached_images)
         self._attached_images.clear()
         await self._refresh_attachments_bar()
         self._launch_langgraph_sprint(

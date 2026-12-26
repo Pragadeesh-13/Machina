@@ -66,7 +66,7 @@ class TaskSpec(BaseModel):
     description: str = ""
     depends_on: list[str] = Field(default_factory=list)
     allowed_files: list[str] = Field(default_factory=list)
-    max_retries: int = 3
+    max_retries: int = 0
 
 
 class TaskRecord(TaskSpec):

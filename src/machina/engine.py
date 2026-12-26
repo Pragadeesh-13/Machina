@@ -793,12 +793,12 @@ class MachinaEngine:
                 f"(currently {task_before.status.value})."
             )
         attempts_before = task_before.attempts
-        max_retries = task_before.max_retries
+        max_retries = int(task_before.max_retries or 0)
         attempt_num = attempts_before + 1
         start_msg = (
             "Checking quality & acceptance tests…"
             if attempt_num <= 1
-            else f"Retrying quality & acceptance checks (attempt {attempt_num}/{max_retries})…"
+            else f"Retrying quality & acceptance checks (attempt {attempt_num})…"
         )
         await self.update_task_status(run_id, task_id, start_msg)
         graph = self._task_graph()
@@ -813,17 +813,18 @@ class MachinaEngine:
             status_msg = "Verified — ready to merge"
         else:
             attempts_now = int(state.get("attempts") or attempt_num)
-            max_now = int(state.get("max_retries") or max_retries)
+            raw_max = state.get("max_retries")
+            max_now = int(raw_max if raw_max is not None else max_retries)
             reason = self._summarize_failure_trace(str(state.get("sanitized_trace") or ""))
             reason_suffix = f" ({reason})" if reason else ""
-            if attempts_now < max_now:
+            if max_now <= 0 or attempts_now < max_now:
                 status_msg = (
-                    f"Verification failed on attempt {attempts_now}/{max_now}"
+                    f"Verification failed on attempt {attempts_now}"
                     f"{reason_suffix} — retrying…"
                 )
             else:
                 status_msg = (
-                    f"Verification failed on attempt {attempts_now}/{max_now}"
+                    f"Verification failed on attempt {attempts_now}"
                     f"{reason_suffix} — escalating for manual fix…"
                 )
         await self.update_task_status(run_id, task_id, status_msg)

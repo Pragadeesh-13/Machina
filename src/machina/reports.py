@@ -258,7 +258,7 @@ def render_report(
             status_label = _TASK_STATUS_LABELS.get(task.status, task.status.value)
             lines.append(
                 f"| `{task.id}` | {_md_cell(task.title)} | {deps} | {status_label} "
-                f"| {task.attempts}/{task.max_retries} |"
+                f"| {task.attempts} |"
             )
 
     lines.extend(["", "## Verification", ""])

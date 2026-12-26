@@ -178,7 +178,8 @@ def build_task_graph(
     def route_after_dod(state: TaskGraphState) -> str:
         if state.get("dod_passed"):
             return "mark_verified"
-        if state.get("attempts", 0) < state.get("max_retries", 3):
+        max_r = int(state.get("max_retries") or 0)
+        if max_r <= 0 or state.get("attempts", 0) < max_r:
             return "implement"
         return "human_escalation"
 

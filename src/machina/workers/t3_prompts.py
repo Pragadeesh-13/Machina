@@ -184,7 +184,7 @@ def build_task_prompt(
             else ""
         )
         return (
-            f"RETRY ATTEMPT {attempt}/{max_retries} for task `{task_id}` in `{worktree_path}`.\n\n"
+            f"RETRY ATTEMPT {attempt} for task `{task_id}` in `{worktree_path}`.\n\n"
             "Previous Docker DoD verification FAILED. Fix the root cause of every failure below "
             f"(stay within allowed_files={allowed_files}), then reply with what changed:\n"
             f"{sanitized_trace.strip()}"
@@ -207,7 +207,7 @@ def build_task_prompt(
             else ""
         )
         retry_block = (
-            f"\n\nRETRY ATTEMPT {attempt}/{max_retries}. Previous Docker DoD verification "
+            f"\n\nRETRY ATTEMPT {attempt}. Previous Docker DoD verification "
             "FAILED. Fix the root cause of every failure below, then finish:\n"
             f"{sanitized_trace.strip()}\n"
             f"{hint_section}"

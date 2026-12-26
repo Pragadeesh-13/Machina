@@ -896,7 +896,7 @@ def build_sprint_graph(
         code_review_hint = ""
         consecutive_holdout_failures = 0
         attempt = 0
-        max_retries = max(1, int(task.max_retries or 3))
+        max_retries = max(0, int(task.max_retries or 0))
 
         while True:
             if await _is_aborted(run_id):
@@ -998,7 +998,7 @@ def build_sprint_graph(
                 task_id,
                 "Implementing task…"
                 if attempt == 1
-                else f"Fixing verification issues (attempt {attempt}/{max_retries})…",
+                else f"Fixing verification issues (attempt {attempt})…",
             )
             await _event(
                 run_id,
@@ -1243,7 +1243,8 @@ def build_sprint_graph(
             trace = str(verify.get("sanitized_trace") or "")
             verify_status = str(verify.get("status") or "")
             attempts_recorded = int(verify.get("attempts") or attempt)
-            max_recorded = int(verify.get("max_retries") or max_retries)
+            raw_max_rec = verify.get("max_retries")
+            max_recorded = int(raw_max_rec if raw_max_rec is not None else max_retries)
             await _set_worker(
                 run_id,
                 task_id,
@@ -1490,9 +1491,8 @@ def build_sprint_graph(
                                         },
                                         task_id=task_id,
                                     )
-                                    if (
-                                        verify_status == TaskStatus.ESCALATED.value
-                                        or attempts_recorded >= max_recorded
+                                    if verify_status == TaskStatus.ESCALATED.value or (
+                                        max_recorded > 0 and attempts_recorded >= max_recorded
                                     ):
                                         await engine.resume_escalated_task(
                                             run_id,
@@ -1543,10 +1543,12 @@ def build_sprint_graph(
                         task_id=task_id,
                     )
 
-            if (
-                verify_status == TaskStatus.ESCALATED.value
-                or attempts_recorded >= max_recorded
-                or attempt >= max_retries
+            if verify_status == TaskStatus.ESCALATED.value or (
+                max_retries > 0
+                and (
+                    (max_recorded > 0 and attempts_recorded >= max_recorded)
+                    or attempt >= max_retries
+                )
             ):
                 await _set_worker(run_id, task_id, status="escalated", thread_ids=thread_ids)
                 await _event(

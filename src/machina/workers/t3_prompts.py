@@ -58,9 +58,17 @@ def build_plan_prompt(
         f'`machina_fast_status(run_id="{run_id}", worker="story", message="Inspecting repo & drafting user stories…")`.\n\n'
         "Inspect the repository (conventions, tests, entrypoints) and produce a complete Agile "
         "plan. Do not implement application code or run Docker gates.\n"
-        "Stream live progress to the TUI as you advance through planning stages:\n"
-        f'- `machina_fast_status(run_id="{run_id}", worker="ac", message="Writing Given/When/Then acceptance criteria…")`\n'
-        f'- `machina_fast_status(run_id="{run_id}", worker="dag", message="Defining interface contract, DoR/DoD & task DAG…")`\n'
+        "Stream **per-story pipelined progress** to the TUI as each story moves through the "
+        "3 parallel lanes (Story → AC → DAG) so the user sees live handoffs with no long "
+        "silent gaps:\n"
+        f'- As each story is ready: `machina_fast_status(run_id="{run_id}", worker="story", '
+        'message="Story US-1 ready — handing off to AC agent…")` (and while drafting the next '
+        'story: `"Drafting Story US-2…"`)\n'
+        f'- As ACs start/finish for each story: `machina_fast_status(run_id="{run_id}", '
+        'worker="ac", message="Writing acceptance criteria for Story US-1…")` then '
+        '"✓ ACs for Story US-1 ready — handing off to DAG…"\n'
+        f'- As contract & DAG start/finish for each story: `machina_fast_status(run_id="{run_id}", '
+        'worker="dag", message="Preparing contract & DAG for Story US-1…")`\n'
         f'- `machina_plan_task(run_id="{run_id}", task_id="T1", title="...")` as you draft each task.\n\n'
         "Required deliverables passed to `machina_submit_plan`:\n"
         "- `stories`: user stories with Given/When/Then acceptance criteria.\n"

@@ -863,13 +863,10 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
-    #tp-plan-actions {
-        height: 1;
-        margin: 1 0 1 0;
-        align: left middle;
-    }
-
-    #tp-exec-actions {
+    #tp-plan-actions,
+    #tp-exec-actions,
+    #tp-tester-actions,
+    #tp-review-actions {
         height: 1;
         margin: 1 0 1 0;
         align: left middle;
@@ -885,6 +882,8 @@ class MachinaTUI(App[None]):
 
     #tp-plan-save,
     #tp-exec-save,
+    #tp-tester-save,
+    #tp-review-save,
     #tp-clear-both {
         width: 1fr;
         padding: 0 1;
@@ -894,11 +893,26 @@ class MachinaTUI(App[None]):
 
     #tp-plan-new,
     #tp-exec-new,
+    #tp-tester-new,
+    #tp-review-new,
     #tp-close {
         width: 1fr;
         padding: 0 1;
         margin: 0;
         content-align: center middle;
+    }
+
+    #sidebar-resizer {
+        width: 1;
+        height: 1fr;
+        background: #1e1633;
+        color: #4c1d95;
+    }
+
+    #sidebar-resizer:hover,
+    #sidebar-resizer.-dragging {
+        background: #8b5cf6;
+        color: #f4f4f5;
     }
 
     .tp-label {
@@ -1233,6 +1247,7 @@ class MachinaTUI(App[None]):
         self._t3_exec_thread_id: str = ""
         self._t3_review_thread_id: str = ""
         self._demo_video_enabled: bool = False
+        self._resizing_sidebar: bool = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -1332,6 +1347,7 @@ class MachinaTUI(App[None]):
                     id="prompt-input",
                     select_on_focus=False,
                 )
+        yield Static("", id="sidebar-resizer")
         with VerticalScroll(id="sidebar"):
             with Horizontal(id="sidebar-top-row"):
                 yield Static("+ New Run", id="sb-new-run-btn")
@@ -2900,7 +2916,15 @@ class MachinaTUI(App[None]):
         self._focus_prompt()
 
     async def on_mouse_down(self, event: events.MouseDown) -> None:
-        """Focus the input when clicking `#prompt-box`, handle tabs & sidebar runs."""
+        """Focus the input when clicking `#prompt-box`, handle tabs, resizer & sidebar runs."""
+        with contextlib.suppress(Exception):
+            resizer = self.query_one("#sidebar-resizer", Static)
+            if resizer.display and resizer.region.contains(int(event.screen_x), int(event.screen_y)):
+                self._resizing_sidebar = True
+                resizer.set_class(True, "-dragging")
+                self.capture_mouse(resizer)
+                event.stop()
+                return
         tab_name = self._click_hits_tab(event)
         if tab_name is not None:
             self.action_set_tab(tab_name)
@@ -2936,7 +2960,14 @@ class MachinaTUI(App[None]):
             self.screen.set_focus(None)
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
-        """Keep focus and blinking active after releasing a click inside `#prompt-box`."""
+        """Finish sidebar drag-resize or keep focus active after releasing a click inside `#prompt-box`."""
+        if self._resizing_sidebar:
+            self._resizing_sidebar = False
+            with contextlib.suppress(Exception):
+                self.query_one("#sidebar-resizer", Static).set_class(False, "-dragging")
+                self.capture_mouse(None)
+            event.stop()
+            return
         if self._click_hits_prompt(event):
             self._focus_prompt()
 
@@ -3608,10 +3639,23 @@ class MachinaTUI(App[None]):
         self._update_agent_thread_status()
         self.query_one("#sidebar-content", Static).update(txt)
 
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if not self._resizing_sidebar:
+            return
+        with contextlib.suppress(Exception):
+            sidebar = self.query_one("#sidebar")
+            max_w = max(30, min(64, int(self.size.width * 0.55)))
+            new_w = max(22, min(max_w, self.size.width - int(event.screen_x) - 1))
+            if sidebar.styles.width is None or sidebar.styles.width.value != new_w:
+                sidebar.styles.width = new_w
+                self._update_sidebar(force=True)
+        event.stop()
+
     def _sync_sidebar_toggle_btn(self) -> None:
         with contextlib.suppress(Exception):
             sb_open = self.query_one("#sidebar").display
             self.query_one("#top-sidebar-btn").display = not sb_open
+            self.query_one("#sidebar-resizer").display = sb_open
 
     def _format_runtime_short(self, seconds: float) -> str:
         secs = max(0, int(seconds))
@@ -5091,7 +5135,9 @@ class MachinaTUI(App[None]):
         blocks: list[RenderableType] = [Text("Conversation", style="bold #71717a")]
         run_live = (
             not self._is_completed_run(active)
-            and active.status not in (RunStatus.FAILED, RunStatus.ABORTED)
+            and active.status
+            not in (RunStatus.FAILED, RunStatus.ABORTED, RunStatus.AWAITING_APPROVAL)
+            and not any(t.status == TaskStatus.ESCALATED for t in self.active_tasks)
         )
         last_status_idx = -1
         for i, turn in enumerate(turns):

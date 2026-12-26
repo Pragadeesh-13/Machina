@@ -10,6 +10,41 @@ from __future__ import annotations
 from typing import Any
 
 
+def build_ask_title(question: str) -> str:
+    """Produce a concise T3 thread title (<= 45 chars) prefixed with 'Ask: '."""
+    stripped = (question or "").strip()
+    if not stripped:
+        raise ValueError("question must not be empty")
+    first_line = next(line for line in stripped.splitlines() if line.strip())
+    snippet = " ".join(first_line.split())
+    title = f"Ask: {snippet}"
+    if len(title) > 45:
+        return title[:42].rstrip() + "..."
+    return title
+
+
+def build_ask_prompt(*, repo_path: str, question: str) -> str:
+    """Produce a strictly read-only conversational prompt for a fresh Ask thread."""
+    clean_repo = (repo_path or "").strip()
+    if not clean_repo:
+        raise ValueError("repo_path must not be empty")
+    clean_question = (question or "").strip()
+    if not clean_question:
+        raise ValueError("question must not be empty")
+    return (
+        f"You are in **ASK MODE** (conversation only) for the repository at `{clean_repo}`.\n\n"
+        "STRICT READ-ONLY RULES:\n"
+        "- Do **NOT** edit, create, delete, or rename any files.\n"
+        "- Do **NOT** apply fixes or patches.\n"
+        "- Do **NOT** run mutating shell commands.\n"
+        "- Do **NOT** commit, create branches, or open pull requests.\n"
+        "- Do **NOT** invoke Machina plan, submit, or exec tools.\n"
+        "- You may perform read-only inspection only when helpful to answer the user's question.\n"
+        "- Respond conversationally with clear, accurate answers.\n\n"
+        f"User question:\n{clean_question}"
+    )
+
+
 def build_title_prompt(
     *,
     run_id: str,

@@ -1327,8 +1327,22 @@ class MachinaEngine:
                         )
                         metrics["planned_tasks"] = drafts
         else:
+            low_w = clean_worker.lower()
+            normal_agent = (
+                "beyonder"
+                if any(tok in low_w for tok in ("beyonder", "review", "slop"))
+                else (
+                    "tester"
+                    if any(tok in low_w for tok in ("test", "holdout", "qa"))
+                    else (
+                        "executor"
+                        if any(tok in low_w for tok in ("pr-video", "video", "demo", "exec"))
+                        else "planner"
+                    )
+                )
+            )
             self._append_status_turn(
-                metrics, agent="planner", task_id=None, text=turn_text
+                metrics, agent=normal_agent, task_id=None, text=turn_text
             )
         await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(

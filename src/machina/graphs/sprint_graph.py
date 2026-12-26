@@ -2205,12 +2205,22 @@ def build_sprint_graph(
                 )
                 try:
                     latest_for_demo = await store.get_run(run_id) or run
+                    loop = asyncio.get_running_loop()
+
+                    def _demo_abort_check() -> bool:
+                        fut = asyncio.run_coroutine_threadsafe(_is_aborted(run_id), loop)
+                        try:
+                            return bool(fut.result(timeout=5.0))
+                        except Exception:  # noqa: BLE001
+                            return False
+
                     demos = await asyncio.to_thread(
                         record_run_demos,
                         repo_path=repo_path,
                         run=latest_for_demo,
                         config=cfg,
                         worktree_manager=wm,
+                        abort_check=_demo_abort_check,
                     )
                 finally:
                     await _set_demo_recording(False)

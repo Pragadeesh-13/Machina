@@ -537,12 +537,15 @@ def _build_pr_video_thread_prompt(
         "Continue in this same execution thread — do NOT spawn a separate/dedicated "
         "video-recording subagent.\n\n"
         f"{stage_intro}\n\n"
-        "Stream clear live progress updates to the Machina TUI at every step via "
+        "Stream frequent, concise live progress updates to the Machina TUI throughout the entire "
+        "recording and review (never go silent while setting up, recording, or inspecting) via "
         f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
         f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable):\n'
         '- `"Launching feature for visual verification…"`\n'
-        '- `"Recording feature walkthrough…"`\n'
-        '- `"Inspecting recorded video for visual issues…"`\n'
+        '- `"Setting up Playwright & waiting for live UI…"`\n'
+        '- `"Recording: <short feature/story name>…"` (emit an update as you record each item)\n'
+        '- `"Encoding MP4 & extracting review frames…"`\n'
+        '- `"Inspecting recorded frames for visual issues…"`\n'
         '- (if an issue is found) `"Visual issue found — fixing & re-recording…"`\n'
         '- ONLY after visual inspection passes with zero issues: `"✓ Visual verification & PR video ready"`\n\n'
         f"The code is checked out in `{worktree_path}` at `{branch_name}`. "
@@ -852,6 +855,7 @@ def _record_via_exec_thread(
     exec_thread_id: str,
     dispatch_fn: Any = None,
     snapshot_fn: Any = None,
+    abort_check: Any = None,
 ) -> tuple[Path | None, str]:
     """Ask the existing executor thread to actually use the feature and record the PR video."""
     if dispatch_fn is None and _find_tool("ffmpeg") is None:
@@ -879,13 +883,30 @@ def _record_via_exec_thread(
                 return str(snap.latest_run_id)
         return ""
 
-    effective_timeout = max(1, int(demo_cfg.timeout_seconds))
-    deadline = time.monotonic() + effective_timeout
+    def _is_aborted() -> bool:
+        if abort_check is None:
+            return False
+        with suppress(Exception):
+            return bool(abort_check())
+        return False
+
+    # No artificial timeout cap while a live Exec thread is actively recording & inspecting.
+    # Only fall back to `demo_cfg.timeout_seconds` when no live thread snapshot is available.
+    fallback_timeout = (
+        max(1, int(demo_cfg.timeout_seconds))
+        if demo_cfg.timeout_seconds is not None
+        else None
+    )
+    fallback_deadline = (
+        time.monotonic() + fallback_timeout if fallback_timeout is not None else None
+    )
     current_prompt = prompt
     target_thread_id = exec_thread_id
     max_attempts = 2
 
     for attempt in range(max_attempts):
+        if _is_aborted():
+            return None, "PR video recording cancelled because run was aborted."
         previous_run_id = _read_prev_run_id(target_thread_id)
         try:
             result = dispatcher(
@@ -916,8 +937,16 @@ def _record_via_exec_thread(
         sleep_step = 0.02 if snapshot_fn is not None else 0.5
         turn_finished = False
 
-        while time.monotonic() < deadline:
+        while True:
+            if _is_aborted():
+                return None, "PR video recording cancelled because run was aborted."
             now = time.monotonic()
+            if (
+                not saw_live_thread
+                and fallback_deadline is not None
+                and now >= fallback_deadline
+            ):
+                break
             if snap_reader is not None and thread_id and (now - last_thread_check) >= poll_interval:
                 last_thread_check = now
                 snap = None
@@ -967,7 +996,7 @@ def _record_via_exec_thread(
                 None,
                 (
                     f"Exec agent{detail} did not produce the PR video {out_path.name} within "
-                    f"{effective_timeout}s."
+                    f"{fallback_timeout}s."
                 ),
             )
 
@@ -984,7 +1013,7 @@ def _record_via_exec_thread(
 
         can_retry = (
             attempt + 1 < max_attempts
-            and time.monotonic() + 2.0 < deadline
+            and not _is_aborted()
             and (saw_live_thread or snapshot_fn is not None)
         )
         if can_retry:
@@ -1307,6 +1336,7 @@ def record_run_demos(
     run: RunRecord,
     config: MachinaConfig,
     worktree_manager: WorktreeManager | None = None,
+    abort_check: Any = None,
 ) -> list[DemoArtifact]:
     """Record profile-appropriate demo videos for a run and optionally upload them for PR embedding."""
     if not config.demo.enabled:
@@ -1385,6 +1415,7 @@ def record_run_demos(
                         provider=provider,
                         model=model,
                         exec_thread_id=exec_thread_id,
+                        abort_check=abort_check,
                     )
                 elif recorder == "command":
                     recorded, err = _record_via_command(

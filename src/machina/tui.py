@@ -10836,64 +10836,76 @@ class MachinaTUI(App[None]):
             txt.append(f"{desc}\n", style="#bac2de")
         self._show(txt)
 
+    async def _cmd_resume(self, args: list[str]) -> None:
+        if len(args) < 2:
+            self._show(Text("Unknown command: /resume. Type /help.", style="#f38ba8"))
+            return
+        active = self._active_run()
+        if not active:
+            self._show(Text("No active run.", style="#f38ba8"))
+            return
+        await self._resume_escalation_via_langgraph(active, args[0], action=args[1])
+
+    def _cmd_init(self) -> None:
+        cfg = detect_repo_config(self.repo_path)
+        saved = save_config(self.repo_path, cfg)
+        self._show(Text(f"Initialized {saved} ({cfg.docker.image})", style="#a6e3a1"))
+
+    def _cmd_provider(self, args: list[str]) -> None:
+        if args:
+            self._apply_t3_provider(args[0].strip())
+        else:
+            self._toggle_provider_picker()
+
+    def _slash_handlers(self, args: list[str], tail: str) -> dict[str, Any]:
+        return {
+            "/quit": self.exit,
+            "/exit": self.exit,
+            "/q": self.exit,
+            "/clear": lambda: self._show(""),
+            "/new": self._open_new_run_page,
+            "/ask": lambda: self._cmd_ask(args),
+            "/fast": lambda: self._cmd_fast(args),
+            "/open-pr": lambda: self._open_pr_in_browser(self._active_run()),
+            "/provider": lambda: self._cmd_provider(args),
+            "/help": self._cmd_help,
+            "/runs": self._cmd_runs,
+            "/use": lambda: (
+                self._cmd_use(args)
+                if args
+                else self._show(Text("Unknown command: /use. Type /help.", style="#f38ba8"))
+            ),
+            "/approve": lambda: self._cmd_approve(args),
+            "/resume": lambda: self._cmd_resume(args),
+            "/attach": lambda: self._attach_image(tail),
+            "/detach": lambda: self._detach_image(tail or None),
+            "/model": lambda: self._cmd_model(args),
+            "/threads": lambda: self._cmd_threads(args),
+            "/thread": lambda: self._cmd_threads(args),
+            "/doctor": self._cmd_doctor,
+            "/start-postgres": self._start_postgres,
+            "/init": self._cmd_init,
+        }
+
     async def _handle_slash_command(self, raw: str) -> None:
         parts = raw.split()
-        cmd = parts[0].lower()
-        args = parts[1:]
+        cmd, args = parts[0].lower(), parts[1:]
         tail = raw[len(parts[0]) :].strip()
-
-        if cmd in ("/quit", "/exit", "/q"):
-            self.exit()
-        elif cmd == "/clear":
-            self._show("")
-        elif cmd == "/new":
-            self._open_new_run_page()
-        elif cmd == "/ask":
-            await self._cmd_ask(args)
-        elif cmd == "/fast":
-            self._cmd_fast(args)
-        elif (tab := self._SLASH_TAB_COMMANDS.get(cmd)) is not None:
+        if (tab := self._SLASH_TAB_COMMANDS.get(cmd)) is not None:
             await self._refresh_state()
             self.action_set_tab(tab)
             self._show("")
-        elif cmd == "/open-pr":
-            await self._open_pr_in_browser(self._active_run())
-        elif cmd == "/provider":
-            self._apply_t3_provider(args[0].strip()) if args else self._toggle_provider_picker()
-        elif cmd == "/help":
-            self._cmd_help()
-        elif cmd == "/runs":
-            await self._cmd_runs()
-        elif cmd == "/use" and args:
-            await self._cmd_use(args)
-        elif cmd in ("/done", "/pause", "/pr", "/merge-pr", "/stop"):
+            return
+        if cmd in ("/done", "/pause", "/pr", "/merge-pr", "/stop"):
             await self._cmd_run_action(cmd)
-        elif cmd == "/approve":
-            await self._cmd_approve(args)
-        elif cmd == "/resume" and len(args) >= 2:
-            active = self._active_run()
-            if not active:
-                self._show(Text("No active run.", style="#f38ba8"))
-                return
-            await self._resume_escalation_via_langgraph(active, args[0], action=args[1])
-        elif cmd == "/attach":
-            await self._attach_image(tail)
-        elif cmd == "/detach":
-            await self._detach_image(tail or None)
-        elif cmd == "/model":
-            self._cmd_model(args)
-        elif cmd in ("/threads", "/thread"):
-            self._cmd_threads(args)
-        elif cmd == "/doctor":
-            await self._cmd_doctor()
-        elif cmd == "/start-postgres":
-            await self._start_postgres()
-        elif cmd == "/init":
-            cfg = detect_repo_config(self.repo_path)
-            saved = save_config(self.repo_path, cfg)
-            self._show(Text(f"Initialized {saved} ({cfg.docker.image})", style="#a6e3a1"))
-        else:
+            return
+        handler = self._slash_handlers(args, tail).get(cmd)
+        if handler is None:
             self._show(Text(f"Unknown command: {cmd}. Type /help.", style="#f38ba8"))
+            return
+        result = handler()
+        if asyncio.iscoroutine(result):
+            await result
 
 
 def _install_windows_webdriver_esc_fix() -> None:

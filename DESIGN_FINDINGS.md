@@ -69,5 +69,10 @@ Living log of key architectural, reliability, performance, and UX design finding
 - **Finding 2 (PR Video Coverage):** Multi-feature runs only demoed 1 of 3 stories and wasted 7 seconds on shell launch dead air.
 - **Invariant 2:** `_build_pr_video_thread_prompt` embeds the full numbered `stories.yaml` checklist (`MANDATORY FEATURE CHECKLIST`), requires VHS `Hide`/`Show` (zero startup dead air), and requires Exec's visual self-review to confirm every story is visibly demonstrated.
 
+## 11. Never Commit Transient Cache Artifacts in Parallel Worktrees (`__pycache__/*.pyc`)
+- **Finding:** During a live parallel 3-task run against `greeting-kit` (which lacks `__pycache__/` in `.gitignore`), both `T1` and `T2` ran `pytest` and generated binary `__pycache__/*.pyc` files. `WorktreeManager.commit_all` ran `git add -A` and only unstaged `.machina`, committing `.pyc` files into both branches and causing an immediate binary merge conflict when the second task merged.
+- **Invariant:** `WorktreeManager.commit_all` and `changed_files` always exclude `.machina`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.tox`, `.nox`, `*.pyc`, `*.pyo`, `*.pyd`, `.coverage`, and `*.egg-info` regardless of the target repo's `.gitignore`.
+
+
 
 

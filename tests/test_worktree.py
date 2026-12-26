@@ -159,3 +159,36 @@ def test_merge_task_branch_uses_unique_merge_worktree(
     assert Path(added_paths[0]).name != "_integration"
     assert not Path(added_paths[0]).exists()
 
+
+def test_commit_all_excludes_pycache_and_test_caches_preventing_parallel_merge_conflicts(
+    tmp_path: Path,
+) -> None:
+    """Parallel tasks in repos without .gitignore must never commit __pycache__/*.pyc and collide on merge."""
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+    integration = mgr.ensure_integration_branch("run-pyc", base_commit)
+
+    b1, wt1 = mgr.create_worktree("run-pyc", "T1", integration)
+    b2, wt2 = mgr.create_worktree("run-pyc", "T2", integration)
+
+    # Both tasks write different source files AND conflicting binary .pyc files
+    (wt1 / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (wt1 / "__pycache__").mkdir()
+    (wt1 / "__pycache__" / "app.cpython-314.pyc").write_bytes(b"\x01\x02\x03T1")
+    (wt1 / ".pytest_cache").mkdir()
+    (wt1 / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+
+    (wt2 / "b.py").write_text("B = 2\n", encoding="utf-8")
+    (wt2 / "__pycache__").mkdir()
+    (wt2 / "__pycache__" / "app.cpython-314.pyc").write_bytes(b"\x09\x08\x07T2")
+
+    assert mgr.commit_all(wt1, "feat: T1") is True
+    assert mgr.commit_all(wt2, "feat: T2") is True
+
+    # Both merges must succeed with zero binary .pyc conflicts!
+    mgr.merge_task_branch("run-pyc", "T1", b1, integration)
+    mgr.merge_task_branch("run-pyc", "T2", b2, integration)
+    mgr.remove_worktree(wt1, branch_name=b1, delete_branch=True)
+    mgr.remove_worktree(wt2, branch_name=b2, delete_branch=True)
+
+

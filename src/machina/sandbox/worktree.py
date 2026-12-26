@@ -320,7 +320,7 @@ class WorktreeManager:
             if line:
                 files.add(line)
 
-        return sorted(files)
+        return sorted(f for f in files if not _is_transient_cache_path(f))
 
     def check_scope_warnings(
         self,
@@ -348,12 +348,21 @@ class WorktreeManager:
         self._git(["update-ref", f"refs/heads/{branch_name}", sha])
 
     def commit_all(self, worktree_path: Path, message: str) -> bool:
-        """Stage and commit all working tree changes in a worktree (excluding `.machina/`)."""
+        """Stage and commit working tree changes in a worktree (excluding `.machina/` and transient caches)."""
         status = self._git(["status", "--porcelain"], cwd=worktree_path).stdout.strip()
         if not status:
             return False
         self._git(["add", "-A"], cwd=worktree_path)
-        self._git(["reset", "-q", "HEAD", "--", ".machina"], cwd=worktree_path, check=False)
+        staged_names = self._git(
+            ["diff", "--cached", "--name-only"], cwd=worktree_path, check=False
+        ).stdout.splitlines()
+        excluded = [
+            p.strip()
+            for p in staged_names
+            if p.strip() and _is_transient_cache_path(p.strip())
+        ]
+        if excluded:
+            self._git(["reset", "-q", "HEAD", "--", *excluded], cwd=worktree_path, check=False)
         staged = self._git(["diff", "--cached", "--quiet"], cwd=worktree_path, check=False)
         if staged.returncode == 0:
             return False
@@ -415,6 +424,34 @@ class WorktreeManager:
             return self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
         finally:
             self.remove_worktree(merge_wt)
+
+
+_TRANSIENT_CACHE_DIRS = frozenset(
+    {
+        ".machina",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".tox",
+        ".nox",
+    }
+)
+_TRANSIENT_CACHE_SUFFIXES = (".pyc", ".pyo", ".pyd")
+_TRANSIENT_CACHE_FILES = frozenset({".coverage"})
+
+
+def _is_transient_cache_path(raw: str) -> bool:
+    """Return True for build/test cache artifacts that must never be committed by Machina."""
+    clean = _strip_leading_rel_prefix(raw)
+    if not clean:
+        return False
+    parts = clean.split("/")
+    for part in parts:
+        if part in _TRANSIENT_CACHE_DIRS or part.endswith(".egg-info"):
+            return True
+    name = parts[-1]
+    return bool(name in _TRANSIENT_CACHE_FILES or name.endswith(_TRANSIENT_CACHE_SUFFIXES))
 
 
 def _strip_leading_rel_prefix(raw: str) -> str:

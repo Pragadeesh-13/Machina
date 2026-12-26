@@ -540,6 +540,20 @@ def build_sprint_graph(
                 else:
                     approved = low not in ("reject", "abort", "false", "no")
             if not approved and (action == "revise" or feedback):
+                if feedback:
+                    metrics = dict(run.baseline_metrics or {})
+                    turns = list(metrics.get("turns") or [])
+                    last_turn = turns[-1] if turns and isinstance(turns[-1], dict) else None
+                    already_recorded = (
+                        last_turn is not None
+                        and last_turn.get("role") == "user"
+                        and str(last_turn.get("text") or "") == feedback
+                    )
+                    if not already_recorded:
+                        turns.append({"role": "divider", "text": "Plan Revision"})
+                        turns.append({"role": "user", "text": feedback})
+                        metrics["turns"] = turns[-120:]
+                        await store.update_run_metrics(run_id, metrics)
                 base_intent = str(state.get("intent") or "").strip()
                 revised_intent = (
                     f"{base_intent}\n\nRequested plan changes:\n{feedback}"

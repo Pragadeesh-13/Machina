@@ -4562,6 +4562,149 @@ async def test_tui_plan_revision_interrupt_persists_divider_and_user_turn(
         assert "Split auth task into two" in launched[0]["resume_value"]["feedback"]
 
 
+@pytest.mark.asyncio
+async def test_tui_permanent_stop_confirm_lock_resizer_arrow_and_live_steering(
+    tmp_path: Path,
+) -> None:
+    """Verify permanent Stop button, instant Confirm lock/hide, resizer ↔ arrow, and live mid-plan steering."""
+    import asyncio
+    from types import SimpleNamespace
+    from typing import Any
+
+    from textual import events
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-ux-5",
+        title="UX Upgrade",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="machina/run-ux-5",
+        status=RunStatus.PLANNING,
+        baseline_metrics={
+            "iteration": 1,
+            "plan_thread_id": "t3-plan-live",
+            "turns": [{"role": "user", "text": "Initial plan request"}],
+        },
+    )
+    await store.create_run(run)
+
+    steered_calls: list[dict[str, Any]] = []
+
+    class _FakeRuntime:
+        async def dispatch(self, **kwargs: Any) -> Any:
+            steered_calls.append(kwargs)
+            return SimpleNamespace(thread_id=kwargs.get("existing_thread_id") or "t3-plan-live")
+
+    app = MachinaTUI(repo_path=tmp_path, store=store, t3_runtime=_FakeRuntime())  # type: ignore[arg-type]
+
+    confirm_calls = 0
+    confirm_gate = asyncio.Event()
+
+    async def _slow_confirm(_active: RunRecord) -> None:
+        nonlocal confirm_calls
+        confirm_calls += 1
+        await confirm_gate.wait()
+
+    app._confirm_plan_via_langgraph = _slow_confirm  # type: ignore[method-assign]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        # 1. During PLANNING: Stop button is visible, #prompt-send stays ▶ (not -stop)
+        assert app.query_one("#act-stop-run", Static).display is True
+        assert app.query_one("#prompt-send", Static).has_class("-stop") is False
+
+        # Live mid-planning steer sends to warm plan_thread_id without bumping Round 2
+        prompt = app.query_one("#prompt-input")
+        prompt.value = "Also add dark mode toggle"
+        await prompt.action_submit()
+        await pilot.pause()
+        assert len(steered_calls) == 1
+        assert steered_calls[0]["existing_thread_id"] == "t3-plan-live"
+        assert "LIVE STEERING UPDATE" in steered_calls[0]["prompt_text"]
+        saved_after_steer = await store.get_run(run.id)
+        assert saved_after_steer is not None
+        assert (saved_after_steer.baseline_metrics or {}).get("iteration") == 1
+        assert any(
+            t.get("text") == "Plan Steer"
+            for t in ((saved_after_steer.baseline_metrics or {}).get("turns") or [])
+        )
+
+        # 2. During AWAITING_APPROVAL: Confirm, Reject, AND Stop are all visible
+        await store.update_run_status(run.id, RunStatus.AWAITING_APPROVAL)
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert app.query_one("#act-approve", Static).display is True
+        assert app.query_one("#act-reject", Static).display is True
+        assert app.query_one("#act-stop-run", Static).display is True
+
+        # Clicking Confirm hides both buttons immediately and blocks double-clicks
+        t_first = asyncio.create_task(app._run_contextual_action("act-approve"))
+        await asyncio.sleep(0)
+        assert app.query_one("#act-approve", Static).display is False
+        assert app.query_one("#act-reject", Static).display is False
+        await app._run_contextual_action("act-approve")  # duplicate click ignored
+        confirm_gate.set()
+        await t_first
+        assert confirm_calls == 1
+
+        # 3. During RUNNING: Stop button stays visible, #prompt-send stays ▶
+        await store.update_run_status(run.id, RunStatus.RUNNING)
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert app.query_one("#act-stop-run", Static).display is True
+        assert app.query_one("#prompt-send", Static).has_class("-stop") is False
+
+        # 4. When COMPLETED: Stop button hides
+        await store.update_run_status(run.id, RunStatus.COMPLETED)
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert app.query_one("#act-stop-run", Static).display is False
+
+        # 5. Sidebar resizer hover shows ↔ and clears on leave
+        resizer = app.query_one("#sidebar-resizer", Static)
+        reg = resizer.region
+        move_over = events.MouseMove(
+            widget=app,
+            x=reg.x,
+            y=reg.y,
+            delta_x=0,
+            delta_y=0,
+            button=0,
+            shift=False,
+            meta=False,
+            ctrl=False,
+            screen_x=reg.x,
+            screen_y=reg.y,
+        )
+        app.on_mouse_move(move_over)
+        assert resizer.has_class("-hover") is True
+        assert "↔" in str(resizer.render())
+        move_out = events.MouseMove(
+            widget=app,
+            x=0,
+            y=0,
+            delta_x=0,
+            delta_y=0,
+            button=0,
+            shift=False,
+            meta=False,
+            ctrl=False,
+            screen_x=0,
+            screen_y=0,
+        )
+        app.on_mouse_move(move_out)
+        assert resizer.has_class("-hover") is False
+        assert "↔" not in str(resizer.render())
+
+
+
 
 
 

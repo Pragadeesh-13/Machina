@@ -99,6 +99,51 @@ def build_plan_prompt(
     )
 
 
+def build_plan_revision_prompt(
+    *,
+    run_id: str,
+    repo_path: str,
+    profile: str,
+    feedback: str,
+) -> str:
+    """Surgical delta prompt sent to the warm Planner thread on plan revision."""
+    return (
+        f"PLAN REVISION for run `{run_id}` (`{profile}`) in `{repo_path}`.\n\n"
+        f"User requested plan change:\n{feedback}\n\n"
+        "SURGICAL DELTA RULES:\n"
+        "1. Analyze whether this requested change affects existing user stories, acceptance "
+        "criteria, interface contract, or tasks.\n"
+        "2. **Preserve all unaffected stories, ACs, contract sections, and tasks intact** — "
+        "do NOT rewrite, drop, or redo unaffected stories from scratch.\n"
+        "3. Only update impacted items or append new stories/ACs/tasks as needed to satisfy "
+        "the user's change cleanly.\n"
+        "4. Stream brief progress via `machina_fast_status(run_id=..., worker=..., message=...)` "
+        "and call `machina_submit_plan(...)` with the complete updated plan (including both "
+        "preserved and modified/added stories, ACs, contract, tasks, DoR, and DoD) — omitting "
+        "`holdouts`.\n"
+        "After `machina_submit_plan` succeeds, reply with a one-sentence summary of what changed "
+        "and stop."
+    )
+
+
+def build_plan_steer_prompt(
+    *,
+    run_id: str,
+    feedback: str,
+) -> str:
+    """Live mid-planning steering prompt sent to the active Planner thread while PLANNING."""
+    return (
+        f"LIVE STEERING UPDATE for in-progress plan `{run_id}`:\n\n"
+        f"{feedback}\n\n"
+        "Incorporate this update into the plan you are currently drafting:\n"
+        "- Analyze whether it affects stories/ACs/tasks you already drafted.\n"
+        "- Keep unaffected stories intact; only modify impacted ones or append new "
+        "stories/ACs/tasks as needed.\n"
+        "- Continue and finish by calling `machina_submit_plan(...)` once the complete "
+        "updated plan is ready."
+    )
+
+
 def build_tester_prompt(
     *,
     run_id: str,

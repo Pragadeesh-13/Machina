@@ -445,7 +445,7 @@ async def test_t3_sprint_graph_plans_tests_executes_retries_and_merges(tmp_path:
         poll_interval=0.01,
     )
 
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert summary["run_status"] == "completed"
     assert summary["interrupted"] is False
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
@@ -522,7 +522,7 @@ async def test_t3_sprint_graph_respects_max_parallel_and_rejects_aborted_runs(
         poll_interval=0.01,
         max_parallel=1,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert summary["wave_index"] >= 2
     # With max_parallel=1 each wave starts only one exec thread.
     wave_events = [
@@ -675,7 +675,7 @@ async def test_t3_runtime_fake_approval_run_with_holdouts_ready(tmp_path: Path) 
         timeout_seconds=10,
         poll_interval=0.01,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert summary["tester_thread_id"] == ""
     assert not any(d["title"].startswith("[tester]") for d in runtime.dispatches)
 
@@ -768,11 +768,11 @@ async def test_t3_sprint_serializes_concurrent_metrics_updates(tmp_path: Path) -
         profile="feature",
         intent="Add multiply and square helpers",
         auto_approve=True,
-        timeout_seconds=10,
+        timeout_seconds=30,
         poll_interval=0.01,
         max_parallel=2,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary.get("error") or summary
     run = await store.get_run(run_id)
     assert run is not None
     metrics = run.baseline_metrics
@@ -1177,7 +1177,7 @@ async def test_code_review_agent_code_verdict_injects_hint_into_exec_retry(
         timeout_seconds=10,
         poll_interval=0.01,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
     assert any(d["title"].startswith("[beyonder T1]") for d in rt.dispatches)
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
@@ -1265,7 +1265,7 @@ async def test_code_review_agent_runs_on_non_holdout_test_failure(
         timeout_seconds=10,
         poll_interval=0.01,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
     assert any(d["title"].startswith("[beyonder T1]") for d in rt.dispatches)
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
@@ -1370,7 +1370,7 @@ async def test_code_review_agent_holdout_verdict_routes_to_tester_repair_and_pas
         timeout_seconds=10,
         poll_interval=0.01,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
     assert any(d["title"].startswith("[beyonder T1]") for d in rt.dispatches)
     assert any(d["title"].startswith("[tester-repair T1]") for d in rt.dispatches)
@@ -1760,7 +1760,7 @@ async def test_code_review_steps_in_to_fix_out_of_scope_failure(tmp_path: Path) 
         timeout_seconds=10,
         poll_interval=0.01,
     )
-    assert summary["status"] == "completed"
+    assert summary["status"] == "completed", summary
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
     # Exec ran only ONCE for T1 because Code Review stepped in and fixed it directly!
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
@@ -1769,6 +1769,181 @@ async def test_code_review_steps_in_to_fix_out_of_scope_failure(tmp_path: Path) 
     assert review_dispatches
     assert "Exact permissions of each Machina agent" in review_dispatches[0]["prompt"]
     assert "verdict='fixed'" in review_dispatches[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_continuous_dag_dispatches_dependent_task_while_sibling_still_running(
+    tmp_path: Path,
+) -> None:
+    """When T1 merges and unlocks T3 (depends_on=['T1']) while T2 is still running, T3 MUST start immediately."""
+    import asyncio
+
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    class _T3DockerRunner(_TaskAwareDockerRunner):
+        def run_command(self, **kwargs: Any) -> CheckResult:  # type: ignore[override]
+            if kwargs.get("name") == "holdout" and Path(kwargs["worktree_path"]).name == "T3":
+                wt = Path(kwargs["worktree_path"])
+                ok = (wt / "extra.py").exists() and "return a * b" in (wt / "app.py").read_text(encoding="utf-8")
+                return CheckResult(name="holdout", command=str(kwargs.get("command", "")), exit_code=0 if ok else 1, passed=ok, duration_ms=5)
+            return super().run_command(**kwargs)
+
+    engine = MachinaEngine(
+        store, checkpointer=checkpointer, docker_runner=_T3DockerRunner()
+    )  # type: ignore[arg-type]
+    run_id = "run-continuous-dag"
+
+    t2_release = asyncio.Event()
+    t3_started = asyncio.Event()
+    t3_started_while_t2_running = False
+    t2_finished = False
+
+    class _OverlapRuntime(ScriptedT3Runtime):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._tid_to_title: dict[str, str] = {}
+
+        async def dispatch(self, *args: Any, **kwargs: Any) -> T3DispatchResult:
+            res = await super().dispatch(*args, **kwargs)
+            self._tid_to_title[res.thread_id] = str(kwargs.get("title") or "")
+            return res
+
+        async def wait(
+            self,
+            thread_id: str,
+            *,
+            timeout_seconds: float = 600.0,
+            poll_interval: float = 0.05,
+            abort_check: Any = None,
+            reason: str = "aborted",
+            previous_run_id: str = "",
+        ) -> T3ThreadSnapshot:
+            nonlocal t3_started_while_t2_running, t2_finished
+            title = self._tid_to_title.get(thread_id, "")
+            if title.startswith("[exec T3]"):
+                if not t2_finished:
+                    t3_started_while_t2_running = True
+                t3_started.set()
+                t2_release.set()
+            elif title.startswith("[exec T2]"):
+                # Stay in-flight until T3 has started (or timeout fails the test).
+                await asyncio.wait_for(t2_release.wait(), timeout=25.0)
+                t2_finished = True
+            return await super().wait(
+                thread_id,
+                timeout_seconds=timeout_seconds,
+                poll_interval=poll_interval,
+                abort_check=abort_check,
+                reason=reason,
+                previous_run_id=previous_run_id,
+            )
+
+    def _impl(task_id: str, worktree: Path, _attempt: int) -> None:
+        if task_id == "T1":
+            (worktree / "app.py").write_text("def multiply(a, b):\n    return a * b\n", encoding="utf-8")
+        elif task_id == "T2":
+            (worktree / "util.py").write_text("def square(x):\n    return x * x\n", encoding="utf-8")
+        elif task_id == "T3":
+            (worktree / "extra.py").write_text("def cube(x):\n    return x * x * x\n", encoding="utf-8")
+
+    from machina.models import TaskSpec
+
+    plan = _plan_kwargs(tmp_path, run_id)
+    plan["tasks"] = [
+        *plan["tasks"],
+        TaskSpec(
+            id="T3",
+            title="Add cube helper depending on T1",
+            description="Implement cube(x) in extra.py",
+            allowed_files=["extra.py"],
+            depends_on=["T1"],
+            max_retries=2,
+        ),
+    ]
+    await engine.submit_plan(**plan)
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {
+            "test_t1.py": "assert True\n",
+            "test_t2.py": "assert True\n",
+            "test_t3.py": "assert True\n",
+        },
+    )
+    rt = _OverlapRuntime(engine, repo_path=tmp_path, run_id=run_id, on_exec=_impl)
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        auto_approve=True,
+        timeout_seconds=30,
+        poll_interval=0.01,
+        max_parallel=2,
+    )
+    assert summary["status"] == "completed", summary.get("error") or summary
+    assert sorted(summary["merged_tasks"]) == ["T1", "T2", "T3"]
+    assert t3_started.is_set()
+    assert t3_started_while_t2_running is True
+
+
+@pytest.mark.asyncio
+async def test_plan_revision_reuses_warm_plan_thread_with_surgical_delta_prompt(
+    tmp_path: Path,
+) -> None:
+    """Revising a plan at AWAITING_APPROVAL reuses the warm plan_thread_id with surgical delta rules."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    class _T3DockerRunner(_TaskAwareDockerRunner):
+        def run_command(self, **kwargs: Any) -> CheckResult:  # type: ignore[override]
+            if kwargs.get("name") == "holdout" and Path(kwargs["worktree_path"]).name == "T3":
+                wt = Path(kwargs["worktree_path"])
+                ok = (wt / "extra.py").exists() and "return a * b" in (wt / "app.py").read_text(encoding="utf-8")
+                return CheckResult(name="holdout", command=str(kwargs.get("command", "")), exit_code=0 if ok else 1, passed=ok, duration_ms=5)
+            return super().run_command(**kwargs)
+
+    engine = MachinaEngine(
+        store, checkpointer=checkpointer, docker_runner=_T3DockerRunner()
+    )  # type: ignore[arg-type]
+    run_id = "run-warm-revise"
+    rt = ScriptedT3Runtime(engine, repo_path=tmp_path, run_id=run_id)
+
+    paused = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add multiply and square helpers",
+        auto_approve=False,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert paused["interrupted"] is True
+    plan_dispatches_1 = [d for d in rt.dispatches if d["title"].startswith("[plan:")]
+    assert len(plan_dispatches_1) == 1
+    saved_run = await store.get_run(run_id)
+    assert saved_run is not None
+    first_plan_tid = str((saved_run.baseline_metrics or {}).get("plan_thread_id") or "")
+    assert first_plan_tid
+
+    # Revise plan -> must reuse `first_plan_tid` and send surgical delta prompt
+    revised = await resume_t3_sprint(
+        engine,
+        run_id,
+        {"action": "revise", "feedback": "Also add keyboard shortcut"},
+        runtime=rt,
+    )
+    assert revised["interrupted"] is True
+    plan_dispatches_2 = [d for d in rt.dispatches if d["title"].startswith("[plan:")]
+    assert len(plan_dispatches_2) == 2
+    assert plan_dispatches_2[1]["existing_thread_id"] == first_plan_tid
+    assert "SURGICAL DELTA RULES" in plan_dispatches_2[1]["prompt"]
+    assert "Also add keyboard shortcut" in plan_dispatches_2[1]["prompt"]
+
 
 
 

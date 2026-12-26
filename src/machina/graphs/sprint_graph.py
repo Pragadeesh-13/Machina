@@ -25,7 +25,7 @@ from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, Send, interrupt
+from langgraph.types import Command, interrupt
 
 from machina.config import (
     holdouts_dir,
@@ -51,6 +51,7 @@ from machina.t3_runtime import (
 from machina.workers.t3_prompts import (
     build_code_review_prompt,
     build_plan_prompt,
+    build_plan_revision_prompt,
     build_slop_cleanup_prompt,
     build_slop_reviewer_prompt,
     build_task_prompt,
@@ -150,6 +151,7 @@ class SprintGraphState(TypedDict, total=False):
     max_parallel: int
     plan_status: str
     plan_thread_id: str
+    revision_feedback: str
     tester_thread_id: str
     tester_done: bool
     tester_ok: bool
@@ -427,28 +429,40 @@ def build_sprint_graph(
         title_prefix = f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
         run_metrics = dict(run.baseline_metrics or {})
         iteration = max(1, int(run_metrics.get("iteration") or 1))
+        is_revision = str(state.get("plan_status") or "") == "revise"
+        revision_feedback = str(state.get("revision_feedback") or "").strip()
         existing_branch = (
             run.integration_branch
             if run.integration_branch and run.integration_branch not in ("pending", "fast")
             else ""
         )
         existing_plan_tid = (
-            str(run_metrics.get("plan_thread_id") or "").strip() if iteration > 1 else ""
+            str(state.get("plan_thread_id") or run_metrics.get("plan_thread_id") or "").strip()
+            if (iteration > 1 or is_revision)
+            else ""
         )
         prev_plan_run_id = ""
         if existing_plan_tid:
             with contextlib.suppress(Exception):
                 prev_ps = await rt.snapshot(existing_plan_tid)
                 prev_plan_run_id = str(getattr(prev_ps, "latest_run_id", "") or "")
-        prompt = build_plan_prompt(
-            run_id=run_id,
-            repo_path=str(repo_path),
-            profile=run.profile.value,
-            intent=intent,
-            title=run.title,
-            iteration=iteration,
-            existing_branch=existing_branch,
-        )
+        if is_revision and existing_plan_tid and revision_feedback:
+            prompt = build_plan_revision_prompt(
+                run_id=run_id,
+                repo_path=str(repo_path),
+                profile=run.profile.value,
+                feedback=revision_feedback,
+            )
+        else:
+            prompt = build_plan_prompt(
+                run_id=run_id,
+                repo_path=str(repo_path),
+                profile=run.profile.value,
+                intent=intent,
+                title=run.title,
+                iteration=iteration,
+                existing_branch=existing_branch,
+            )
         try:
             dispatch = await rt.dispatch(
                 repo_path=repo_path,
@@ -578,7 +592,11 @@ def build_sprint_graph(
                     "orchestrator_plan_revision_requested",
                     {"feedback": feedback[:500]},
                 )
-                return {"intent": revised_intent, "plan_status": "revise"}
+                return {
+                    "intent": revised_intent,
+                    "plan_status": "revise",
+                    "revision_feedback": feedback,
+                }
             if not approved:
                 await store.update_run_status(run_id, RunStatus.ABORTED)
                 await _event(run_id, "orchestrator_plan_rejected", {})
@@ -1727,6 +1745,12 @@ def build_sprint_graph(
         }
 
     async def schedule_wave_node(state: SprintGraphState) -> SprintGraphState:
+        """Continuous parallel DAG scheduler.
+
+        Dispatches newly-unlocked READY tasks immediately as soon as any active
+        task merges (up to `max_parallel`), eliminating wave-barrier stalls while
+        running `finish_tester` concurrently.
+        """
         run_id = state["run_id"]
         if state.get("status") in ("failed", "aborted", "completed"):
             return {}
@@ -1742,77 +1766,13 @@ def build_sprint_graph(
                 "error": f"Task(s) failed: {', '.join(state.get('failed_task_ids') or [])}",
             }
 
-        tasks = await store.list_tasks(run_id)
-        escalated = sorted(t.id for t in tasks if t.status == TaskStatus.ESCALATED)
-        if escalated:
-            return {"status": "escalated", "error": f"Task(s) escalated: {', '.join(escalated)}"}
-
-        failed = sorted(t.id for t in tasks if t.status == TaskStatus.FAILED)
-        if failed:
-            return {"status": "failed", "error": f"Task(s) failed: {', '.join(failed)}"}
-
-        if is_dag_complete(tasks):
-            return {"status": "completed"}
-
+        limit = max(1, int(state.get("max_parallel") or 3))
+        wave_index = int(state.get("wave_index") or 0)
         retry_ids = {
             str(tid) for tid in (state.get("retry_task_ids") or []) if str(tid).strip()
         }
-        candidates: list[str] = []
-        for task in sorted(tasks, key=lambda t: t.id):
-            if task.status == TaskStatus.READY or (
-                task.status == TaskStatus.IN_PROGRESS and task.id in retry_ids
-            ):
-                candidates.append(task.id)
-
-        if not candidates:
-            pending_or_active = [
-                t.id
-                for t in tasks
-                if t.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS, TaskStatus.VERIFIED)
-            ]
-            return {
-                "status": "failed",
-                "error": (
-                    "No dispatchable tasks remained; run is stalled with "
-                    f"statuses={[(t.id, t.status.value) for t in tasks]} "
-                    f"pending_or_active={pending_or_active}"
-                ),
-            }
-
-        limit = max(1, int(state.get("max_parallel") or 3))
-        dispatched = candidates[:limit]
-
-        await _event(
-            run_id,
-            "orchestrator_wave_scheduled",
-            {
-                "wave": int(state.get("wave_index") or 0) + 1,
-                "task_ids": dispatched,
-                "queued_ready_task_ids": candidates[limit:],
-                "max_parallel_worker_threads": limit,
-            },
-        )
-        return {
-            "pending_task_ids": dispatched,
-            "retry_task_ids": [tid for tid in candidates[limit:] if tid in retry_ids],
-            "wave_index": int(state.get("wave_index") or 0) + 1,
-            "status": "",
-        }
-
-    def route_after_schedule(state: SprintGraphState) -> Any:
-        status = str(state.get("status") or "")
-        if status == "completed":
-            return "finalize_run"
-        if status in ("failed", "aborted"):
-            return "fail_run"
-        if status == "escalated":
-            return "escalation_gate"
-        task_ids = [str(t) for t in (state.get("pending_task_ids") or []) if str(t)]
-        if not task_ids:
-            return "fail_run"
-        sends: list[Send] = []
         base_args: dict[str, Any] = {
-            "run_id": state["run_id"],
+            "run_id": run_id,
             "repo_path": state["repo_path"],
             "provider": state.get("provider", ""),
             "model": state.get("model", ""),
@@ -1821,22 +1781,204 @@ def build_sprint_graph(
             "timeout_seconds": state.get("timeout_seconds", 600.0),
             "poll_interval": state.get("poll_interval", 0.5),
         }
-        for task_id in task_ids:
-            sends.append(Send("run_task", {**base_args, "task_id": task_id}))
-        if state.get("tester_thread_id") and not bool(state.get("tester_done")):
-            sends.append(
-                Send(
-                    "finish_tester",
-                    {
-                        "run_id": state["run_id"],
-                        "repo_path": state["repo_path"],
-                        "tester_thread_id": state.get("tester_thread_id", ""),
-                        "timeout_seconds": state.get("timeout_seconds", 600.0),
-                        "poll_interval": state.get("poll_interval", 0.5),
-                    },
-                )
-            )
-        return sends
+
+        active_tasks: dict[asyncio.Task[SprintGraphState], str] = {}
+        in_flight_ids: set[str] = set()
+        tester_done = bool(state.get("tester_done"))
+        tester_ok = bool(state.get("tester_ok"))
+        tester_task: asyncio.Task[SprintGraphState] | None = None
+        if state.get("tester_thread_id") and not tester_done:
+            tester_task = asyncio.create_task(finish_tester_node(state))
+
+        all_results: list[dict[str, Any]] = []
+        all_merged: list[str] = []
+        all_escalated: list[str] = []
+        all_failed: list[str] = []
+
+        async def _drain_tester() -> None:
+            nonlocal tester_task, tester_done, tester_ok
+            if tester_task is None:
+                return
+            try:
+                t_res = await tester_task
+                tester_done = bool(t_res.get("tester_done", True))
+                tester_ok = bool(t_res.get("tester_ok", False))
+            except Exception:  # noqa: BLE001
+                tester_done = True
+                tester_ok = False
+            finally:
+                tester_task = None
+
+        try:
+            while True:
+                if await _is_aborted(run_id):
+                    for t in list(active_tasks):
+                        t.cancel()
+                    if tester_task is not None and not tester_task.done():
+                        tester_task.cancel()
+                    with contextlib.suppress(Exception):
+                        await asyncio.gather(*active_tasks, return_exceptions=True)
+                    with contextlib.suppress(Exception):
+                        if tester_task is not None:
+                            await tester_task
+                    return {
+                        "status": "aborted",
+                        "wave_index": wave_index,
+                        "task_results": all_results,
+                        "merged_task_ids": all_merged,
+                        "escalated_task_ids": all_escalated,
+                        "failed_task_ids": all_failed,
+                        "tester_done": tester_done,
+                        "tester_ok": tester_ok,
+                    }
+
+                tasks = await store.list_tasks(run_id)
+                if not active_tasks:
+                    escalated_now = sorted(
+                        t.id for t in tasks if t.status == TaskStatus.ESCALATED
+                    )
+                    if escalated_now:
+                        await _drain_tester()
+                        return {
+                            "status": "escalated",
+                            "error": f"Task(s) escalated: {', '.join(escalated_now)}",
+                            "wave_index": wave_index,
+                            "task_results": all_results,
+                            "merged_task_ids": all_merged,
+                            "escalated_task_ids": all_escalated,
+                            "failed_task_ids": all_failed,
+                            "tester_done": tester_done,
+                            "tester_ok": tester_ok,
+                        }
+                    failed_now = sorted(
+                        t.id for t in tasks if t.status == TaskStatus.FAILED
+                    )
+                    if failed_now or all_failed:
+                        await _drain_tester()
+                        f_list = sorted(set(failed_now) | set(all_failed))
+                        return {
+                            "status": "failed",
+                            "error": f"Task(s) failed: {', '.join(f_list)}",
+                            "wave_index": wave_index,
+                            "task_results": all_results,
+                            "merged_task_ids": all_merged,
+                            "escalated_task_ids": all_escalated,
+                            "failed_task_ids": all_failed,
+                            "tester_done": tester_done,
+                            "tester_ok": tester_ok,
+                        }
+                    if is_dag_complete(tasks):
+                        await _drain_tester()
+                        return {
+                            "status": "completed",
+                            "wave_index": wave_index,
+                            "task_results": all_results,
+                            "merged_task_ids": all_merged,
+                            "escalated_task_ids": all_escalated,
+                            "failed_task_ids": all_failed,
+                            "tester_done": tester_done,
+                            "tester_ok": tester_ok,
+                        }
+
+                # Dispatch any newly-unlocked READY tasks immediately up to `limit`
+                if not all_failed and not all_escalated:
+                    candidates: list[str] = []
+                    for task in sorted(tasks, key=lambda t: t.id):
+                        if task.id in in_flight_ids:
+                            continue
+                        if task.status == TaskStatus.READY or (
+                            task.status == TaskStatus.IN_PROGRESS and task.id in retry_ids
+                        ):
+                            candidates.append(task.id)
+                    available_slots = max(0, limit - len(active_tasks))
+                    if candidates and available_slots > 0:
+                        dispatched = candidates[:available_slots]
+                        wave_index += 1
+                        await _event(
+                            run_id,
+                            "orchestrator_wave_scheduled",
+                            {
+                                "wave": wave_index,
+                                "task_ids": dispatched,
+                                "queued_ready_task_ids": candidates[available_slots:],
+                                "max_parallel_worker_threads": limit,
+                            },
+                        )
+                        for tid in dispatched:
+                            retry_ids.discard(tid)
+                            in_flight_ids.add(tid)
+                            coro = run_task_node({**base_args, "task_id": tid})
+                            active_tasks[asyncio.create_task(coro)] = tid
+
+                if not active_tasks:
+                    await _drain_tester()
+                    pending_or_active = [
+                        t.id
+                        for t in tasks
+                        if t.status
+                        in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS, TaskStatus.VERIFIED)
+                    ]
+                    return {
+                        "status": "failed",
+                        "error": (
+                            "No dispatchable tasks remained; run is stalled with "
+                            f"statuses={[(t.id, t.status.value) for t in tasks]} "
+                            f"pending_or_active={pending_or_active}"
+                        ),
+                        "wave_index": wave_index,
+                        "task_results": all_results,
+                        "merged_task_ids": all_merged,
+                        "escalated_task_ids": all_escalated,
+                        "failed_task_ids": all_failed,
+                        "tester_done": tester_done,
+                        "tester_ok": tester_ok,
+                    }
+
+                wait_set: set[asyncio.Task[Any]] = set(active_tasks.keys())
+                if tester_task is not None and not tester_task.done():
+                    wait_set.add(tester_task)
+                done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+
+                for finished in done:
+                    if finished is tester_task:
+                        try:
+                            t_res = finished.result()
+                            tester_done = bool(t_res.get("tester_done", True))
+                            tester_ok = bool(t_res.get("tester_ok", False))
+                        except Exception:  # noqa: BLE001
+                            tester_done = True
+                            tester_ok = False
+                        tester_task = None
+                        continue
+
+                    tid = active_tasks.pop(finished, "")
+                    in_flight_ids.discard(tid)
+                    try:
+                        res = finished.result()
+                    except Exception as exc:  # noqa: BLE001
+                        all_failed.append(tid)
+                        all_results.append(
+                            {"task_id": tid, "status": "failed", "error": str(exc)}
+                        )
+                        continue
+                    all_results.extend(res.get("task_results") or [])
+                    all_merged.extend(res.get("merged_task_ids") or [])
+                    all_escalated.extend(res.get("escalated_task_ids") or [])
+                    all_failed.extend(res.get("failed_task_ids") or [])
+        finally:
+            for t in list(active_tasks):
+                if not t.done():
+                    t.cancel()
+            if tester_task is not None and not tester_task.done():
+                tester_task.cancel()
+
+    def route_after_schedule(state: SprintGraphState) -> str:
+        status = str(state.get("status") or "")
+        if status == "completed":
+            return "finalize_run"
+        if status == "escalated":
+            return "escalation_gate"
+        return "fail_run"
 
     async def escalation_gate_node(state: SprintGraphState) -> SprintGraphState:
         run_id = state["run_id"]
@@ -2584,8 +2726,6 @@ def build_sprint_graph(
     builder.add_node("approve_plan", approve_plan_node)
     builder.add_node("start_sprint", start_sprint_node)
     builder.add_node("schedule_wave", schedule_wave_node)
-    builder.add_node("run_task", run_task_node)
-    builder.add_node("finish_tester", finish_tester_node)
     builder.add_node("escalation_gate", escalation_gate_node)
     builder.add_node("finalize_run", finalize_run_node)
     builder.add_node("fail_run", fail_run_node)
@@ -2613,15 +2753,11 @@ def build_sprint_graph(
         "schedule_wave",
         route_after_schedule,
         {
-            "run_task": "run_task",
-            "finish_tester": "finish_tester",
             "finalize_run": "finalize_run",
             "fail_run": "fail_run",
             "escalation_gate": "escalation_gate",
         },
     )
-    builder.add_edge("run_task", "schedule_wave")
-    builder.add_edge("finish_tester", "schedule_wave")
     builder.add_conditional_edges(
         "escalation_gate",
         route_after_escalation,

@@ -272,3 +272,48 @@ def test_render_report_embeds_video_walkthrough_urls() -> None:
     assert "fix-login-crash-before.mp4" in md
     assert "### After (Fix Verified)" in md
     assert "fix-login-crash-after.mp4" in md
+
+
+def test_pr_video_prompt_includes_multi_story_checklist_and_zero_dead_air(tmp_path: Path) -> None:
+    """PR video prompt embeds all stories from stories.yaml and mandates zero startup dead air."""
+    from machina.demos import _build_pr_video_thread_prompt
+
+    run_id = "run-multi-story"
+    plan_dir = tmp_path / ".machina" / "runs" / run_id
+    plan_dir.mkdir(parents=True)
+    (plan_dir / "stories.yaml").write_text(
+        "stories:\n"
+        "  - id: US-1\n"
+        "    title: Sidebar Git Sync control\n"
+        "    acceptance_criteria:\n"
+        "      - id: AC-1\n"
+        "        then: Clicking sync pulls commits and shows a toast\n"
+        "  - id: US-2\n"
+        "    title: Composer spacing polish\n"
+        "  - id: US-3\n"
+        "    title: Persisted plan revision turns in Conversation\n",
+        encoding="utf-8",
+    )
+    run = RunRecord(
+        id=run_id,
+        title="Multi-feature run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc",
+        integration_branch="machina/multi",
+    )
+    prompt = _build_pr_video_thread_prompt(
+        run=run,
+        stage="after",
+        heading="Feature Demo",
+        worktree_path=tmp_path,
+        repo_path=tmp_path,
+        out_path=tmp_path / "after.mp4",
+    )
+    assert "MANDATORY FEATURE CHECKLIST" in prompt
+    assert "[US-1] Sidebar Git Sync control" in prompt
+    assert "[US-2] Composer spacing polish" in prompt
+    assert "[US-3] Persisted plan revision turns in Conversation" in prompt
+    assert "ZERO STARTUP DEAD AIR" in prompt
+    assert "`Hide`" in prompt and "`Show`" in prompt
+

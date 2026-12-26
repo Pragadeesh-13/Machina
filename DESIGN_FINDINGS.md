@@ -59,4 +59,15 @@ Living log of key architectural, reliability, performance, and UX design finding
   2. **Beyonder 2-pass Code Quality / Slop Review + Docker DoD** runs next on the complete `integration_branch` diff (including any visual bugfixes), with Beyonder re-reviewing after Pass 1 (`LGTM` or Pass 2).
   3. **Write Report & Open/Update PR** runs last, only after both Visual Verification and Beyonder's quality review pass.
 
+## 9. Continuous Parallel DAG Pool (No Wave Barriers)
+- **Finding:** LangGraph's `Send("run_task", ...)` wave fan-out waits for *every* branch in a wave before re-entering `schedule_wave_node`. When `T1` merged in 2m39s and unlocked `T3` (`depends_on=["T1"]`), `T3` sat idle for ~2 full minutes until sibling `T2` finished at 4m32s.
+- **Invariant:** `schedule_wave_node` uses a continuous `asyncio.wait(..., return_when=asyncio.FIRST_COMPLETED)` worker pool capped by `max_parallel` alongside `finish_tester`. Any newly-unlocked `READY` task dispatches immediately the millisecond its dependency merges.
+
+## 10. Live Mid-Planning Steering, Warm Delta Revisions & Multi-Story Demo Checklist
+- **Finding 1 (Planning UX):** Revising a plan previously spun up a fresh planner thread from scratch, and typing while `PLANNING` or `AWAITING_APPROVAL` without clicking `Reject` bumped the run to Round 2. Confirm could also be double-clicked before the action bar refreshed, and `■ Stop` disappeared during `AWAITING_APPROVAL`.
+- **Invariant 1:** Typing during `PLANNING` steers the live `plan_thread_id` directly (`LIVE STEERING UPDATE`, no Round 2 bump); typing during `AWAITING_APPROVAL` sends a surgical delta (`SURGICAL DELTA RULES`) to the warm `plan_thread_id`; `Confirm`/`Reject` lock & hide immediately on first click; `#act-stop-run` (`■ Stop`) stays permanently in `#action-bar` across all ongoing states while `#prompt-send` stays `▶ `.
+- **Finding 2 (PR Video Coverage):** Multi-feature runs only demoed 1 of 3 stories and wasted 7 seconds on shell launch dead air.
+- **Invariant 2:** `_build_pr_video_thread_prompt` embeds the full numbered `stories.yaml` checklist (`MANDATORY FEATURE CHECKLIST`), requires VHS `Hide`/`Show` (zero startup dead air), and requires Exec's visual self-review to confirm every story is visibly demonstrated.
+
+
 

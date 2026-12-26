@@ -303,6 +303,48 @@ def _record_via_playwright(
                 server_proc.kill()
 
 
+def _extract_story_checklist(plan_dir: Path) -> str:
+    """Read `stories.yaml` from `plan_dir` and return a concise checklist of stories & ACs."""
+    stories_file = plan_dir / "stories.yaml"
+    if not stories_file.exists():
+        return ""
+    try:
+        import yaml
+
+        raw = yaml.safe_load(stories_file.read_text(encoding="utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return ""
+    items = raw.get("stories") if isinstance(raw, dict) else raw
+    if not isinstance(items, list) or not items:
+        return ""
+    lines: list[str] = []
+    for idx, st in enumerate(items, start=1):
+        if not isinstance(st, dict):
+            continue
+        sid = str(st.get("id") or f"US-{idx}").strip()
+        title = str(st.get("title") or st.get("story_text") or "").strip()
+        if not title:
+            continue
+        lines.append(f"  {idx}. [{sid}] {title}")
+        acs = st.get("acceptance_criteria") or []
+        if isinstance(acs, list):
+            for ac in acs[:3]:
+                if isinstance(ac, dict):
+                    ac_id = str(ac.get("id") or "").strip()
+                    then_txt = str(ac.get("then") or "").strip()
+                    if then_txt:
+                        prefix = f"{ac_id}: " if ac_id else ""
+                        lines.append(f"     - {prefix}{then_txt[:140]}")
+    if not lines:
+        return ""
+    return (
+        "MANDATORY FEATURE CHECKLIST — your video MUST visibly demonstrate EVERY item below "
+        "(do NOT stop after showing just 1 feature):\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
 def _build_pr_video_thread_prompt(
     *,
     run: RunRecord,
@@ -315,10 +357,11 @@ def _build_pr_video_thread_prompt(
     plan_dir = repo_path / ".machina" / "runs" / run.id
     branch_name = run.integration_branch if stage == "after" else run.base_commit
     can_fix = stage == "after"
+    story_checklist = _extract_story_checklist(plan_dir)
     fix_instructions = (
         "4. **FIX ANY ISSUES YOU SEE & RE-RECORD:** If while running the feature OR while "
         "visually inspecting the recorded video you spot ANY bug, crash, layout glitch, "
-        "missing icon/button, wrong behavior, or broken recording:\n"
+        "missing icon/button, wrong behavior, missing story from the checklist, or broken recording:\n"
         f'   - Immediately report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
         'message="Visual issue found — fixing & re-recording…")`.\n'
         f"   - Fix the root cause directly inside `{worktree_path}` (checked out on `{branch_name}`), "
@@ -349,30 +392,40 @@ def _build_pr_video_thread_prompt(
         f"`tasks.yaml`) to verify the exact behavior added or fixed. "
         f"Make sure the app/CLI you launch actually runs the code from `{worktree_path}` "
         f"(not `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
+        f"{story_checklist}"
         "Follow these mandatory rules:\n"
-        "1. **LAUNCH THE REAL APP / UI:** You must actually launch and USE the implemented "
-        "feature end-to-end and record that real usage:\n"
+        "1. **LAUNCH THE REAL APP / UI & COVER EVERY FEATURE:** You must actually launch and "
+        "USE the implemented feature end-to-end — covering **every implemented story/feature** "
+        "in sequence — and record that real usage:\n"
+        "   - Walk through each story/feature in the checklist above (click buttons, switch "
+        "views/tabs, trigger actions/toasts, inspect updated UI states) — NEVER stop after "
+        "demonstrating only 1 feature when multiple features/fixes were implemented.\n"
         "   - For web apps: start the real server and drive it with Playwright/browser capture.\n"
         "   - For TUI / Textual / CLI apps: launch the REAL interactive TUI/CLI inside VHS "
         "or `textual-serve` + Playwright so the video shows the actual rendered UI and user "
         "interaction.\n"
+        "   - **ZERO STARTUP DEAD AIR:** In VHS tapes, ALWAYS wrap the app launch command in "
+        "`Hide` ... `Sleep` (until the UI is mounted) ... `Show` so the video opens straight "
+        "on the live rendered UI (never waste 5–7 seconds recording a shell prompt or command "
+        "typing). In Playwright, wait until the UI is visible before recording or trim leading "
+        "launch frames.\n"
         "   - **NEVER record raw Python `repr()`, Rich `Segment(...)` / `RichVisual(...)` "
         "dumps, pytest stdout logs, tracebacks, or static/blank screens.** Do NOT record a "
         "generic Machina tour or a fake demo unrelated to the feature.\n"
-        f"2. **WRITE CLEAN MP4:** Keep the clip concise (10–30s) with no initial blank "
-        f"or black frames (trim any leading blank frames), and write the H.264/yuv420p "
+        f"2. **WRITE CLEAN MP4:** Keep the clip concise (10–40s depending on story count) with "
+        f"no initial blank, black, or shell-launch frames, and write the H.264/yuv420p "
         f"MP4 to exactly: `{out_path}`.\n"
-        "3. **MANDATORY VISUAL SELF-REVIEW:** After writing the MP4, extract 2–3 key frames "
-        "(e.g. via `ffmpeg` PNG snapshots at ~20%, 50%, 80%) or read the MP4 directly and "
-        "**inspect what the video actually shows** to confirm:\n"
-        "   - Real rendered UI/output is clearly visible (zero raw `Segment(...)`, `repr()`, "
-        "blank frames, or crashes).\n"
-        "   - The implemented feature actually works visibly as specified in the ACs.\n"
+        "3. **MANDATORY VISUAL SELF-REVIEW:** After writing the MP4, extract key frames "
+        "spanning **each demonstrated story** (e.g. via `ffmpeg` PNG snapshots at ~15%, 40%, "
+        "65%, 90%) or read the MP4 directly and **inspect what the video actually shows** to confirm:\n"
+        "   - The video opens immediately on the live rendered UI (zero shell-launch dead air, "
+        "zero raw `Segment(...)`, `repr()`, blank frames, or crashes).\n"
+        "   - **EVERY story in the checklist** is visibly demonstrated and works as specified in the ACs.\n"
         f"{fix_instructions}"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
         "single PR immediately after your visual verification finishes with zero issues.\n\n"
-        "Reply with the output path, what you visually verified in the frames, and whether "
-        "any visual issue was fixed."
+        "Reply with the output path, a per-story checklist of what you visually verified in "
+        "the frames, and whether any visual issue was fixed."
     )
 
 

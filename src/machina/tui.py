@@ -986,12 +986,15 @@ class MachinaTUI(App[None]):
         height: 1fr;
         background: #1e1633;
         color: #4c1d95;
+        content-align: center middle;
     }
 
     #sidebar-resizer:hover,
+    #sidebar-resizer.-hover,
     #sidebar-resizer.-dragging {
         background: #8b5cf6;
         color: #f4f4f5;
+        text-style: bold;
     }
 
     .tp-label {
@@ -1320,6 +1323,7 @@ class MachinaTUI(App[None]):
         self._t3_review_thread_id: str = ""
         self._demo_video_enabled: bool = False
         self._resizing_sidebar: bool = False
+        self._plan_decision_in_flight: set[str] = set()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -1350,6 +1354,7 @@ class MachinaTUI(App[None]):
                 yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
                 yield Static("Open PR", id="act-open-pr", classes="action-btn -neutral")
                 yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
+                yield Static("■ Stop", id="act-stop-run", classes="action-btn -danger")
             with Vertical(id="handoff-box"):
                 yield Static("", id="handoff-title")
                 yield Static("", id="handoff-prompt", markup=False)
@@ -2937,13 +2942,13 @@ class MachinaTUI(App[None]):
                         RunStatus.PLANNING,
                         RunStatus.DOR_PENDING,
                     ):
-                        prompt.placeholder = "Planning in progress — click ■ to stop…"
+                        prompt.placeholder = "Type to steer the live plan, or click ■ Stop…"
                     elif active.status == RunStatus.AWAITING_APPROVAL:
                         prompt.placeholder = (
                             "Type changes to revise Stories / ACs / DoR, or click Confirm…"
                         )
                     elif active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING):
-                        prompt.placeholder = "Sprint running — click ■ to stop…"
+                        prompt.placeholder = "Sprint running — click ■ Stop above to stop…"
                     else:
                         next_round = (
                             max(1, int((active.baseline_metrics or {}).get("iteration") or 1)) + 1
@@ -2980,6 +2985,7 @@ class MachinaTUI(App[None]):
             if resizer.display and resizer.region.contains(int(event.screen_x), int(event.screen_y)):
                 self._resizing_sidebar = True
                 resizer.set_class(True, "-dragging")
+                resizer.update("↔")
                 self.capture_mouse(resizer)
                 event.stop()
                 return
@@ -3025,7 +3031,10 @@ class MachinaTUI(App[None]):
         if self._resizing_sidebar:
             self._resizing_sidebar = False
             with contextlib.suppress(Exception):
-                self.query_one("#sidebar-resizer", Static).set_class(False, "-dragging")
+                resizer = self.query_one("#sidebar-resizer", Static)
+                resizer.set_class(False, "-dragging")
+                resizer.set_class(False, "-hover")
+                resizer.update("")
                 self.capture_mouse(None)
             event.stop()
             return
@@ -3038,6 +3047,8 @@ class MachinaTUI(App[None]):
         if active is None:
             return False
         if widget_id == "act-approve":
+            if active.id in self._plan_decision_in_flight:
+                return True
             if active.status != RunStatus.AWAITING_APPROVAL:
                 self._show(
                     Text(
@@ -3047,10 +3058,45 @@ class MachinaTUI(App[None]):
                     ttl=3.0,
                 )
                 return True
-            await self._confirm_plan_via_langgraph(active)
+            self._plan_decision_in_flight.add(active.id)
+            with contextlib.suppress(Exception):
+                btn_approve = self.query_one("#act-approve", Static)
+                btn_reject = self.query_one("#act-reject", Static)
+                btn_approve.set_class(True, "-disabled")
+                btn_reject.set_class(True, "-disabled")
+                btn_approve.display = False
+                btn_reject.display = False
+                self.query_one("#action-label", Static).update("Starting sprint:")
+            try:
+                await self._confirm_plan_via_langgraph(active)
+            finally:
+                self._plan_decision_in_flight.discard(active.id)
             return True
         if widget_id == "act-reject":
-            await self._reject_plan_via_langgraph(active)
+            if active.id in self._plan_decision_in_flight:
+                return True
+            has_feedback = False
+            with contextlib.suppress(Exception):
+                prompt = self.query_one("#prompt-input", _PromptInput)
+                expanded = prompt.expand_pasted(prompt.value)
+                has_feedback = bool(expanded.strip())
+            if has_feedback:
+                self._plan_decision_in_flight.add(active.id)
+                with contextlib.suppress(Exception):
+                    btn_approve = self.query_one("#act-approve", Static)
+                    btn_reject = self.query_one("#act-reject", Static)
+                    btn_approve.set_class(True, "-disabled")
+                    btn_reject.set_class(True, "-disabled")
+                    btn_approve.display = False
+                    btn_reject.display = False
+                    self.query_one("#action-label", Static).update("Revising plan:")
+            try:
+                await self._reject_plan_via_langgraph(active)
+            finally:
+                self._plan_decision_in_flight.discard(active.id)
+            return True
+        if widget_id == "act-stop-run":
+            await self._stop_turn_only(active)
             return True
         if widget_id == "act-open-pr":
             await self._open_pr_in_browser(active)
@@ -3098,16 +3144,6 @@ class MachinaTUI(App[None]):
             self._focus_prompt()
             return
         if wid == "prompt-send":
-            active = self._active_run()
-            if (
-                active is not None
-                and not self._new_run_page
-                and not self._is_completed_run(active)
-                and self.query_one("#prompt-send", Static).has_class("-stop")
-            ):
-                await self._stop_turn_only(active)
-                self._focus_prompt()
-                return
             prompt = self.query_one("#prompt-input", _PromptInput)
             await prompt.action_submit()
             self._focus_prompt()
@@ -3857,10 +3893,19 @@ class MachinaTUI(App[None]):
         )
         self._sync_guided_bar()
         self._update_agent_thread_status()
-        self.query_one("#sidebar-content", Static).update(txt)
+        if self.is_mounted:
+            with contextlib.suppress(Exception):
+                self.query_one("#sidebar-content", Static).update(txt)
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if not self._resizing_sidebar:
+            with contextlib.suppress(Exception):
+                resizer = self.query_one("#sidebar-resizer", Static)
+                if resizer.display:
+                    over = resizer.region.contains(int(event.screen_x), int(event.screen_y))
+                    if over != resizer.has_class("-hover"):
+                        resizer.set_class(over, "-hover")
+                        resizer.update("↔" if over else "")
             return
         with contextlib.suppress(Exception):
             sidebar = self.query_one("#sidebar")
@@ -5047,23 +5092,12 @@ class MachinaTUI(App[None]):
             self._show(Text(f"✗ Merge PR failed: {exc}", style="#f38ba8"))
 
     def _sync_prompt_send_btn(self, active: RunRecord | None) -> None:
-        """Show red ■ stop icon only when viewing an actively executing run; otherwise ▶."""
-        is_stop_active = bool(
-            active is not None
-            and not self._new_run_page
-            and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
-            and active.status
-            in (
-                RunStatus.PLANNING,
-                RunStatus.DOR_PENDING,
-                RunStatus.RUNNING,
-                RunStatus.INTEGRATING,
-            )
-        )
+        """Keep `#prompt-send` permanently as ▶ Send (stop lives in dedicated `#act-stop-run`)."""
+        _ = active
         with contextlib.suppress(Exception):
             send_btn = self.query_one("#prompt-send", Static)
-            send_btn.set_class(is_stop_active, "-stop")
-            send_btn.update("■ " if is_stop_active else "▶ ")
+            send_btn.set_class(False, "-stop")
+            send_btn.update("▶ ")
 
     def _update_action_bar(self, active: RunRecord | None) -> None:
         self._sync_prompt_send_btn(active)
@@ -5077,6 +5111,7 @@ class MachinaTUI(App[None]):
         btn_abort = self.query_one("#act-abort", Static)
         btn_mark_done = self.query_one("#act-mark-done", Static)
         btn_merge_pr = self.query_one("#act-merge-pr", Static)
+        btn_stop = self.query_one("#act-stop-run", Static)
 
         def _hide_all() -> None:
             for b in (
@@ -5088,6 +5123,7 @@ class MachinaTUI(App[None]):
                 btn_mark_done,
                 btn_open_pr,
                 btn_merge_pr,
+                btn_stop,
             ):
                 b.display = False
 
@@ -5099,19 +5135,36 @@ class MachinaTUI(App[None]):
             and active.pr_url
         )
 
-        is_plan_state = active is not None and active.status == RunStatus.AWAITING_APPROVAL
+        is_active_ongoing = bool(
+            active is not None
+            and not self._new_run_page
+            and not self._is_aborted_run(active)
+            and active.status
+            in (
+                RunStatus.PLANNING,
+                RunStatus.DOR_PENDING,
+                RunStatus.AWAITING_APPROVAL,
+                RunStatus.RUNNING,
+                RunStatus.INTEGRATING,
+            )
+        )
+        is_plan_state = (
+            active is not None
+            and active.status == RunStatus.AWAITING_APPROVAL
+            and active.id not in self._plan_decision_in_flight
+        )
         is_pr_tab = active is not None and self.active_tab == "pr" and has_pr and not is_plan_state
         if active is None or (
             self.active_tab != "overview"
             and not is_plan_state
             and not is_pr_tab
+            and not is_active_ongoing
         ):
             self._action_context = ("", None)
             _hide_all()
             bar.display = False
             return
 
-        is_ongoing = not self._is_completed_run(active)
         escalated = next(
             (t for t in self.active_tasks if t.status == TaskStatus.ESCALATED),
             None,
@@ -5121,12 +5174,12 @@ class MachinaTUI(App[None]):
         elif is_pr_tab:
             can_merge_flag = "1" if (active.status == RunStatus.COMPLETED and not pr_merged) else "0"
             new_ctx = ("pr", f"{active.id}:{can_merge_flag}")
-        elif is_ongoing and self._is_fast_run(active):
+        elif is_active_ongoing and self._is_fast_run(active):
             new_ctx = ("fast_ongoing", active.id)
         elif escalated is not None:
             new_ctx = ("escalated", escalated.id)
-        elif is_ongoing:
-            new_ctx = ("ongoing", active.id)
+        elif is_active_ongoing:
+            new_ctx = ("ongoing", f"{active.id}:{active.status.value}")
         else:
             new_ctx = ("", None)
 
@@ -5136,24 +5189,39 @@ class MachinaTUI(App[None]):
         kind, ref_id = new_ctx
         _hide_all()
         btn_approve.set_class(False, "-disabled")
+        btn_reject.set_class(False, "-disabled")
 
         if kind == "fast_ongoing":
-            bar.display = False
+            label.update("⚡ Fast run:")
+            btn_stop.display = True
+            bar.display = True
         elif kind == "pr":
             label.update("Pull request:")
             btn_open_pr.display = True
             btn_merge_pr.display = bool(active.status == RunStatus.COMPLETED and not pr_merged)
+            btn_stop.display = is_active_ongoing
             bar.display = True
         elif kind == "approval":
             label.update("Plan ready:")
             btn_approve.display = True
             btn_reject.display = True
+            btn_stop.display = True
             bar.display = True
         elif kind == "escalated" and ref_id is not None:
             label.update(f"{ref_id} escalated:")
             btn_grant.display = True
             btn_manual.display = True
             btn_abort.display = True
+            btn_stop.display = is_active_ongoing
+            bar.display = True
+        elif kind == "ongoing":
+            if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING):
+                label.update("Planning:")
+            elif active.status == RunStatus.INTEGRATING:
+                label.update("Integrating:")
+            else:
+                label.update("Running:")
+            btn_stop.display = True
             bar.display = True
         else:
             bar.display = False
@@ -9685,6 +9753,91 @@ class MachinaTUI(App[None]):
             auto_approve=True,
         )
 
+    async def _steer_active_plan(self, active: RunRecord, feedback: str) -> None:
+        """Send a live steering update to the active Planner thread without restarting or bumping rounds."""
+        from machina.t3_runtime import T3ThreadRuntime
+        from machina.workers.t3_prompts import build_plan_steer_prompt
+
+        formatted = format_intent_with_attachments(feedback, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
+
+        metrics = dict(active.baseline_metrics or {})
+        raw_turns = metrics.get("turns")
+        turns = (
+            [t for t in raw_turns if isinstance(t, dict)]
+            if isinstance(raw_turns, list)
+            else []
+        )
+        turns.append({"role": "divider", "text": "Plan Steer"})
+        turns.append({"role": "user", "text": formatted})
+        metrics["turns"] = turns[-120:]
+
+        plan_tid = str(
+            metrics.get("plan_thread_id") or self._t3_plan_thread_id or ""
+        ).strip()
+
+        async def _save_steer(
+            s: MachinaStore,
+            rid_val: str = active.id,
+            m_val: dict[str, Any] = metrics,
+            tid_val: str = plan_tid,
+            fb_val: str = formatted,
+        ) -> None:
+            await s.update_run_metrics(rid_val, m_val)
+            await s.append_event(
+                rid_val,
+                "orchestrator_plan_steered",
+                {"thread_id": tid_val, "feedback": fb_val[:500]},
+            )
+
+        with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
+            await self._with_store(_save_steer)
+        self.runs = [
+            r.model_copy(update={"baseline_metrics": metrics}) if r.id == active.id else r
+            for r in self.runs
+        ]
+        self._last_detail_key = None
+        if self.is_mounted:
+            self._render_live_board(force=True)
+            self._update_sidebar(force=True)
+
+        if not plan_tid:
+            self._show(
+                Text(
+                    "↳ Steering note recorded — Planner thread is still starting…",
+                    style="#fbbf24",
+                ),
+                ttl=4.5,
+            )
+            return
+
+        rt = self._injected_t3_runtime or T3ThreadRuntime()
+        steer_prompt = build_plan_steer_prompt(run_id=active.id, feedback=formatted)
+        try:
+            await rt.dispatch(
+                repo_path=Path(active.repo_path or str(self.repo_path)).resolve(),
+                title=f"[plan:{active.profile.value}] {(active.title or active.id)[:38]}",
+                prompt_text=steer_prompt,
+                existing_thread_id=plan_tid,
+                provider=self._t3_provider or "",
+                model=self._t3_model or "",
+                thought_option_id=self._t3_thought_option_id or "thought_level",
+                thought_level=self._t3_thought_level or None,
+            )
+            self._show(
+                Text(
+                    f"↳ Sent live steering update to Planner ({active.title or active.id})…",
+                    style="#c4b5fd",
+                ),
+                ttl=4.5,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._show(
+                Text(f"✗ Live steer failed: {exc}", style="#f38ba8"),
+                ttl=6.0,
+            )
+
     async def _submit_plan_revision(self, active: RunRecord, feedback: str) -> None:
         """Send proposed plan changes back to the Planner via LangGraph."""
         self._pending_plan_revision_run_id = None
@@ -9727,7 +9880,9 @@ class MachinaTUI(App[None]):
                 for r in self.runs
             ]
             self._last_detail_key = None
-            await self._refresh_state(force=True)
+            if self.is_mounted:
+                self._render_live_board(force=True)
+                self._update_sidebar(force=True)
             self._launch_langgraph_sprint(
                 active.id,
                 repo_path=active.repo_path or str(self.repo_path),
@@ -10230,7 +10385,15 @@ class MachinaTUI(App[None]):
         elif not self._new_run_page and (active_run := self._active_run()) is not None:
             if isinstance(prompt_widget, _PromptInput):
                 prompt_widget.clear_pasted()
-            if self._pending_plan_revision_run_id == active_run.id:
+            if (
+                active_run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)
+                and not self._is_fast_run(active_run)
+            ):
+                await self._steer_active_plan(active_run, raw)
+            elif (
+                self._pending_plan_revision_run_id == active_run.id
+                or active_run.status == RunStatus.AWAITING_APPROVAL
+            ):
                 await self._submit_plan_revision(active_run, raw)
             else:
                 await self._continue_active_run(active_run, raw)

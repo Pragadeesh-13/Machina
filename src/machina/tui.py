@@ -20,6 +20,7 @@ from typing import Any, ClassVar
 
 import psycopg
 from rich import box
+from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
@@ -98,6 +99,7 @@ LOGO_MEDIUM = [
 ]
 
 _BRAND_PURPLE = "#8b5cf6"
+_DELETE_RUN_ICON: str = "🗑"
 _BRAND_SHADOW = "#2e1065"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
@@ -1199,6 +1201,7 @@ class MachinaTUI(App[None]):
         self._last_board_key: tuple[Any, ...] | None = None
         self._refresh_gen: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
+        self._sidebar_delete_targets: list[tuple[int, int, int, str]] = []
         self._sidebar_start_pg_line: int | None = None
         self._sidebar_ongoing_header_line: int | None = None
         self._sidebar_completed_header_line: int | None = None
@@ -2629,6 +2632,45 @@ class MachinaTUI(App[None]):
                 return name
         return None
 
+    def _click_hits_sidebar_delete(self, event: events.MouseEvent) -> str | None:
+        sidebar_content = self.query_one("#sidebar-content", Static)
+        if not sidebar_content.display:
+            return None
+        sidebar = self.query_one("#sidebar")
+        if not sidebar.display:
+            return None
+        if not sidebar_content.region.contains(int(event.screen_x), int(event.screen_y)):
+            return None
+        line_idx = int(event.screen_y) - sidebar_content.region.y
+        col_idx = int(event.screen_x) - sidebar_content.region.x
+        for t_line, col_start, col_end, run_id in self._sidebar_delete_targets:
+            if line_idx == t_line and col_start <= col_idx < col_end:
+                return run_id
+        return None
+
+    async def _delete_completed_run(self, run_id: str) -> bool:
+        run = next((r for r in self.runs if r.id == run_id), None)
+        if run is None or not self._is_completed_run(run):
+            return False
+        label = run.title or run.id
+        try:
+            await self._with_store(lambda s: s.delete_run(run.id))
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Could not delete {label}: {exc}", style="#f38ba8"))
+            return False
+        self.runs = [r for r in self.runs if r.id != run.id]
+        if self.active_run_id == run.id:
+            self.active_run_id = None
+            self.active_stories = []
+            self.active_tasks = []
+            self.active_gates = []
+            self.active_events = []
+            self._last_detail_key = None
+        await self._refresh_state()
+        self._update_sidebar(force=True)
+        self._show(Text(f"✓ Deleted {label}", style="#a6e3a1"))
+        return True
+
     def _click_hits_sidebar_run(self, event: events.MouseEvent) -> str | None:
         sidebar_content = self.query_one("#sidebar-content", Static)
         if not sidebar_content.display:
@@ -2845,6 +2887,11 @@ class MachinaTUI(App[None]):
         if group_hit == "completed":
             self._completed_expanded = not self._completed_expanded
             self._update_sidebar(force=True)
+            return
+        delete_run_id = self._click_hits_sidebar_delete(event)
+        if delete_run_id is not None:
+            self.screen.set_focus(None)
+            await self._delete_completed_run(delete_run_id)
             return
         run_id = self._click_hits_sidebar_run(event)
         if run_id is not None:
@@ -3402,6 +3449,7 @@ class MachinaTUI(App[None]):
         ongoing, completed = self._partition_runs()
         active = self._active_run()
         self._sidebar_run_lines = []
+        self._sidebar_delete_targets = []
         self._sidebar_ongoing_header_line = None
         self._sidebar_completed_header_line = None
 
@@ -3440,7 +3488,12 @@ class MachinaTUI(App[None]):
                 except Exception:  # noqa: BLE001
                     sb_width = 30
                 prefix_cols = 4 if is_fast else 2
-                max_len = max(18, sb_width - prefix_cols - 3)
+                show_delete = group_key == "completed" and expanded
+                if show_delete:
+                    suffix_cols = cell_len(f" {_DELETE_RUN_ICON}")
+                    max_len = max(12, sb_width - prefix_cols - suffix_cols - 1)
+                else:
+                    max_len = max(18, sb_width - prefix_cols - 3)
                 short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
                 is_active_stage = r.status in (
                     RunStatus.RUNNING,
@@ -3464,10 +3517,22 @@ class MachinaTUI(App[None]):
 
                 if is_fast:
                     txt.append("⚡ ", style="bold #fbbf24")
-                txt.append(
-                    f"{short_label}\n",
-                    style="bold #f4f4f5" if is_active else "#a1a1aa",
-                )
+                if show_delete:
+                    txt.append(
+                        f"{short_label} ",
+                        style="bold #f4f4f5" if is_active else "#a1a1aa",
+                    )
+                    title_line_prefix = txt.plain.rsplit("\n", 1)[-1]
+                    col_start = cell_len(title_line_prefix)
+                    txt.append(_DELETE_RUN_ICON, style="#71717a")
+                    col_end = col_start + cell_len(_DELETE_RUN_ICON)
+                    self._sidebar_delete_targets.append((start_line, col_start, col_end, r.id))
+                    txt.append("\n")
+                else:
+                    txt.append(
+                        f"{short_label}\n",
+                        style="bold #f4f4f5" if is_active else "#a1a1aa",
+                    )
                 txt.append("  ", style="#52525b")
                 txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
                 r_iter = max(1, int((r.baseline_metrics or {}).get("iteration") or 1))

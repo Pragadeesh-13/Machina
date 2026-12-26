@@ -3589,20 +3589,24 @@ class MachinaTUI(App[None]):
     ) -> None:
         if r.status == RunStatus.AWAITING_APPROVAL:
             txt.append("◆ ", style="#c4b5fd")
-        elif is_active_stage:
+            return
+        if is_active_stage:
             glyph = _SIDEBAR_ONGOING_GLYPHS[self._shimmer_frame % len(_SIDEBAR_ONGOING_GLYPHS)]
             g_style = _SIDEBAR_ONGOING_GLYPH_STYLES[
                 self._shimmer_frame % len(_SIDEBAR_ONGOING_GLYPH_STYLES)
             ]
             txt.append(f"{glyph} ", style=g_style)
-        elif r.status == RunStatus.COMPLETED:
+            return
+        if r.status == RunStatus.COMPLETED:
             txt.append("✓ ", style="#a6e3a1")
-        elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            return
+        if r.status in (RunStatus.FAILED, RunStatus.ABORTED):
             txt.append("✗ ", style="#f38ba8")
-        elif is_active:
+            return
+        if is_active:
             txt.append("▶ ", style=_BRAND_PURPLE)
-        else:
-            txt.append("  ", style="#52525b")
+            return
+        txt.append("  ", style="#52525b")
 
     def _append_sidebar_status_suffix(
         self,
@@ -4015,10 +4019,7 @@ class MachinaTUI(App[None]):
             return round(clamped)
         # Never go backwards while a run is actively progressing
         goal = max(prev, min(99.0, clamped))
-        if goal - prev <= 0.2:
-            nxt = goal
-        else:
-            nxt = min(goal, prev + max(0.4, (goal - prev) * 0.25))
+        nxt = goal if goal - prev <= 0.2 else min(goal, prev + max(0.4, (goal - prev) * 0.25))
         self._display_pct[rid] = nxt
         return min(99, max(0, round(nxt)))
 
@@ -5912,7 +5913,7 @@ class MachinaTUI(App[None]):
                         return "✓", "#a6e3a1", done_msg, False
                     active_pairs = [
                         (k, v.strip(), worker_seq.get(k, 0))
-                        for (k, v), is_done in zip(items, done_flags)
+                        for (k, v), is_done in zip(items, done_flags, strict=False)
                         if not is_done and v.strip()
                     ]
                     latest_worker = (

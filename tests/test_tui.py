@@ -2614,7 +2614,7 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
         app._injected_t3_runtime = T3ThreadRuntime(
             dispatch_fn=_fake_plan_revise,
             snapshot_fn=lambda tid: T3ThreadSnapshot(thread_id=tid, status="running"),
-            interrupt_fn=lambda tids, **_: {t: True for t in tids},
+            interrupt_fn=lambda tids, **_: dict.fromkeys(tids, True),
         )
         prompt = app.query_one("#prompt-input", Input)
         prompt.value = "add dark mode toggle too"
@@ -3568,7 +3568,7 @@ async def test_tui_aborted_run_is_terminal_retires_threads_and_cannot_resume(
     interrupted: list[list[str]] = []
     monkeypatch.setattr(
         "machina.tui.interrupt_t3_threads",
-        lambda tids, reason="": interrupted.append(list(tids)) or {t: True for t in tids},
+        lambda tids, reason="": interrupted.append(list(tids)) or dict.fromkeys(tids, True),
     )
     dispatched: list[tuple[str, str, str]] = []
 

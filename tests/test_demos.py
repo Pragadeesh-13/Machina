@@ -557,3 +557,96 @@ def test_record_via_exec_thread_retries_on_validation_failure_and_ignores_stale_
     assert "stray.png" in prompts_seen[1]
 
 
+def test_record_via_playwright_injects_cinematic_overlay_and_motion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Built-in Playwright recorder injects demo_effects overlay JS and performs smooth motion/zoom."""
+    from machina import demos
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["script"] = cmd[2]
+        overlay_path = Path(cmd[5])
+        captured["overlay_js"] = overlay_path.read_text(encoding="utf-8")
+        out_dir = Path(cmd[4])
+        (out_dir / "demo.webm").write_bytes(b"fake-webm")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(demos.subprocess, "run", _fake_run)
+    monkeypatch.setattr(demos, "_find_tool", lambda _name: None)
+
+    out_path = tmp_path / "demo.mp4"
+    cfg = DemoConfig(enabled=True, mode="playwright", url="http://127.0.0.1:4173", upload_strategy="none")
+    result, err = demos._record_via_playwright(worktree_path=tmp_path, out_path=out_path, demo_cfg=cfg)
+
+    assert err == ""
+    assert result == out_path.with_suffix(".webm")
+    assert result.exists()
+    script = str(captured["script"])
+    overlay_js = str(captured["overlay_js"])
+    assert "ctx.add_init_script(overlay_js)" in script
+    assert "window.__machinaDemo" in overlay_js
+    assert "__machina_cursor__" in overlay_js
+    assert "__machina_ripple__" in overlay_js
+    assert "time.sleep(3)" not in script
+    assert "page.mouse.move" in script
+    assert "zoomTo" in script
+    assert "zoomOut" in script
+
+
+def test_pr_video_prompt_and_retry_mandate_cinematic_effects(tmp_path: Path) -> None:
+    """Both after/before prompts and retry prompts require smooth cursor, ripple, and zoom."""
+    from machina.demos import _build_pr_video_retry_prompt, _build_pr_video_thread_prompt
+
+    for stage, heading in [("after", "Feature Demo"), ("before", "Before (Bug Reproduction)")]:
+        run = RunRecord(
+            id=f"run-cine-{stage}",
+            title="Cinematic prompt check",
+            repo_path=str(tmp_path),
+            profile=RunProfile.BUGFIX,
+            base_commit="base123",
+            integration_branch="fix/cine",
+        )
+        prompt = _build_pr_video_thread_prompt(
+            run=run,
+            stage=stage,
+            heading=heading,
+            worktree_path=tmp_path,
+            repo_path=tmp_path,
+            out_path=tmp_path / f"{stage}.mp4",
+        )
+        assert "Cinematic Cursor, Click Ripple & Smooth Zoom" in prompt
+        assert "attach_cinematic_effects" in prompt
+        assert "CinematicPointer" in prompt
+        assert "machina.demo_effects" in prompt
+        assert "build_cinematic_overlay_script" in prompt
+        assert "smooth eased cursor movement" in prompt
+        assert "circle ripple" in prompt
+        assert "zoom-in" in prompt and "zoom-out" in prompt
+        assert "do not clip or obscure asserted UI text" in prompt
+
+    retry_run = RunRecord(
+        id="run-cine-retry",
+        title="Retry cinematic check",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="base123",
+        integration_branch="feat/cine",
+    )
+    retry_prompt = _build_pr_video_retry_prompt(
+        run=retry_run,
+        stage="after",
+        worktree_path=tmp_path,
+        out_path=tmp_path / "after.mp4",
+        video_errors=["Video is completely static/frozen"],
+        hygiene_errors=[],
+    )
+    assert "cinematic cursor" in retry_prompt.lower()
+    assert "click ripple" in retry_prompt.lower()
+    assert "zoom-in/zoom-out" in retry_prompt.lower()
+    assert "machina.demo_effects" in retry_prompt
+
+
+

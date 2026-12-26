@@ -182,21 +182,39 @@ def _record_via_playwright(
             time.sleep(2.0)
 
         with tempfile.TemporaryDirectory(prefix="machina-pw-") as tmp_dir:
+            from machina.demo_effects import build_cinematic_overlay_script
+
+            overlay_js = build_cinematic_overlay_script()
+            overlay_file = Path(tmp_dir) / "machina_overlay.js"
+            overlay_file.write_text(overlay_js, encoding="utf-8")
             script = (
-                "import sys, time\n"
+                "import pathlib, sys\n"
                 "from playwright.sync_api import sync_playwright\n"
-                "url, out_dir = sys.argv[1], sys.argv[2]\n"
+                "url, out_dir, overlay_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                "overlay_js = pathlib.Path(overlay_path).read_text(encoding='utf-8')\n"
+                "def _ease(t):\n"
+                "    return 4*t*t*t if t < 0.5 else 1 - ((-2*t + 2)**3) / 2\n"
                 "with sync_playwright() as p:\n"
                 "    browser = p.chromium.launch()\n"
                 "    ctx = browser.new_context(record_video_dir=out_dir, viewport={'width': 1280, 'height': 720})\n"
+                "    ctx.add_init_script(overlay_js)\n"
                 "    page = ctx.new_page()\n"
                 "    page.goto(url, wait_until='networkidle', timeout=30000)\n"
-                "    time.sleep(3)\n"
+                "    sx, sy, ex, ey = 240.0, 220.0, 640.0, 360.0\n"
+                "    steps = 18\n"
+                "    for i in range(1, steps + 1):\n"
+                "        f = _ease(i / steps)\n"
+                "        page.mouse.move(sx + (ex - sx) * f, sy + (ey - sy) * f)\n"
+                "        page.wait_for_timeout(16)\n"
+                "    page.evaluate('window.__machinaDemo && window.__machinaDemo.zoomTo(640, 360, 1.25, 550)')\n"
+                "    page.wait_for_timeout(750)\n"
+                "    page.evaluate('window.__machinaDemo && window.__machinaDemo.zoomOut(550)')\n"
+                "    page.wait_for_timeout(650)\n"
                 "    ctx.close()\n"
                 "    browser.close()\n"
             )
             proc = subprocess.run(
-                [sys.executable, "-c", script, url, tmp_dir],
+                [sys.executable, "-c", script, url, tmp_dir, str(overlay_file)],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
@@ -435,6 +453,13 @@ def _build_pr_video_thread_prompt(
         "render the real interactive command + stdout/exit-code walkthrough cleanly in a crisp "
         "styled `1280×720` Playwright browser terminal viewport.\n"
         f"{storyboard_rules}"
+        "   - **Cinematic Cursor, Click Ripple & Smooth Zoom:** Always import and use "
+        "`attach_cinematic_effects` + `CinematicPointer` from `machina.demo_effects` (if running "
+        "in an isolated target-repo venv where `machina` is not installed, embed the standalone "
+        "JS returned by `build_cinematic_overlay_script()` directly via `page.add_init_script(...)` "
+        "with no external CDN assets). Drive interactions with smooth eased cursor movement (no "
+        "instant teleports), a visible fading circle ripple on every click, and smooth "
+        "YouTube-style zoom-in on key actions followed by smooth zoom-out.\n"
         "   - **ZERO STARTUP DEAD AIR:** Wait until the live UI is fully mounted and rendered "
         "before starting capture (or trim leading black/blank/loading frames with `ffmpeg`) so "
         "frame 0 opens immediately on the live UI.\n"
@@ -460,7 +485,9 @@ def _build_pr_video_thread_prompt(
         "video (visible motion/state transitions occur).\n"
         f"{visual_outcome_gate}"
         "     - **Gate 3 — Visual & UX polish:** No clipped/overlapping text, misaligned icons or "
-        "padding, off-by-one click hitboxes, unreadable contrast, or broken/vanishing toasts.\n"
+        "padding, off-by-one click hitboxes, unreadable contrast, or broken/vanishing toasts. "
+        "Confirm the cinematic cursor, click ripple, and smooth zoom-in/zoom-out are clearly "
+        "visible and do not clip or obscure asserted UI text.\n"
         "     - **Gate 4 — Full coverage:** Every checklist item is visibly demonstrated — none skipped.\n\n"
         f"{fix_phase}\n"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
@@ -732,7 +759,9 @@ def _build_pr_video_retry_prompt(
         + "\n".join(issues)
         + "\n\nFix EVERY failure above right now:\n"
         f"1. Re-record with Playwright at `1280×720` showing real interactive before -> action -> "
-        f"after transitions (with Playwright assertions) and overwrite `{out_path}` with a valid "
+        f"after transitions (with Playwright assertions) and keep the cinematic cursor, fading "
+        f"click ripple, and smooth zoom-in/zoom-out effects active (`machina.demo_effects`), "
+        f"overwriting `{out_path}` with a valid "
         "H.264 `yuv420p` MP4 (>= 3s, visible UI motion, zero blank/frozen frames).\n"
         "2. Extract PNG frames into an external OS temp directory (NOT inside the worktree) and "
         "actually open and inspect them to confirm the exact intended outcome.\n"

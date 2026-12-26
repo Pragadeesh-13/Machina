@@ -2309,6 +2309,12 @@ async def test_tui_configures_existing_threads_with_dynamic_thinking_option(
 
     monkeypatch.setattr("machina.tui.shutil.which", _fake_which)
     monkeypatch.setattr("machina.tui.subprocess.run", _fake_run)
+    from machina.git_sync import GitSyncStatus
+
+    monkeypatch.setattr(
+        "machina.tui.get_git_sync_status",
+        lambda repo_path, fetch=True: GitSyncStatus(is_repo=False, branch=""),
+    )
 
     app = MachinaTUI(
         repo_path=tmp_path,
@@ -4199,6 +4205,361 @@ async def test_tui_clipboard_image_paste_ctrl_v_empty_paste_and_submit(
         assert f"Attached images:\n- {clip2.resolve()}" in launched_prompts[0]
         assert app._attached_images == []
         assert bar.display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_sidebar_git_sync_status_and_non_repo_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import Any
+
+    import machina.tui as tui_mod
+    from machina.git_sync import GitSyncResult, GitSyncStatus
+
+    status_box = [
+        GitSyncStatus(is_repo=True, branch="main", ahead=1, behind=2, has_upstream=True)
+    ]
+    monkeypatch.setattr(
+        tui_mod,
+        "get_git_sync_status",
+        lambda repo_path, fetch=True: status_box[0],
+    )
+    monkeypatch.setattr(
+        tui_mod,
+        "sync_git_branch",
+        lambda repo_path: GitSyncResult(
+            ok=False,
+            action="none",
+            message="Not a git repository.",
+            status=status_box[0],
+        ),
+    )
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    notifications: list[tuple[str, str]] = []
+    orig_notify = app.notify
+
+    def _capture_notify(message: str, **kwargs: Any) -> None:
+        notifications.append((str(message), str(kwargs.get("severity") or "information")))
+        orig_notify(message, **kwargs)
+
+    app.notify = _capture_notify  # type: ignore[method-assign]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause(0.2)
+        sidebar_text = str(app.query_one("#sidebar-content", Static).render())
+        assert "Docker" in sidebar_text
+        assert "main ↓2 ↑1" in sidebar_text
+        assert sidebar_text.index("Docker") < sidebar_text.index("main ↓2 ↑1")
+        assert app._sidebar_git_sync_line is not None
+
+        # Synced state
+        status_box[0] = GitSyncStatus(
+            is_repo=True, branch="main", ahead=0, behind=0, has_upstream=True
+        )
+        await app._refresh_git_sync(fetch=True)
+        await pilot.pause()
+        assert "main ✓" in str(app.query_one("#sidebar-content", Static).render())
+
+        # Non-repo, detached, and no-upstream states (AC-1.4)
+        for st, expected_label in [
+            (GitSyncStatus(is_repo=False, branch="", error="not a repo"), "git (no repo)"),
+            (GitSyncStatus(is_repo=True, branch="HEAD", has_upstream=False), "detached"),
+            (
+                GitSyncStatus(is_repo=True, branch="feature", has_upstream=False),
+                "feature (no upstream)",
+            ),
+        ]:
+            status_box[0] = st
+            await app._refresh_git_sync(fetch=True)
+            await pilot.pause()
+            assert expected_label in str(app.query_one("#sidebar-content", Static).render())
+            assert app._sidebar_git_sync_line is not None
+            await pilot.click(
+                "#sidebar-content", offset=(4, app._sidebar_git_sync_line)
+            )
+            await pilot.pause(0.2)
+            assert app._git_syncing is False
+
+        assert len(notifications) == 3
+        assert all(sev == "error" for _, sev in notifications)
+
+
+@pytest.mark.asyncio
+async def test_tui_sidebar_git_sync_click_success_and_double_click_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import machina.tui as tui_mod
+    from machina.git_sync import GitSyncResult, GitSyncStatus
+
+    initial = GitSyncStatus(
+        is_repo=True, branch="main", ahead=1, behind=2, has_upstream=True
+    )
+    synced = GitSyncStatus(
+        is_repo=True, branch="main", ahead=0, behind=0, has_upstream=True
+    )
+    gate = threading.Event()
+    started = threading.Event()
+    sync_calls = 0
+
+    def _fake_status(repo_path: Path, fetch: bool = True) -> GitSyncStatus:
+        return initial
+
+    def _fake_sync(repo_path: Path) -> GitSyncResult:
+        nonlocal sync_calls
+        sync_calls += 1
+        started.set()
+        gate.wait(timeout=3.0)
+        return GitSyncResult(
+            ok=True,
+            action="pull_and_push",
+            message="Pulled 2 and pushed 1 commit(s) on main.",
+            status=synced,
+        )
+
+    monkeypatch.setattr(tui_mod, "get_git_sync_status", _fake_status)
+    monkeypatch.setattr(tui_mod, "sync_git_branch", _fake_sync)
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    notifications: list[tuple[str, str]] = []
+    app.notify = lambda msg, **kw: notifications.append(  # type: ignore[method-assign]
+        (str(msg), str(kw.get("severity") or "information"))
+    )
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause(0.2)
+        git_line = app._sidebar_git_sync_line
+        assert git_line is not None
+        assert "main ↓2 ↑1" in str(app.query_one("#sidebar-content", Static).render())
+
+        # First click triggers background sync and shows syncing indicator
+        await pilot.click("#sidebar-content", offset=(4, git_line))
+        await pilot.pause(0.05)
+        assert started.wait(timeout=2.0)
+        assert app._git_syncing is True
+        assert "main ↻" in str(app.query_one("#sidebar-content", Static).render())
+
+        # Second click while syncing is ignored (AC-1.5)
+        await pilot.click("#sidebar-content", offset=(4, git_line))
+        await pilot.pause(0.05)
+        assert sync_calls == 1
+
+        # Release background sync and verify UI refreshes and notifies (AC-1.2)
+        gate.set()
+        await pilot.pause(0.25)
+        assert app._git_syncing is False
+        assert "main ✓" in str(app.query_one("#sidebar-content", Static).render())
+        assert notifications == [
+            ("Pulled 2 and pushed 1 commit(s) on main.", "information")
+        ]
+
+
+@pytest.mark.asyncio
+async def test_tui_sidebar_git_sync_click_failure_toast_and_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import machina.tui as tui_mod
+    from machina.git_sync import GitSyncResult, GitSyncStatus
+
+    behind_status = GitSyncStatus(
+        is_repo=True, branch="main", ahead=0, behind=2, has_upstream=True
+    )
+    monkeypatch.setattr(
+        tui_mod, "get_git_sync_status", lambda repo_path, fetch=True: behind_status
+    )
+    monkeypatch.setattr(
+        tui_mod,
+        "sync_git_branch",
+        lambda repo_path: GitSyncResult(
+            ok=False,
+            action="pull",
+            message="Pull failed: error: Your local changes would be overwritten",
+            status=behind_status,
+        ),
+    )
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    notifications: list[tuple[str, str]] = []
+    app.notify = lambda msg, **kw: notifications.append(  # type: ignore[method-assign]
+        (str(msg), str(kw.get("severity") or "information"))
+    )
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause(0.2)
+        git_line = app._sidebar_git_sync_line
+        assert git_line is not None
+        await pilot.click("#sidebar-content", offset=(4, git_line))
+        await pilot.pause(0.25)
+        assert app._git_syncing is False
+        assert "main ↓2" in str(app.query_one("#sidebar-content", Static).render())
+        assert notifications == [
+            ("Pull failed: error: Your local changes would be overwritten", "error")
+        ]
+
+
+@pytest.mark.asyncio
+async def test_tui_composer_vertical_spacing_with_attachment(tmp_path: Path) -> None:
+    img = tmp_path / "preview.png"
+    img.write_bytes(b"\x89PNGpreview")
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        app._attached_images = [img.resolve()]
+        await app._refresh_attachments_bar()
+        await pilot.pause()
+
+        guided = app.query_one("#guided-bar")
+        att = app.query_one("#attachments-bar")
+        prompt_box = app.query_one("#prompt-box")
+
+        assert guided.display is True
+        assert att.display is True
+        assert att.region.y - (guided.region.y + guided.region.height) == 1
+        assert prompt_box.region.y - (att.region.y + att.region.height) == 1
+
+
+@pytest.mark.asyncio
+async def test_tui_user_turn_persists_attachments_and_renders_filenames(
+    tmp_path: Path,
+) -> None:
+    from rich.console import Console
+
+    img = tmp_path / "pasted-a72c3fb097f1.png"
+    img.write_bytes(b"\x89PNGimg")
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    app._launch_langgraph_sprint = lambda *args, **kwargs: None  # type: ignore[method-assign]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        app._attached_images = [img.resolve()]
+        await app._refresh_attachments_bar()
+        await app._start_guided_run(RunProfile.FEATURE, "Fix sidebar layout")
+        await pilot.pause()
+
+        assert app.active_run_id is not None
+        created = await store.get_run(app.active_run_id)
+        assert created is not None
+        turns = (created.baseline_metrics or {}).get("turns") or []
+        assert len(turns) == 1
+        assert turns[0]["role"] == "user"
+        assert "Fix sidebar layout" in turns[0]["text"]
+        assert f"Attached images:\n- {img.resolve()}" in turns[0]["text"]
+
+        # Follow-up turn also persists formatted attachment section (AC-3.1)
+        app._attached_images = [img.resolve()]
+        await app._refresh_attachments_bar()
+        await app._continue_active_run(created, "Also update spacing")
+        await pilot.pause()
+
+        updated = await store.get_run(created.id)
+        assert updated is not None
+        turns2 = (updated.baseline_metrics or {}).get("turns") or []
+        assert turns2[-1]["role"] == "user"
+        assert "Also update spacing" in turns2[-1]["text"]
+        assert f"Attached images:\n- {img.resolve()}" in turns2[-1]["text"]
+
+        # Rendering shows prompt + 🖼 <filename> (AC-3.2)
+        console = Console(width=100, force_terminal=False, no_color=True)
+        with console.capture() as cap:
+            for blk in app._build_conversation_blocks(updated):
+                console.print(blk)
+        rendered = cap.get()
+        assert "You ◂" in rendered
+        assert "Fix sidebar layout" in rendered
+        assert "Also update spacing" in rendered
+        assert "🖼 pasted-a72c3fb097f1.png" in rendered
+
+        # Empty prompt body with attachment still renders 🖼 <filename>
+        # (including Windows backslash paths on POSIX hosts)
+        empty_body_run = updated.model_copy(
+            update={
+                "baseline_metrics": {
+                    "turns": [
+                        {
+                            "role": "user",
+                            "text": f"Attached images:\n- {img.resolve()}",
+                        },
+                        {
+                            "role": "user",
+                            "text": "Fix button\n\nAttached images:\n- D:\\tmp\\win-only.png",
+                        },
+                    ]
+                }
+            }
+        )
+        with console.capture() as cap_empty:
+            for blk in app._build_conversation_blocks(empty_body_run):
+                console.print(blk)
+        rendered_empty = cap_empty.get()
+        assert "You ◂" in rendered_empty
+        assert "🖼 pasted-a72c3fb097f1.png" in rendered_empty
+        assert "🖼 win-only.png" in rendered_empty
+        assert "D:\\tmp\\win-only.png" not in rendered_empty
+
+
+@pytest.mark.asyncio
+async def test_tui_plan_revision_interrupt_persists_divider_and_user_turn(
+    tmp_path: Path,
+) -> None:
+    from typing import Any
+
+    img = tmp_path / "revise.png"
+    img.write_bytes(b"\x89PNGrevise")
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-rev-1",
+        title="Plan Revision Run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="machina/run-rev-1",
+        status=RunStatus.AWAITING_APPROVAL,
+        baseline_metrics={"turns": [{"role": "user", "text": "Initial intent"}]},
+    )
+    await store.create_run(run)
+
+    launched: list[dict[str, Any]] = []
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+
+    async def _fake_has_interrupt(rid: str) -> bool:
+        return rid == run.id
+
+    def _fake_launch(rid: str, **kwargs: Any) -> None:
+        launched.append({"rid": rid, **kwargs})
+
+    app._has_sprint_interrupt = _fake_has_interrupt  # type: ignore[method-assign]
+    app._launch_langgraph_sprint = _fake_launch  # type: ignore[method-assign]
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        app.active_run_id = run.id
+        app._attached_images = [img.resolve()]
+        await app._refresh_attachments_bar()
+        await app._submit_plan_revision(run, "Split auth task into two")
+        await pilot.pause()
+
+        saved = await store.get_run(run.id)
+        assert saved is not None
+        turns = (saved.baseline_metrics or {}).get("turns") or []
+        assert turns[-2] == {"role": "divider", "text": "Plan Revision"}
+        assert turns[-1]["role"] == "user"
+        assert "Split auth task into two" in turns[-1]["text"]
+        assert f"Attached images:\n- {img.resolve()}" in turns[-1]["text"]
+        assert len(launched) == 1
+        assert launched[0]["resume_value"]["action"] == "revise"
+        assert "Split auth task into two" in launched[0]["resume_value"]["feedback"]
 
 
 

@@ -41,6 +41,9 @@ class _FakeStore:
     async def update_run_metrics(self, run_id: str, metrics: dict) -> None:
         self._run = self._run.model_copy(update={"baseline_metrics": dict(metrics)})
 
+    async def update_run_status(self, run_id: str, status: RunStatus) -> None:
+        self._run = self._run.model_copy(update={"status": status})
+
     async def update_run_title(self, run_id: str, title: str) -> None:
         self._run = self._run.model_copy(update={"title": title})
 
@@ -441,3 +444,140 @@ def test_fast_conversation_keeps_tester_working_until_tester_spawns_agent(
     assert "Working" in out
     assert "Orchestrating exec + tester lanes" not in out
     assert "[exec orchestrator]" not in out
+
+
+class _RecordingStore(_FakeStore):
+    def __init__(self, run: RunRecord, tasks: list[TaskRecord]) -> None:
+        super().__init__(run, tasks)
+        self.calls: list[str] = []
+
+    async def update_run_metrics(self, run_id: str, metrics: dict) -> None:
+        self.calls.append("update_run_metrics")
+        await super().update_run_metrics(run_id, metrics)
+
+    async def update_run_status(self, run_id: str, status: RunStatus) -> None:
+        self.calls.append(f"update_run_status:{status.value}")
+        await super().update_run_status(run_id, status)
+
+
+@pytest.mark.asyncio
+async def test_approve_plan_node_persists_plan_revision_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import machina.graphs.sprint_graph as sprint_graph_mod
+    from machina.graphs.sprint_graph import build_sprint_graph
+
+    feedback = "Split T1 into separate parser and validator tasks."
+    monkeypatch.setattr(
+        sprint_graph_mod,
+        "interrupt",
+        lambda payload: {"action": "revise", "feedback": feedback},
+    )
+
+    run = _make_run(
+        RunStatus.AWAITING_APPROVAL,
+        metrics={"turns": [{"role": "user", "text": "Initial intent"}]},
+        repo=str(tmp_path),
+    )
+    store = _RecordingStore(run, [_make_task("T1", "Parser", TaskStatus.PENDING)])
+    graph = build_sprint_graph(store, checkpointer=None, runtime=object())  # type: ignore[arg-type]
+
+    result = await graph.nodes["approve_plan"].ainvoke(
+        {"run_id": run.id, "intent": "Initial intent", "auto_approve": False}
+    )
+
+    assert result["plan_status"] == "revise"
+    assert "Requested plan changes:" in result["intent"]
+    assert feedback in result["intent"]
+    assert store.calls[:2] == ["update_run_metrics", "update_run_status:planning"]
+    assert store._run.status == RunStatus.PLANNING
+    turns = store._run.baseline_metrics["turns"]
+    assert turns == [
+        {"role": "user", "text": "Initial intent"},
+        {"role": "divider", "text": "Plan Revision"},
+        {"role": "user", "text": feedback},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_approve_plan_node_deduplicates_and_caps_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import machina.graphs.sprint_graph as sprint_graph_mod
+    from machina.graphs.sprint_graph import build_sprint_graph
+
+    feedback = "Add edge-case tests for empty input."
+    monkeypatch.setattr(
+        sprint_graph_mod,
+        "interrupt",
+        lambda payload: {"action": "revise", "feedback": feedback},
+    )
+
+    # Case 1: Already the last turn -> must NOT duplicate or call update_run_metrics.
+    existing_turns = [
+        {"role": "divider", "text": "Plan Revision"},
+        {"role": "user", "text": feedback},
+    ]
+    run_dup = _make_run(
+        RunStatus.AWAITING_APPROVAL,
+        metrics={"turns": existing_turns},
+        repo=str(tmp_path),
+    )
+    store_dup = _RecordingStore(run_dup, [_make_task("T1", "Parser", TaskStatus.PENDING)])
+    graph_dup = build_sprint_graph(store_dup, checkpointer=None, runtime=object())  # type: ignore[arg-type]
+
+    await graph_dup.nodes["approve_plan"].ainvoke(
+        {"run_id": run_dup.id, "intent": "Initial intent", "auto_approve": False}
+    )
+    assert "update_run_metrics" not in store_dup.calls
+    assert store_dup._run.baseline_metrics["turns"] == existing_turns
+
+    # Case 2: 120 existing turns -> capped at 120 after appending divider + user turn.
+    many_turns = [{"role": "status", "text": f"step {i}"} for i in range(120)]
+    run_cap = _make_run(
+        RunStatus.AWAITING_APPROVAL,
+        metrics={"turns": many_turns},
+        repo=str(tmp_path),
+    )
+    store_cap = _RecordingStore(run_cap, [_make_task("T1", "Parser", TaskStatus.PENDING)])
+    graph_cap = build_sprint_graph(store_cap, checkpointer=None, runtime=object())  # type: ignore[arg-type]
+
+    await graph_cap.nodes["approve_plan"].ainvoke(
+        {"run_id": run_cap.id, "intent": "Initial intent", "auto_approve": False}
+    )
+    capped_turns = store_cap._run.baseline_metrics["turns"]
+    assert len(capped_turns) == 120
+    assert capped_turns[-2] == {"role": "divider", "text": "Plan Revision"}
+    assert capped_turns[-1] == {"role": "user", "text": feedback}
+    assert capped_turns[0] == {"role": "status", "text": "step 2"}
+
+
+@pytest.mark.asyncio
+async def test_approve_plan_node_skips_empty_revision_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import machina.graphs.sprint_graph as sprint_graph_mod
+    from machina.graphs.sprint_graph import build_sprint_graph
+
+    monkeypatch.setattr(
+        sprint_graph_mod,
+        "interrupt",
+        lambda payload: {"action": "revise", "feedback": "   "},
+    )
+
+    initial_turns = [{"role": "user", "text": "Initial intent"}]
+    run = _make_run(
+        RunStatus.AWAITING_APPROVAL,
+        metrics={"turns": initial_turns},
+        repo=str(tmp_path),
+    )
+    store = _RecordingStore(run, [_make_task("T1", "Parser", TaskStatus.PENDING)])
+    graph = build_sprint_graph(store, checkpointer=None, runtime=object())  # type: ignore[arg-type]
+
+    result = await graph.nodes["approve_plan"].ainvoke(
+        {"run_id": run.id, "intent": "Initial intent", "auto_approve": False}
+    )
+
+    assert result["plan_status"] == "revise"
+    assert "update_run_metrics" not in store.calls
+    assert store._run.baseline_metrics["turns"] == initial_turns

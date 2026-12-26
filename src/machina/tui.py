@@ -115,6 +115,38 @@ _SIDEBAR_DELETE_ICON = "×"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 
+def _sidebar_run_display_label(r: RunRecord, *, is_fast: bool) -> str:
+    """Return the normalized single-line display title for a sidebar run row."""
+    title_pending = (
+        r.status in (RunStatus.PLANNING, RunStatus.RUNNING)
+        and not bool((r.baseline_metrics or {}).get("title_generated"))
+        and (r.status == RunStatus.PLANNING or is_fast)
+    )
+    raw_label = "Generating title…" if title_pending else (r.title or r.id)
+    return re.sub(r"\s+", " ", raw_label).strip() or r.id
+
+
+def _truncate_to_cells(text: str, max_cols: int, ellipsis: str = "…") -> str:
+    """Truncate `text` to at most `max_cols` terminal cells, appending `ellipsis`."""
+    if max_cols <= 0:
+        return ""
+    if cell_len(text) <= max_cols:
+        return text
+    ellipsis_cols = cell_len(ellipsis)
+    if max_cols <= ellipsis_cols:
+        return ellipsis if max_cols == ellipsis_cols else ""
+    target_cols = max_cols - ellipsis_cols
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        ch_w = cell_len(ch)
+        if used + ch_w > target_cols:
+            break
+        out.append(ch)
+        used += ch_w
+    return "".join(out).rstrip() + ellipsis
+
+
 def _strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences and carriage returns from terminal output."""
     return _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
@@ -3802,13 +3834,7 @@ class MachinaTUI(App[None]):
         prefix: str | None = None,
     ) -> str:
         """Compute the truncated display title for a sidebar run row."""
-        title_pending = (
-            r.status in (RunStatus.PLANNING, RunStatus.RUNNING)
-            and not bool((r.baseline_metrics or {}).get("title_generated"))
-            and (r.status == RunStatus.PLANNING or is_fast)
-        )
-        raw_label = "Generating title…" if title_pending else (r.title or r.id)
-        label = re.sub(r"\s+", " ", raw_label).strip() or r.id
+        label = _sidebar_run_display_label(r, is_fast=is_fast)
         if prefix is not None:
             prefix_cols = cell_len(prefix)
         else:
@@ -3816,24 +3842,7 @@ class MachinaTUI(App[None]):
         delete_cols = (1 + cell_len(_SIDEBAR_DELETE_ICON)) if show_delete else 0
         usable_cols = max(12, sb_width - 5)
         max_cols = max(0, usable_cols - prefix_cols - delete_cols)
-        if max_cols <= 0:
-            return ""
-        if cell_len(label) <= max_cols:
-            return label
-        ellipsis = "…"
-        ellipsis_cols = cell_len(ellipsis)
-        if max_cols <= ellipsis_cols:
-            return ellipsis if max_cols == ellipsis_cols else ""
-        target_cols = max_cols - ellipsis_cols
-        out: list[str] = []
-        used = 0
-        for ch in label:
-            ch_w = cell_len(ch)
-            if used + ch_w > target_cols:
-                break
-            out.append(ch)
-            used += ch_w
-        return "".join(out).rstrip() + ellipsis
+        return _truncate_to_cells(label, max_cols)
 
     def _append_sidebar_run_row(
         self,

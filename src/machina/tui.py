@@ -2797,7 +2797,7 @@ class MachinaTUI(App[None]):
         if self._fast_mode:
             self._show(
                 Text(
-                    "⚡ Fast Mode ON — Beyonder fast-splits tasks (no approval wait), isolated Tester ∥ Exec, 1-pass review.",
+                    "⚡ Fast Mode ON — planning disabled, 1 anti-slop pass.",
                     style="#fbbf24",
                 )
             )
@@ -3997,13 +3997,35 @@ class MachinaTUI(App[None]):
                 ),
                 None,
             )
-            exec_id = (
-                (self._t3_exec_thread_id[:7] + "…")
-                if len(self._t3_exec_thread_id) > 8
-                else (self._t3_exec_thread_id or "fresh")
+            def _short_tid(raw_tid: str) -> str:
+                return (raw_tid[:7] + "…") if len(raw_tid) > 8 else (raw_tid or "fresh")
+
+            active_metrics = (active_exec.baseline_metrics or {}) if active_exec else {}
+            orch_workers = active_metrics.get("orchestrator_workers")
+            orch_workers = orch_workers if isinstance(orch_workers, dict) else {}
+            tester_running = bool(
+                active_exec is not None
+                and str((orch_workers.get("tester") or {}).get("status") or "") == "running"
             )
+            review_running = bool(
+                active_exec is not None
+                and any(
+                    isinstance(w, dict)
+                    and str(w.get("role") or "") in ("code_review", "slop_reviewer", "beyonder")
+                    and str(w.get("status") or "") == "running"
+                    for w in orch_workers.values()
+                )
+            )
+            beyonder_splitting = bool(
+                active_exec is not None
+                and str((orch_workers.get("beyonder") or {}).get("status") or "") == "running"
+                and str(active_metrics.get("orchestrator_state") or "") == "beyonder_split"
+            )
+            exec_running = bool(active_exec is not None and not beyonder_splitting)
+
+            exec_id = _short_tid(self._t3_exec_thread_id)
             txt.append("Exec ", style="#a1a1aa")
-            if active_exec is not None:
+            if active_exec is not None and exec_running:
                 txt.append("✦ running", style="#a6e3a1")
                 anchor = active_exec.updated_at or active_exec.created_at
                 if anchor is not None:
@@ -4020,27 +4042,6 @@ class MachinaTUI(App[None]):
                     f" · {exec_id}",
                     style="#a6e3a1" if self._t3_exec_thread_id else "#52525b",
                 )
-
-            def _short_tid(raw_tid: str) -> str:
-                return (raw_tid[:7] + "…") if len(raw_tid) > 8 else (raw_tid or "fresh")
-
-            active_metrics = (active_exec.baseline_metrics or {}) if active_exec else {}
-            orch_workers = active_metrics.get("orchestrator_workers")
-            orch_workers = orch_workers if isinstance(orch_workers, dict) else {}
-            tester_running = bool(
-                active_exec is not None
-                and not self._is_fast_run(active_exec)
-                and str((orch_workers.get("tester") or {}).get("status") or "") == "running"
-            )
-            review_running = bool(
-                active_exec is not None
-                and any(
-                    isinstance(w, dict)
-                    and str(w.get("role") or "") in ("code_review", "slop_reviewer")
-                    and str(w.get("status") or "") == "running"
-                    for w in orch_workers.values()
-                )
-            )
 
             txt.append("\nTest ", style="#a1a1aa")
             if tester_running:
@@ -5572,6 +5573,7 @@ class MachinaTUI(App[None]):
             "tester": ("✦ Tester Orchestrator", "bold #22d3ee", "cyan"),
             "executor": ("✦ Exec Orchestrator", "bold #a6e3a1", "purple"),
             "planner": ("✦ Plan Orchestrator", "bold #c4b5fd", "purple"),
+            "beyonder": ("✦ Beyonder", "bold #fbbf24", "amber"),
         }
 
         def _append_lane(lane: str) -> None:
@@ -5616,6 +5618,7 @@ class MachinaTUI(App[None]):
             "planner": ("Plan Orchestrator", "bold #c4b5fd"),
             "tester": ("Tester Orchestrator", "bold #22d3ee"),
             "executor": ("Exec Orchestrator", "bold #a6e3a1"),
+            "beyonder": ("Beyonder", "bold #fbbf24"),
         }
         status_agent = agent_raw if agent_raw in ("planner", "tester") else "executor"
         seen_status_lanes.add(status_agent)
@@ -6081,12 +6084,10 @@ class MachinaTUI(App[None]):
         cols = 3 if avail_w >= 90 else (2 if avail_w >= 58 else 1)
         blocks: list[RenderableType] = []
 
-        # --- Fast Mode with no DAG tasks yet: show exact same Tester ∥ Exec 3-col layout ---
+        # --- Fast Mode with no DAG tasks yet: show Beyonder Supreme Orchestrator splitting tasks ---
         if is_fast and not self.active_tasks:
             t_done = active.status == RunStatus.COMPLETED
             t_aborted = active.status in (RunStatus.ABORTED, RunStatus.FAILED)
-            post_phase = self._activity_indicator(active) is not None
-            holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
             raw_hw = (
                 metrics.get("holdouts_workers")
                 if isinstance(metrics.get("holdouts_workers"), dict)
@@ -6097,6 +6098,51 @@ class MachinaTUI(App[None]):
                 if isinstance(metrics.get("planning_workers"), dict)
                 else {}
             )
+            beyonder_msg = ""
+            for k, v in raw_pw.items():
+                if "beyonder" in str(k).lower() or "dag" in str(k).lower():
+                    msg_s = str(v or "").strip()
+                    if msg_s:
+                        beyonder_msg = msg_s
+            if not beyonder_msg and not raw_hw:
+                beyonder_msg = (
+                    "Stopped"
+                    if t_aborted
+                    else (
+                        "Completed"
+                        if t_done
+                        else "Splitting request into parallel tasks for Tester ∥ Exec"
+                    )
+                )
+            if beyonder_msg and not raw_hw:
+                b_hdr = Text(justify="center")
+                if t_aborted:
+                    b_hdr.append("■ ", style="#f38ba8")
+                    b_hdr.append("Beyonder", style="bold #fbbf24")
+                    b_hdr.append("  ·  ", style="#52525b")
+                    b_hdr.append("Stopped", style="#f38ba8")
+                elif t_done:
+                    b_hdr.append("✓ ", style="#a6e3a1")
+                    b_hdr.append("Beyonder", style="bold #fbbf24")
+                    b_hdr.append("  ·  ", style="#52525b")
+                    b_hdr.append("Completed", style="#a6e3a1")
+                else:
+                    b_hdr.append("✦ ", style="#fbbf24")
+                    b_hdr.append("Beyonder", style="bold #fbbf24")
+                    b_hdr.append("  ·  ", style="#52525b")
+                    b_hdr.append_text(
+                        self._shimmer_text(
+                            beyonder_msg,
+                            self._shimmer_frame,
+                            dots=True,
+                            palette="amber",
+                        )
+                    )
+                blocks.append(b_hdr)
+                blocks.append(Rule(style="#3f3f46"))
+                return Group(*blocks)
+            post_phase = self._activity_indicator(active) is not None
+            holdouts_status = str(metrics.get("holdouts_status") or "").strip().lower()
             orch_status: dict[str, str] = {}
             raw_orch = metrics.get("orchestrator_status")
             if isinstance(raw_orch, dict):
@@ -7014,7 +7060,7 @@ class MachinaTUI(App[None]):
                 ph.append("  ✦ ", style="#c4b5fd")
                 ph.append_text(
                     self._shimmer_text(
-                        "Tester & Exec Orchestrators are working on tasks",
+                        "Beyonder is splitting tasks for Tester ∥ Exec",
                         self._shimmer_frame,
                         dots=True,
                         palette="purple",
@@ -10415,7 +10461,7 @@ class MachinaTUI(App[None]):
                 self._set_fast_mode(True)
                 self._show(
                     Text(
-                        "⚡ Fast Mode ON — Beyonder fast-splits tasks (no approval wait), isolated Tester ∥ Exec, 1-pass review.",
+                        "⚡ Fast Mode ON — planning disabled, 1 anti-slop pass.",
                         style="#fbbf24",
                     )
                 )

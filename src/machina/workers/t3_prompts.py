@@ -174,7 +174,7 @@ def build_beyonder_fast_split_prompt(
         "there is ZERO test leakage):\n"
         f'1. IMMEDIATELY call `machina_set_title(run_id="{run_id}", title="<short 3-6 word title>")` '
         "(max 45 chars) and emit "
-        f'`machina_fast_status(run_id="{run_id}", worker="dag", message="Beyonder splitting request into parallel tasks…")`.\n'
+        f'`machina_fast_status(run_id="{run_id}", worker="beyonder", message="Beyonder splitting request into parallel tasks…")`.\n'
         "2. Quickly inspect only the relevant files in the repository so your file paths and "
         "function signatures are 100% accurate.\n"
         "3. Split the request into minimal, parallelizable tasks (`T1`, `T2`, …) with "

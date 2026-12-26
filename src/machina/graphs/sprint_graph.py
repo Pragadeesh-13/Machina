@@ -512,16 +512,40 @@ def build_sprint_graph(
         if not plan_thread_id:
             return {"status": "failed", "error": "Planner dispatch returned no thread id."}
         await _set_metric(run_id, "plan_thread_id", plan_thread_id)
-        await _set_metric(run_id, "orchestrator_state", "planning")
-        await _set_worker(
-            run_id,
-            "planner",
-            role="planner",
-            thread_id=plan_thread_id,
-            status="running",
-            provider=str(state.get("provider") or ""),
-            model=str(state.get("model") or ""),
-        )
+        await _set_metric(run_id, "orchestrator_state", "beyonder_split" if is_fast_mode else "planning")
+        if is_fast_mode:
+            await _set_worker(
+                run_id,
+                "beyonder",
+                role="beyonder",
+                thread_id=plan_thread_id,
+                status="running",
+                provider=str(state.get("provider") or ""),
+                model=str(state.get("model") or ""),
+            )
+            await _event(
+                run_id,
+                "orchestrator_code_review_dispatched",
+                {"thread_id": plan_thread_id, "role": "beyonder_fast_split"},
+            )
+            with contextlib.suppress(Exception):
+                async with metrics_lock:
+                    await engine.record_run_output(
+                        run_id,
+                        "Splitting request into parallel tasks for isolated Tester ∥ Exec…",
+                        role="status",
+                        agent="beyonder",
+                    )
+        else:
+            await _set_worker(
+                run_id,
+                "planner",
+                role="planner",
+                thread_id=plan_thread_id,
+                status="running",
+                provider=str(state.get("provider") or ""),
+                model=str(state.get("model") or ""),
+            )
         await _event(
             run_id,
             "orchestrator_plan_dispatched",
@@ -548,7 +572,11 @@ def build_sprint_graph(
             await _event(run_id, "orchestrator_plan_timeout", {"thread_id": plan_thread_id, "error": str(exc)})
             return {"status": "failed", "error": str(exc)}
 
-        await _set_worker(run_id, "planner", status=snapshot.status)
+        await _set_worker(
+            run_id,
+            "beyonder" if is_fast_mode else "planner",
+            status=snapshot.status,
+        )
 
         refreshed = await store.get_run(run_id)
         tasks = await store.list_tasks(run_id)
@@ -574,6 +602,16 @@ def build_sprint_graph(
             "orchestrator_plan_completed",
             {"thread_id": plan_thread_id, "task_ids": [t.id for t in tasks]},
         )
+        if is_fast_mode:
+            with contextlib.suppress(Exception):
+                t_labels = ", ".join(t.id for t in tasks)
+                async with metrics_lock:
+                    await engine.record_run_output(
+                        run_id,
+                        f"✓ Split into {len(tasks)} task(s) ({t_labels}) — launching Tester ∥ Exec…",
+                        role="status",
+                        agent="beyonder",
+                    )
         return {
             "plan_thread_id": plan_thread_id,
             "plan_status": refreshed.status.value if refreshed else "awaiting_approval",

@@ -20,6 +20,7 @@ from typing import Any, ClassVar
 
 import psycopg
 from rich import box
+from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
@@ -98,6 +99,9 @@ LOGO_MEDIUM = [
 ]
 
 _BRAND_PURPLE = "#8b5cf6"
+_DELETE_RUN_ICON: str = "🗑"
+_ONGOING_GLYPHS: tuple[str, ...] = ("✦", "✧", "⋆", "✧")
+_ONGOING_GLYPH_STYLES: tuple[str, ...] = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
 _BRAND_SHADOW = "#2e1065"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
@@ -1199,6 +1203,7 @@ class MachinaTUI(App[None]):
         self._last_board_key: tuple[Any, ...] | None = None
         self._refresh_gen: int = 0
         self._sidebar_run_lines: list[tuple[int, int, str]] = []
+        self._sidebar_delete_targets: list[tuple[int, int, int, str]] = []
         self._sidebar_start_pg_line: int | None = None
         self._sidebar_ongoing_header_line: int | None = None
         self._sidebar_completed_header_line: int | None = None
@@ -2629,7 +2634,7 @@ class MachinaTUI(App[None]):
                 return name
         return None
 
-    def _click_hits_sidebar_run(self, event: events.MouseEvent) -> str | None:
+    def _sidebar_click_coords(self, event: events.MouseEvent) -> tuple[int, int] | None:
         sidebar_content = self.query_one("#sidebar-content", Static)
         if not sidebar_content.display:
             return None
@@ -2639,6 +2644,47 @@ class MachinaTUI(App[None]):
         if not sidebar_content.region.contains(int(event.screen_x), int(event.screen_y)):
             return None
         line_idx = int(event.screen_y) - sidebar_content.region.y
+        col_idx = int(event.screen_x) - sidebar_content.region.x
+        return (line_idx, col_idx)
+
+    def _click_hits_sidebar_delete(self, event: events.MouseEvent) -> str | None:
+        coords = self._sidebar_click_coords(event)
+        if coords is None:
+            return None
+        line_idx, col_idx = coords
+        for t_line, col_start, col_end, run_id in self._sidebar_delete_targets:
+            if line_idx == t_line and col_start <= col_idx < col_end:
+                return run_id
+        return None
+
+    async def _delete_completed_run(self, run_id: str) -> bool:
+        run = next((r for r in self.runs if r.id == run_id), None)
+        if run is None or not self._is_completed_run(run):
+            return False
+        label = run.title or run.id
+        try:
+            await self._with_store(lambda s: s.delete_run(run.id))
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Could not delete {label}: {exc}", style="#f38ba8"))
+            return False
+        self.runs = [r for r in self.runs if r.id != run.id]
+        if self.active_run_id == run.id:
+            self.active_run_id = None
+            self.active_stories = []
+            self.active_tasks = []
+            self.active_gates = []
+            self.active_events = []
+            self._last_detail_key = None
+        await self._refresh_state()
+        self._update_sidebar(force=True)
+        self._show(Text(f"✓ Deleted {label}", style="#a6e3a1"))
+        return True
+
+    def _click_hits_sidebar_run(self, event: events.MouseEvent) -> str | None:
+        coords = self._sidebar_click_coords(event)
+        if coords is None:
+            return None
+        line_idx, _col_idx = coords
         for start_line, end_line, run_id in self._sidebar_run_lines:
             if start_line <= line_idx <= end_line:
                 return run_id
@@ -2845,6 +2891,11 @@ class MachinaTUI(App[None]):
         if group_hit == "completed":
             self._completed_expanded = not self._completed_expanded
             self._update_sidebar(force=True)
+            return
+        delete_run_id = self._click_hits_sidebar_delete(event)
+        if delete_run_id is not None:
+            self.screen.set_focus(None)
+            await self._delete_completed_run(delete_run_id)
             return
         run_id = self._click_hits_sidebar_run(event)
         if run_id is not None:
@@ -3367,15 +3418,13 @@ class MachinaTUI(App[None]):
             self._shimmer_frame if has_shimmering else None,
         )
 
-    def _update_sidebar(self, *, force: bool = False) -> None:
-        render_key = self._sidebar_render_key()
-        if not force and render_key == self._last_sidebar_key:
-            return
-        self._last_sidebar_key = render_key
+    def _sidebar_width(self) -> int:
+        try:
+            return max(24, self.query_one("#sidebar").size.width)
+        except Exception:  # noqa: BLE001
+            return 30
 
-        ongoing_glyphs = ("✦", "✧", "⋆", "✧")
-        ongoing_glyph_styles = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
-        txt = Text(no_wrap=True, overflow="ellipsis")
+    def _append_sidebar_system_status(self, txt: Text) -> None:
         txt.append("SYSTEM\n", style="bold #a78bfa")
         txt.append("● ", style="#a6e3a1" if self.pg_online else "#f38ba8")
         txt.append("Postgres ", style="#e4e4e7")
@@ -3399,113 +3448,229 @@ class MachinaTUI(App[None]):
             style="#a6e3a1" if self.docker_version else "#f38ba8",
         )
 
+    def _sidebar_run_status_glyph(
+        self,
+        r: RunRecord,
+        *,
+        is_active: bool,
+        is_active_stage: bool,
+    ) -> tuple[str, str]:
+        if r.status == RunStatus.AWAITING_APPROVAL:
+            return ("◆ ", "#c4b5fd")
+        if is_active_stage:
+            glyph = _ONGOING_GLYPHS[self._shimmer_frame % len(_ONGOING_GLYPHS)]
+            g_style = _ONGOING_GLYPH_STYLES[self._shimmer_frame % len(_ONGOING_GLYPH_STYLES)]
+            return (f"{glyph} ", g_style)
+        if r.status == RunStatus.COMPLETED:
+            return ("✓ ", "#a6e3a1")
+        if r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            return ("✗ ", "#f38ba8")
+        if is_active:
+            return ("▶ ", _BRAND_PURPLE)
+        return ("  ", "#52525b")
+
+    def _append_sidebar_run_title(
+        self,
+        txt: Text,
+        r: RunRecord,
+        *,
+        start_line: int,
+        is_active: bool,
+        is_fast: bool,
+        show_delete: bool,
+        sb_width: int,
+    ) -> None:
+        title_pending = (
+            r.status in (RunStatus.PLANNING, RunStatus.RUNNING)
+            and not bool((r.baseline_metrics or {}).get("title_generated"))
+            and (r.status == RunStatus.PLANNING or is_fast)
+        )
+        label = "Generating title…" if title_pending else (r.title or r.id)
+        prefix_cols = 4 if is_fast else 2
+        if show_delete:
+            suffix_cols = cell_len(f" {_DELETE_RUN_ICON}")
+            max_len = max(12, sb_width - prefix_cols - suffix_cols - 1)
+        else:
+            max_len = max(18, sb_width - prefix_cols - 3)
+        short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
+        title_style = "bold #f4f4f5" if is_active else "#a1a1aa"
+        if not show_delete:
+            txt.append(f"{short_label}\n", style=title_style)
+            return
+        txt.append(f"{short_label} ", style=title_style)
+        title_line_prefix = txt.plain.rsplit("\n", 1)[-1]
+        col_start = cell_len(title_line_prefix)
+        txt.append(_DELETE_RUN_ICON, style="#71717a")
+        col_end = col_start + cell_len(_DELETE_RUN_ICON)
+        self._sidebar_delete_targets.append((start_line, col_start, col_end, r.id))
+        txt.append("\n")
+
+    def _append_sidebar_subline_status(
+        self,
+        txt: Text,
+        r: RunRecord,
+        *,
+        is_active: bool,
+        is_fast: bool,
+        is_active_stage: bool,
+        narrow_sb: bool,
+    ) -> None:
+        activity_indicator = self._activity_indicator(r)
+        if activity_indicator is not None:
+            _act_label, act_color = activity_indicator
+            short_act = "video" if act_color == "#fbbf24" else "PR"
+            txt.append(" · ", style="#52525b")
+            txt.append(f"● {short_act}", style=f"bold {act_color}")
+            return
+        if r.status == RunStatus.COMPLETED or (is_fast and narrow_sb):
+            return
+        txt.append(" · ", style="#52525b")
+        if is_active_stage:
+            txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
+            return
+        if r.status == RunStatus.AWAITING_APPROVAL:
+            txt.append(r.status.value, style="#c4b5fd")
+            return
+        if (r.baseline_metrics or {}).get("aborted_by_user"):
+            txt.append("aborted", style="#f38ba8")
+            return
+        if r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            txt.append(r.status.value, style="#f38ba8")
+            return
+        txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
+
+    def _append_sidebar_run_subline(
+        self,
+        txt: Text,
+        r: RunRecord,
+        *,
+        is_active: bool,
+        is_fast: bool,
+        is_active_stage: bool,
+        sb_width: int,
+    ) -> None:
+        txt.append("  ", style="#52525b")
+        txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
+        r_iter = max(1, int((r.baseline_metrics or {}).get("iteration") or 1))
+        if r_iter > 1:
+            txt.append(" · ", style="#52525b")
+            txt.append(f"R{r_iter}", style="bold #22d3ee")
+        if is_fast:
+            txt.append(" · ", style="#52525b")
+            txt.append("fast", style="#fbbf24")
+        self._append_sidebar_subline_status(
+            txt,
+            r,
+            is_active=is_active,
+            is_fast=is_fast,
+            is_active_stage=is_active_stage,
+            narrow_sb=sb_width < 34,
+        )
+        txt.append("\n")
+
+    def _append_sidebar_run_row(
+        self,
+        txt: Text,
+        r: RunRecord,
+        *,
+        group_key: str,
+        expanded: bool,
+        active: RunRecord | None,
+        sb_width: int,
+    ) -> None:
+        start_line = txt.plain.count("\n")
+        is_active = (not self._new_run_page) and active is not None and r.id == active.id
+        is_fast = self._is_fast_run(r)
+        show_delete = group_key == "completed" and expanded
+        is_active_stage = r.status in (
+            RunStatus.RUNNING,
+            RunStatus.INTEGRATING,
+            RunStatus.DOR_PENDING,
+        )
+        glyph_text, glyph_style = self._sidebar_run_status_glyph(
+            r, is_active=is_active, is_active_stage=is_active_stage
+        )
+        txt.append(glyph_text, style=glyph_style)
+        if is_fast:
+            txt.append("⚡ ", style="bold #fbbf24")
+        self._append_sidebar_run_title(
+            txt,
+            r,
+            start_line=start_line,
+            is_active=is_active,
+            is_fast=is_fast,
+            show_delete=show_delete,
+            sb_width=sb_width,
+        )
+        self._append_sidebar_run_subline(
+            txt,
+            r,
+            is_active=is_active,
+            is_fast=is_fast,
+            is_active_stage=is_active_stage,
+            sb_width=sb_width,
+        )
+        self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
+
+    def _append_sidebar_group(
+        self,
+        txt: Text,
+        group_key: str,
+        heading: str,
+        items: list[RunRecord],
+        *,
+        limit: int,
+        expanded: bool,
+        active: RunRecord | None,
+        sb_width: int,
+    ) -> None:
+        arrow = "▾" if expanded else "▸"
+        txt.append("\n")
+        header_line = txt.plain.count("\n")
+        if group_key == "ongoing":
+            self._sidebar_ongoing_header_line = header_line
+        else:
+            self._sidebar_completed_header_line = header_line
+        txt.append(f"{arrow} {heading} ({len(items)})\n", style="bold #a78bfa")
+        if not expanded:
+            return
+        if not items:
+            txt.append("  none\n", style="#52525b")
+            return
+        for r in items[:limit]:
+            self._append_sidebar_run_row(
+                txt,
+                r,
+                group_key=group_key,
+                expanded=expanded,
+                active=active,
+                sb_width=sb_width,
+            )
+
+    def _update_sidebar(self, *, force: bool = False) -> None:
+        render_key = self._sidebar_render_key()
+        if not force and render_key == self._last_sidebar_key:
+            return
+        self._last_sidebar_key = render_key
+
+        txt = Text(no_wrap=True, overflow="ellipsis")
+        self._append_sidebar_system_status(txt)
+
         ongoing, completed = self._partition_runs()
         active = self._active_run()
+        sb_width = self._sidebar_width()
         self._sidebar_run_lines = []
+        self._sidebar_delete_targets = []
         self._sidebar_ongoing_header_line = None
         self._sidebar_completed_header_line = None
 
-        def _append_group(
-            group_key: str,
-            heading: str,
-            items: list[RunRecord],
-            limit: int,
-            expanded: bool,
-        ) -> None:
-            arrow = "▾" if expanded else "▸"
-            txt.append("\n")
-            header_line = txt.plain.count("\n")
-            if group_key == "ongoing":
-                self._sidebar_ongoing_header_line = header_line
-            else:
-                self._sidebar_completed_header_line = header_line
-            txt.append(f"{arrow} {heading} ({len(items)})\n", style="bold #a78bfa")
-            if not expanded:
-                return
-            if not items:
-                txt.append("  none\n", style="#52525b")
-                return
-            for r in items[:limit]:
-                start_line = txt.plain.count("\n")
-                is_active = (not self._new_run_page) and active is not None and r.id == active.id
-                is_fast = self._is_fast_run(r)
-                title_pending = (
-                    r.status in (RunStatus.PLANNING, RunStatus.RUNNING)
-                    and not bool((r.baseline_metrics or {}).get("title_generated"))
-                    and (r.status == RunStatus.PLANNING or is_fast)
-                )
-                label = "Generating title…" if title_pending else (r.title or r.id)
-                try:
-                    sb_width = max(24, self.query_one("#sidebar").size.width)
-                except Exception:  # noqa: BLE001
-                    sb_width = 30
-                prefix_cols = 4 if is_fast else 2
-                max_len = max(18, sb_width - prefix_cols - 3)
-                short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
-                is_active_stage = r.status in (
-                    RunStatus.RUNNING,
-                    RunStatus.INTEGRATING,
-                    RunStatus.DOR_PENDING,
-                )
-                if r.status == RunStatus.AWAITING_APPROVAL:
-                    txt.append("◆ ", style="#c4b5fd")
-                elif is_active_stage:
-                    glyph = ongoing_glyphs[self._shimmer_frame % len(ongoing_glyphs)]
-                    g_style = ongoing_glyph_styles[self._shimmer_frame % len(ongoing_glyph_styles)]
-                    txt.append(f"{glyph} ", style=g_style)
-                elif r.status == RunStatus.COMPLETED:
-                    txt.append("✓ ", style="#a6e3a1")
-                elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
-                    txt.append("✗ ", style="#f38ba8")
-                elif is_active:
-                    txt.append("▶ ", style=_BRAND_PURPLE)
-                else:
-                    txt.append("  ", style="#52525b")
-
-                if is_fast:
-                    txt.append("⚡ ", style="bold #fbbf24")
-                txt.append(
-                    f"{short_label}\n",
-                    style="bold #f4f4f5" if is_active else "#a1a1aa",
-                )
-                txt.append("  ", style="#52525b")
-                txt.append(r.profile.value, style=self._sidebar_profile_style(r.profile))
-                r_iter = max(1, int((r.baseline_metrics or {}).get("iteration") or 1))
-                if r_iter > 1:
-                    txt.append(" · ", style="#52525b")
-                    txt.append(f"R{r_iter}", style="bold #22d3ee")
-                if is_fast:
-                    txt.append(" · ", style="#52525b")
-                    txt.append("fast", style="#fbbf24")
-                activity_indicator = self._activity_indicator(r)
-                narrow_sb = sb_width < 34
-                if activity_indicator is not None:
-                    _act_label, act_color = activity_indicator
-                    short_act = "video" if act_color == "#fbbf24" else "PR"
-                    txt.append(" · ", style="#52525b")
-                    txt.append(f"● {short_act}", style=f"bold {act_color}")
-                elif r.status != RunStatus.COMPLETED and not (is_fast and narrow_sb):
-                    txt.append(" · ", style="#52525b")
-                    if is_active_stage:
-                        txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
-                    elif r.status == RunStatus.AWAITING_APPROVAL:
-                        txt.append(r.status.value, style="#c4b5fd")
-                    elif (r.baseline_metrics or {}).get("aborted_by_user"):
-                        txt.append("aborted", style="#f38ba8")
-                    elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
-                        txt.append(r.status.value, style="#f38ba8")
-                    else:
-                        txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
-                txt.append("\n")
-                self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
-
-        _append_group("ongoing", "ONGOING", ongoing, limit=6, expanded=self._ongoing_expanded)
-        _append_group(
-            "completed",
-            "COMPLETED",
-            completed,
-            limit=6,
-            expanded=self._completed_expanded,
+        self._append_sidebar_group(
+            txt, "ongoing", "ONGOING", ongoing, limit=6,
+            expanded=self._ongoing_expanded, active=active, sb_width=sb_width,
+        )
+        self._append_sidebar_group(
+            txt, "completed", "COMPLETED", completed, limit=6,
+            expanded=self._completed_expanded, active=active, sb_width=sb_width,
         )
         self._sync_guided_bar()
         self._update_agent_thread_status()

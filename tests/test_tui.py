@@ -3973,6 +3973,336 @@ async def test_tui_continue_completed_fast_run_reopens_and_renders_round_2(
         assert "Round 2" in c.export_text()
 
 
+def _make_sidebar_run(
+    rid: str,
+    title: str,
+    profile: RunProfile,
+    status: RunStatus,
+    *,
+    baseline_metrics: dict[str, object] | None = None,
+) -> RunRecord:
+    return RunRecord(
+        id=rid,
+        title=title,
+        repo_path="/tmp/demo",
+        profile=profile,
+        base_commit="1234567890abcdef",
+        integration_branch=f"machina/{rid}/integration",
+        status=status,
+        baseline_metrics=baseline_metrics or {},
+    )
+
+
+def _find_span_styles(txt: object, needle: str) -> list[str]:
+    from rich.text import Text
+
+    assert isinstance(txt, Text)
+    styles: list[str] = []
+    start = 0
+    while True:
+        idx = txt.plain.find(needle, start)
+        if idx == -1:
+            break
+        end = idx + len(needle)
+        styles.extend(
+            str(span.style)
+            for span in txt.spans
+            if span.start <= idx and span.end >= end
+        )
+        start = idx + 1
+    return styles
+
+
+@pytest.mark.asyncio
+async def test_sidebar_delete_icon_visibility_and_truncation() -> None:
+    """Covers AC-1.1, AC-1.2, AC-1.3, and AC-1.4 for completed-run bin icons."""
+    from rich.cells import cell_len
+    from rich.text import Text
+
+    from machina.tui import _DELETE_RUN_ICON
+
+    runs = [
+        _make_sidebar_run("r-plan", "Plan run", RunProfile.FEATURE, RunStatus.PLANNING),
+        _make_sidebar_run("r-dor", "DoR run", RunProfile.OPTIMIZE, RunStatus.DOR_PENDING),
+        _make_sidebar_run("r-app", "Approve run", RunProfile.FEATURE, RunStatus.AWAITING_APPROVAL),
+        _make_sidebar_run("r-run", "Active run", RunProfile.FEATURE, RunStatus.RUNNING),
+        _make_sidebar_run("r-int", "Merging run", RunProfile.BUGFIX, RunStatus.INTEGRATING),
+        _make_sidebar_run("r-ok", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED),
+        _make_sidebar_run("r-fail", "Fail run", RunProfile.OPTIMIZE, RunStatus.FAILED),
+        _make_sidebar_run("r-abt", "Abort run", RunProfile.FEATURE, RunStatus.ABORTED),
+        _make_sidebar_run(
+            "r-user-abt",
+            "User abort",
+            RunProfile.BUGFIX,
+            RunStatus.FAILED,
+            baseline_metrics={"aborted_by_user": True},
+        ),
+    ]
+
+    store = InMemoryStore()
+    for r in runs:
+        store.runs[r.id] = r
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.runs = runs
+        app._completed_expanded = False
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        sb_widget = app.query_one("#sidebar-content", Static)
+        rendered_collapsed = sb_widget.content
+        assert isinstance(rendered_collapsed, Text)
+        # AC-1.3: collapsed completed group has no icon or delete targets
+        assert app._sidebar_delete_targets == []
+        assert _DELETE_RUN_ICON not in rendered_collapsed.plain
+
+        # AC-1.1 & AC-1.2: expanded completed group shows icon only on completed runs
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        rendered = sb_widget.content
+        assert isinstance(rendered, Text)
+        lines = rendered.plain.split("\n")
+        target_ids = [rid for _, _, _, rid in app._sidebar_delete_targets]
+        assert target_ids == ["r-ok", "r-fail", "r-abt", "r-user-abt"]
+
+        ongoing_ids = {"r-plan", "r-dor", "r-app", "r-run", "r-int"}
+        for start_line, end_line, rid in app._sidebar_run_lines:
+            if rid in ongoing_ids:
+                assert _DELETE_RUN_ICON not in lines[start_line]
+            else:
+                assert lines[start_line].endswith(f" {_DELETE_RUN_ICON}")
+                subline = lines[end_line]
+                if rid == "r-ok":
+                    assert subline == "  bugfix"
+                elif rid == "r-fail":
+                    assert subline == "  optimize · failed"
+                elif rid == "r-abt":
+                    assert subline == "  feature · aborted"
+                elif rid == "r-user-abt":
+                    assert subline == "  bugfix · aborted"
+
+        assert "#71717a" in _find_span_styles(rendered, _DELETE_RUN_ICON)
+        for t_line, col_start, col_end, _rid in app._sidebar_delete_targets:
+            assert col_end == col_start + cell_len(_DELETE_RUN_ICON)
+            prefix = lines[t_line][: lines[t_line].rfind(_DELETE_RUN_ICON)]
+            assert col_start == cell_len(prefix)
+
+        # AC-1.3: zero completed runs yields empty targets and no icon
+        app.runs = [r for r in runs if r.id in ongoing_ids]
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        assert app._sidebar_delete_targets == []
+        empty_rendered = sb_widget.content
+        assert isinstance(empty_rendered, Text)
+        assert _DELETE_RUN_ICON not in empty_rendered.plain
+
+        # AC-1.4: long completed title is truncated with '…' and icon remains visible
+        long_run = _make_sidebar_run(
+            "r-long",
+            "This is a very long completed run title that exceeds sidebar width",
+            RunProfile.FEATURE,
+            RunStatus.COMPLETED,
+        )
+        app.runs = [long_run]
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        long_rendered = sb_widget.content
+        assert isinstance(long_rendered, Text)
+        assert len(app._sidebar_delete_targets) == 1
+        t_line, col_start, col_end, rid = app._sidebar_delete_targets[0]
+        assert rid == "r-long"
+        long_line = long_rendered.plain.split("\n")[t_line]
+        assert "…" in long_line
+        assert long_line.endswith(f" {_DELETE_RUN_ICON}")
+        sb_width = max(24, app.query_one("#sidebar").size.width)
+        assert col_end <= sb_width
+
+
+@pytest.mark.asyncio
+async def test_sidebar_delete_click_non_active_and_selection_preserved() -> None:
+    """Covers AC-2.1 and AC-2.3 (plus hidden sidebar guard)."""
+    from rich.text import Text
+
+    r_active = _make_sidebar_run("r-active", "Active run", RunProfile.FEATURE, RunStatus.RUNNING)
+    r_done = _make_sidebar_run("r-done", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED)
+    r_other = _make_sidebar_run("r-other", "Other done", RunProfile.OPTIMIZE, RunStatus.COMPLETED)
+
+    store = InMemoryStore()
+    for r in (r_active, r_done, r_other):
+        store.runs[r.id] = r
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.runs = [r_active, r_done, r_other]
+        app.active_run_id = "r-active"
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        sb_widget = app.query_one("#sidebar-content", Static)
+        region = sb_widget.region
+
+        # Hidden sidebar returns None from _click_hits_sidebar_delete
+        from textual import events
+
+        t_line, col_start, _col_end, _rid = next(
+            t for t in app._sidebar_delete_targets if t[3] == "r-done"
+        )
+        sidebar = app.query_one("#sidebar")
+        sidebar.display = False
+        fake_evt = events.MouseDown(
+            widget=sb_widget,
+            x=col_start,
+            y=t_line,
+            delta_x=0,
+            delta_y=0,
+            button=1,
+            shift=False,
+            meta=False,
+            ctrl=False,
+            screen_x=region.x + col_start,
+            screen_y=region.y + t_line,
+        )
+        assert app._click_hits_sidebar_delete(fake_evt) is None
+        sidebar.display = True
+
+        # AC-2.3: clicking outside icon columns selects r-done without deleting
+        await pilot.click(offset=(region.x + 2, region.y + t_line))
+        await pilot.pause()
+        assert "r-done" in store.runs
+        assert app.active_run_id == "r-done"
+
+        # Switch back to r-active, then click r-done's bin icon (AC-2.1)
+        app.active_run_id = "r-active"
+        app._update_sidebar(force=True)
+        await pilot.pause()
+        t_line, col_start, _col_end, _rid = next(
+            t for t in app._sidebar_delete_targets if t[3] == "r-done"
+        )
+        await pilot.click(offset=(region.x + col_start, region.y + t_line))
+        await pilot.pause()
+
+        assert "r-done" not in store.runs
+        assert all(r.id != "r-done" for r in app.runs)
+        assert app.active_run_id == "r-active"
+        cmd_log = app.query_one("#command-log", Static).content
+        assert isinstance(cmd_log, Text)
+        assert "✓ Deleted" in cmd_log.plain
+
+
+@pytest.mark.asyncio
+async def test_sidebar_delete_click_active_run_clears_state() -> None:
+    """Covers AC-2.2: deleting the currently selected completed run clears active state."""
+    from rich.text import Text
+
+    r_done = _make_sidebar_run("r-done", "Selected done", RunProfile.BUGFIX, RunStatus.COMPLETED)
+    store = InMemoryStore()
+    store.runs[r_done.id] = r_done
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.runs = [r_done]
+        app.active_run_id = "r-done"
+        app.active_stories = [
+            Story(
+                run_id="r-done",
+                id="S1",
+                title="Story",
+                story_text="As a user",
+                acceptance_criteria=[],
+            )
+        ]
+        app.active_tasks = [
+            TaskRecord(
+                run_id="r-done",
+                id="T1",
+                title="Task",
+                allowed_files=["a.py"],
+                status=TaskStatus.MERGED,
+            )
+        ]
+        app.active_gates = [
+            GateRunRecord(id="g1", run_id="r-done", gate_type=GateType.DOD, passed=True)
+        ]
+        app.active_events = [
+            EventRecord(run_id="r-done", event_type="test", payload={})
+        ]
+        app._last_detail_key = ("stale",)
+        app._completed_expanded = True
+        app._update_sidebar(force=True)
+        await pilot.pause()
+
+        sb_widget = app.query_one("#sidebar-content", Static)
+        region = sb_widget.region
+        t_line, col_start, _col_end, _rid = app._sidebar_delete_targets[0]
+        await pilot.click(offset=(region.x + col_start, region.y + t_line))
+        await pilot.pause()
+
+        assert "r-done" not in store.runs
+        assert app.runs == []
+        assert app.active_run_id is None
+        assert app.active_stories == []
+        assert app.active_tasks == []
+        assert app.active_gates == []
+        assert app.active_events == []
+        assert app._last_detail_key is None
+        cmd_log = app.query_one("#command-log", Static).content
+        assert isinstance(cmd_log, Text)
+        assert "✓ Deleted" in cmd_log.plain
+
+
+@pytest.mark.asyncio
+async def test_delete_completed_run_guards_and_error_handling() -> None:
+    """Covers AC-2.4 and AC-2.5 for _delete_completed_run edge cases."""
+    from rich.text import Text
+
+    r_run = _make_sidebar_run("r-running", "Ongoing run", RunProfile.FEATURE, RunStatus.RUNNING)
+    r_done = _make_sidebar_run("r-done", "Done run", RunProfile.BUGFIX, RunStatus.COMPLETED)
+
+    calls: list[str] = []
+
+    class TrackingStore(InMemoryStore):
+        async def delete_run(self, run_id: str) -> None:
+            calls.append(run_id)
+            raise RuntimeError("db down")
+
+    store = TrackingStore()
+    store.runs[r_run.id] = r_run
+    store.runs[r_done.id] = r_done
+    app = MachinaTUI(store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.runs = [r_run, r_done]
+        app.active_run_id = "r-done"
+
+        # AC-2.4: empty, whitespace, unknown, and ongoing run ids return False without store call
+        for bad_id in ("", "   ", "missing", "r-running"):
+            assert await app._delete_completed_run(bad_id) is False
+        assert calls == []
+        assert len(app.runs) == 2
+        assert app.active_run_id == "r-done"
+
+        # AC-2.5: store error is caught, state preserved, error displayed in #f38ba8
+        assert await app._delete_completed_run("r-done") is False
+        assert calls == ["r-done"]
+        assert any(r.id == "r-done" for r in app.runs)
+        assert app.active_run_id == "r-done"
+        cmd_log = app.query_one("#command-log", Static).content
+        assert isinstance(cmd_log, Text)
+        assert "Could not delete" in cmd_log.plain
+        assert "db down" in cmd_log.plain
+        assert str(cmd_log.style) == "#f38ba8" or "#f38ba8" in _find_span_styles(cmd_log, "Could not delete")
+
+
+
 
 
 

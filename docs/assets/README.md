@@ -2,7 +2,7 @@
 
 Real `1280×720` Playwright captures of the live Machina Textual TUI served via `textual-serve`
 and driven with [`src/machina/demo_effects.py`](../../src/machina/demo_effects.py) (`CinematicPointer`
-cubic-eased cursor, click ripples, and smooth zoom in/out), resized to `1024px` wide and
+cubic-eased cursor and click ripples, with no zoom), resized to `1024px` wide and
 palette-optimized with FFmpeg (`fps=14`, two-pass `palettegen/paletteuse`) with zero startup
 dead air; no mocked UI.
 

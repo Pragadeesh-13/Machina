@@ -32,12 +32,12 @@ AI coding agents write code fast, but left unguided they routinely miss edge cas
 - **Zero self-grading** — an independent Tester agent authors hidden acceptance holdout tests stored outside every coding worktree and mounted read-only inside `network=none` Docker containers. Coding agents can never read or game the grading suite.
 - **Continuous parallel DAG execution** — independent tasks run concurrently in isolated Git worktrees via a `FIRST_COMPLETED` worker pool (no wave barriers): the millisecond a dependency merges, newly unlocked downstream tasks dispatch immediately.
 - **Beyonder (Supreme Orchestrator, Triage & Anti-Slop Reviewer)** — understands every agent's exact permission boundaries. When a task stalls on hidden tests or a base-branch failure outside `allowed_files`, Beyonder diagnoses root cause, guides Exec or Tester—or steps in with elevated authority to fix it directly. After visual verification, Beyonder runs **2-pass** anti-slop cleanup in Normal Mode (**1-pass** in Fast Mode) with automatic rollback if tests fail or code quality does not improve.
-- **Assertion-backed cinematic Playwright PR demos** — before opening the PR, Exec launches the real app/TUI at `1280×720` with [`demo_effects.py`](src/machina/demo_effects.py) (visible cursor, click ripples, smooth zoom), asserts real before→after UI & persisted state transitions, inspects extracted PNG frames, fixes any visual bugs directly on the integration branch, and passes deterministic `ffprobe`/`ffmpeg` quality & worktree hygiene gates.
+- **Assertion-backed cinematic Playwright PR demos** — before opening the PR, Exec launches the real app/TUI at `1280×720` with [`demo_effects.py`](src/machina/demo_effects.py) (visible cursor, click ripples, smooth cursor glides), asserts real before→after UI & persisted state transitions, inspects extracted PNG frames, fixes any visual bugs directly on the integration branch, and passes deterministic `ffprobe`/`ffmpeg` quality & worktree hygiene gates.
 - **Fast Mode & Read-Only Ask Mode** — **Fast Mode** skips Stories/ACs/DoR/DoD approval ceremony while keeping Beyonder task splitting, isolated top-level Tester ∥ parallel Exec threads, Docker holdouts, Playwright visual QA, and 1-pass anti-slop. **Ask Mode** (`Ask` chip or `/ask`) spawns a fresh read-only T3 Code thread for instant codebase Q&A with zero file edits or run ceremony.
 
 ## Demo — Interactive TUI Walkthrough
 
-Real `1280×720` Playwright captures of the live Machina TUI using [`CinematicPointer`](src/machina/demo_effects.py) (smooth cursor glides, click ripples, and smooth zoom in/out).
+Real `1280×720` Playwright captures of the live Machina TUI using [`CinematicPointer`](src/machina/demo_effects.py) (smooth cursor glides and click ripples, with no zoom).
 
 ### 1. New Run, Modes & Read-Only Ask Mode
 
@@ -168,7 +168,7 @@ machina doctor                                             # verify Git, Docker,
 | **Interface** | Interactive Textual TUI (with Git Sync, Ask mode, Fast Mode, multi-line composer & image paste), Typer CLI, and local FastMCP server. |
 | **Orchestration** | Deterministic LangGraph state machines (`sprint_graph.py`), centralized `RunModePolicy`, continuous `FIRST_COMPLETED` DAG pool, and live mid-planning steering. |
 | **Verification Gates** | Docker-isolated (`network=none`) linting, unit tests, per-task scoped read-only holdouts, AST-based static slop detection, and `ffprobe`/`ffmpeg` video & worktree hygiene gates. |
-| **Visual QA &amp; Demos** | Assertion-backed `1280×720` Playwright walkthroughs via `textual-serve` with [`demo_effects.py`](src/machina/demo_effects.py) (eased cursor, click ripples, smooth zoom) and automatic bugfix re-recording. |
+| **Visual QA &amp; Demos** | Assertion-backed `1280×720` Playwright walkthroughs via `textual-serve` with [`demo_effects.py`](src/machina/demo_effects.py) (eased cursor and click ripples, with no zoom) and automatic bugfix re-recording. |
 | **Isolation &amp; Execution** | Per-task Git worktrees (with transient cache exclusion), resource-capped Docker containers, and single-role T3 Code threads (`Plan`, `Tester`, `Exec`, `Beyonder`). |
 | **Persistence &amp; Delivery** | Crash-resumable PostgreSQL state and checkpoints, topological merge queue with conflict rollback, GitHub PR creation, and acceptance-criteria traceability reports. |
 

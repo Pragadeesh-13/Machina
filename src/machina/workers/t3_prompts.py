@@ -226,6 +226,10 @@ def build_task_prompt(
         f"- Edit files only within the worktree and align changes with allowed_files={allowed_files}.\n"
         "- NEVER read, list, or inspect `.machina/runs/<run_id>/holdouts/` or any holdouts path.\n"
         "- Do not create commits with Machina metadata and do not touch other tasks' worktrees.\n"
+        "- Stream brief live milestones via "
+        f'`machina_report_status(run_id="{run_id}", task_id="{task_id}", message="...")` '
+        'as you progress (e.g. `"Reading target files…"`, `"Implementing changes…"`, '
+        '"Running local unit tests…") so the UI never appears idle.\n'
         "- You may run local format/lint/unit checks inside the worktree, but do NOT call "
         "`machina_verify_task`, `machina_merge_task`, `machina_claim_task`, or "
         "`machina_release_task` — the deterministic orchestrator owns those gates.\n"

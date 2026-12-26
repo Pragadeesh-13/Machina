@@ -3975,6 +3975,60 @@ async def test_tui_continue_completed_fast_run_reopens_and_renders_round_2(
         assert "Round 2" in c.export_text()
 
 
+@pytest.mark.asyncio
+async def test_tui_round2_confirm_bar_precedence_and_sidebar_resizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 continuation auto-switches to Overview, shows Confirm/Reject even with pr_url, and sidebar resizer works."""
+    from datetime import UTC, datetime, timedelta
+
+    store = InMemoryStore()
+    now = datetime.now(UTC)
+    run = await store.create_run(
+        RunRecord(
+            id="run-r2-bar",
+            title="Bin icon",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="feat/bin-icon",
+            pr_url="https://github.com/org/repo/pull/40",
+            status=RunStatus.COMPLETED,
+            created_at=now - timedelta(minutes=3),
+            updated_at=now,
+            baseline_metrics={"turns": [{"role": "user", "text": "Round 1"}]},
+        )
+    )
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    monkeypatch.setattr(app, "_launch_langgraph_sprint", lambda *a, **kw: None)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        assert app.query_one("#sidebar-resizer", Static).display is True
+
+        app._new_run_page = False
+        app.active_run_id = run.id
+        app.action_set_tab("report")
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert app.active_tab == "report"
+
+        # Continuing from Report tab must auto-switch back to Overview
+        await app._continue_active_run(app._active_run(), "Add toast")  # type: ignore[arg-type]
+        await pilot.pause()
+        assert app.active_tab == "overview"
+
+        # When Round 2 reaches AWAITING_APPROVAL with existing pr_url, Confirm/Reject MUST show
+        await store.update_run_status(run.id, RunStatus.AWAITING_APPROVAL)
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert app.query_one("#act-approve").display is True
+        assert app.query_one("#act-reject").display is True
+        assert "Plan ready:" in str(app.query_one("#action-label", Static).render())
+        assert app.query_one("#prompt-send", Static).has_class("-stop") is False
+
+
+
 
 
 

@@ -675,46 +675,61 @@ def upload_demo_asset(
         if not shutil.which("gh"):
             return None
         tag = demo_cfg.release_tag
-        view_proc = subprocess.run(
-            ["gh", "release", "view", tag],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if view_proc.returncode != 0:
-            create_proc = subprocess.run(
-                [
-                    "gh",
-                    "release",
-                    "create",
-                    tag,
-                    "--prerelease",
-                    "--title",
-                    "Machina PR Demo Videos",
-                    "--notes",
-                    "Automated demo video assets attached to Machina pull requests.",
-                ],
+        try:
+            view_proc = subprocess.run(
+                ["gh", "release", "view", tag],
                 cwd=repo_path,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
                 check=False,
             )
-            if create_proc.returncode != 0:
-                return None
+            if view_proc.returncode != 0:
+                create_proc = subprocess.run(
+                    [
+                        "gh",
+                        "release",
+                        "create",
+                        tag,
+                        "--prerelease",
+                        "--title",
+                        "Machina PR Demo Videos",
+                        "--notes",
+                        "Automated demo video assets attached to Machina pull requests.",
+                    ],
+                    cwd=repo_path,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                )
+                if create_proc.returncode != 0:
+                    return None
 
-        with tempfile.TemporaryDirectory(prefix="machina-asset-") as tmp_dir:
-            named_asset = Path(tmp_dir) / asset_name
-            shutil.copy2(video_path, named_asset)
-            up_proc = subprocess.run(
-                ["gh", "release", "upload", tag, str(named_asset), "--clobber"],
-                cwd=repo_path,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if up_proc.returncode != 0:
-                return None
+            with tempfile.TemporaryDirectory(prefix="machina-asset-") as tmp_dir:
+                named_asset = Path(tmp_dir) / asset_name
+                shutil.copy2(video_path, named_asset)
+                up_proc = subprocess.run(
+                    ["gh", "release", "upload", tag, str(named_asset), "--clobber"],
+                    cwd=repo_path,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                    check=False,
+                )
+                if up_proc.returncode != 0:
+                    return None
+        except (OSError, subprocess.SubprocessError):
+            return None
         return f"https://github.com/{gh_repo}/releases/download/{tag}/{asset_name}"
 
     if demo_cfg.upload_strategy == "media_branch":

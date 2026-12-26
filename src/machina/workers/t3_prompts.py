@@ -169,28 +169,27 @@ def build_beyonder_fast_split_prompt(
         f"{continuation_note}"
         f"User request:\n{intent}\n\n"
         f"{title_note}"
-        "FAST MODE — BE CONCISE AND FAST (skip lengthy Agile story/AC/DoR ceremony; Machina "
-        "will auto-approve immediately and launch separate isolated Tester ∥ Exec threads so "
-        "there is ZERO test leakage):\n"
+        "FAST MODE — ZERO AGILE CEREMONY (NO user stories, NO acceptance criteria, NO DoR, "
+        "NO DoD, NO Plan Orchestrator, NO human approval wait). Machina will immediately launch "
+        "separate isolated Tester ∥ Exec threads so there is ZERO test leakage:\n"
         f'1. IMMEDIATELY call `machina_set_title(run_id="{run_id}", title="<short 3-6 word title>")` '
-        "(max 45 chars) and emit "
-        f'`machina_fast_status(run_id="{run_id}", worker="beyonder", message="Beyonder splitting request into parallel tasks…")`.\n'
+        "(max 45 chars).\n"
         "2. Quickly inspect only the relevant files in the repository so your file paths and "
         "function signatures are 100% accurate.\n"
         "3. Split the request into minimal, parallelizable tasks (`T1`, `T2`, …) with "
         "non-overlapping `allowed_files` and `depends_on` only for real dependencies. Emit "
-        f'`machina_plan_task(run_id="{run_id}", task_id="T1", title="...")` as you define each task.\n'
+        f'`machina_plan_task(run_id="{run_id}", task_id="T1", title="...")` as you assign each task.\n'
         "4. Write a concise, unambiguous `contract` (exact signatures, key edge cases, error types) "
         "so both the isolated Tester thread and Exec threads share one source of truth.\n"
-        "5. OMIT `holdouts` — a separate top-level Tester thread writes hidden holdout tests.\n\n"
+        "5. OMIT `holdouts`, pass `stories=[]`, `definition_of_ready=[]`, and `definition_of_done=[]` "
+        "— a separate top-level Tester thread writes hidden tests immediately.\n\n"
         f'Call `machina_submit_plan(run_id="{run_id}", repo_path="{repo_path}", '
         f'profile="{profile}", title=<short 3-6 word title>, intent=<request>, '
-        "stories=[<1-3 brief stories with key ACs>], contract=..., tasks=..., "
-        'definition_of_ready=["Fast Mode — auto-approved"], '
-        "definition_of_done=[<concise verification checks>])` using the Machina MCP server "
+        "stories=[], contract=..., tasks=..., "
+        "definition_of_ready=[], definition_of_done=[])` using the Machina MCP server "
         f'(or write `{repo_path}/.machina/runs/{run_id}/plan_payload.json` and run '
         f'`machina _submit-plan --file "{repo_path}/.machina/runs/{run_id}/plan_payload.json"`).\n'
-        "After `machina_submit_plan` succeeds, reply with a one-sentence summary and stop immediately."
+        "After `machina_submit_plan` succeeds, reply with one short sentence and stop immediately."
     )
 
 

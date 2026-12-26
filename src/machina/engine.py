@@ -344,11 +344,15 @@ class MachinaEngine:
             },
         )
 
+        is_fast_submit = self._is_fast_run(existing_run)
         story_lbl = "story" if len(stories) == 1 else "stories"
         task_lbl = "task" if len(tasks) == 1 else "tasks"
 
-        await self.store.update_run_status(rid, RunStatus.AWAITING_APPROVAL)
-        await self.store.append_event(rid, "plan_ready_for_review", {})
+        if is_fast_submit:
+            await self.approve_run(rid, approved=True)
+        else:
+            await self.store.update_run_status(rid, RunStatus.AWAITING_APPROVAL)
+            await self.store.append_event(rid, "plan_ready_for_review", {})
         effective_title = (
             str(title).strip()
             if title and str(title).strip()
@@ -358,9 +362,10 @@ class MachinaEngine:
             await self.store.update_run_title(rid, effective_title[:60])
 
         def _apply_plan_ready(upd_metrics: dict[str, Any]) -> None:
-            upd_metrics["plan_status"] = (
-                "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
-            )
+            if not is_fast_submit:
+                upd_metrics["plan_status"] = (
+                    "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
+                )
             upd_metrics["definition_of_ready"] = dor_items
             upd_metrics["definition_of_done"] = dod_items
             if holdouts_map:
@@ -380,23 +385,24 @@ class MachinaEngine:
                 upd_metrics.pop("pr_merged", None)
 
         await self._mutate_metrics(rid, _apply_plan_ready)
-        await self.record_run_output(
-            rid,
-            (
-                f"Plan is ready (**{len(stories)} {story_lbl}**, **{len(tasks)} {task_lbl}**).\n\n"
-                "Please review the **Stories & ACs** and **DoR & DoD** tabs, then click "
-                "**Confirm** to start execution — or type any changes you want below."
-            ),
-            role="assistant",
-            model="planner",
-            agent="planner",
-        )
+        if not is_fast_submit:
+            await self.record_run_output(
+                rid,
+                (
+                    f"Plan is ready (**{len(stories)} {story_lbl}**, **{len(tasks)} {task_lbl}**).\n\n"
+                    "Please review the **Stories & ACs** and **DoR & DoD** tabs, then click "
+                    "**Confirm** to start execution — or type any changes you want below."
+                ),
+                role="assistant",
+                model="planner",
+                agent="planner",
+            )
         return {
             "run_id": rid,
             "integration_branch": integration_branch,
             "base_commit": base_commit,
-            "status": RunStatus.AWAITING_APPROVAL.value,
-            "awaiting_approval": True,
+            "status": (RunStatus.RUNNING if is_fast_submit else RunStatus.AWAITING_APPROVAL).value,
+            "awaiting_approval": not is_fast_submit,
         }
 
     async def run_dor(self, run_id: str) -> dict[str, Any]:
@@ -892,13 +898,20 @@ class MachinaEngine:
         else:
             planned[existing_idx] = item
         metrics["planned_tasks"] = planned[-100:]
-        status_text = " ".join(
-            str(message or f"Drafted task {clean_id}: {clean_title}").splitlines()
-        ).strip()[:260]
+        is_fast = self._is_fast_run(run)
+        default_msg = (
+            f"Assigned {clean_id}: {clean_title}"
+            if is_fast
+            else f"Drafted task {clean_id}: {clean_title}"
+        )
+        status_text = " ".join(str(message or default_msg).splitlines()).strip()[:260]
         if status_text:
             metrics["status_message"] = status_text
             self._append_status_turn(
-                metrics, agent="planner", task_id=None, text=status_text
+                metrics,
+                agent="beyonder" if is_fast else "planner",
+                task_id=None,
+                text=status_text,
             )
         await self.store.update_run_metrics(run_id, metrics)
         await self.store.append_event(

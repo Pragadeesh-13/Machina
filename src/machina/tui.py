@@ -2698,6 +2698,9 @@ class MachinaTUI(App[None]):
             gates_tab = self.query_one("#tab-gates", Static)
             diff_tab = self.query_one("#tab-diff", Static)
             pr_tab = self.query_one("#tab-pr", Static)
+            hide_agile_tabs = active is not None and self._is_fast_run(active)
+            stories_tab.display = not hide_agile_tabs
+            gates_tab.display = not hide_agile_tabs
             verifying_active = (
                 active is not None
                 and not self._is_completed_run(active)
@@ -7042,6 +7045,8 @@ class MachinaTUI(App[None]):
                     exec_rows.append(row)
 
             for (grp, row_id), wv_str in worker_status_by_key.items():
+                if "beyonder" in row_id.lower():
+                    continue
                 if (grp, row_id) in seen_row_keys:
                     continue
                 seen_row_keys.add((grp, row_id))
@@ -9432,6 +9437,7 @@ class MachinaTUI(App[None]):
                     await self._with_store(_reopen_fast)
                     await self._refresh_state(force=True)
             self._new_run_page = False
+            self._show("")
             self.active_run_id = rid
             self.active_stories = []
             self.active_tasks = []

@@ -313,42 +313,66 @@ def _build_pr_video_thread_prompt(
     out_path: Path,
 ) -> str:
     plan_dir = repo_path / ".machina" / "runs" / run.id
+    branch_name = run.integration_branch if stage == "after" else run.base_commit
+    can_fix = stage == "after"
+    fix_instructions = (
+        "4. **FIX ANY ISSUES YOU SEE & RE-RECORD:** If while running the feature OR while "
+        "visually inspecting the recorded video you spot ANY bug, crash, layout glitch, "
+        "missing icon/button, wrong behavior, or broken recording:\n"
+        f'   - Immediately report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
+        'message="Visual issue found — fixing & re-recording…")`.\n'
+        f"   - Fix the root cause directly inside `{worktree_path}` (checked out on `{branch_name}`), "
+        "re-run the relevant unit tests to confirm green, commit your fix cleanly on that branch, "
+        "re-record the demo video, and visually re-inspect it until ZERO issues remain.\n"
+        if can_fix
+        else (
+            "4. Do NOT modify tracked source files for the baseline `before` recording — only "
+            "record the existing behavior cleanly and visually inspect the video.\n"
+        )
+    )
     return (
         "Continue in this same execution thread — do NOT spawn a separate/dedicated "
         "video-recording subagent.\n\n"
         f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
-        f"merged all tasks and is now opening the PR. Before that single PR opens, record "
-        f"the `{stage}` PR demo video ({heading}) yourself in this thread.\n\n"
-        "Stream live progress updates to the Machina TUI at each step via "
+        f"merged all tasks. Before Machina prepares the PR, YOU must run a **live visual "
+        f"verification & demo recording** for the `{stage}` stage ({heading}) in this thread.\n\n"
+        "Stream clear live progress updates to the Machina TUI at every step via "
         f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
-        f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable): '
-        "e.g. \"Starting app for PR video…\", \"Recording feature walkthrough…\", "
-        "\"Encoding MP4…\", and \"✓ PR video ready\".\n\n"
-        f"The finished code is checked out in the detached worktree `{worktree_path}` "
-        f"at `{run.integration_branch if stage == 'after' else run.base_commit}`. "
+        f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable):\n'
+        '- `"Launching feature for visual verification…"`\n'
+        '- `"Recording feature walkthrough…"`\n'
+        '- `"Inspecting recorded video for visual issues…"`\n'
+        '- (if an issue is found) `"Visual issue found — fixing & re-recording…"`\n'
+        '- ONLY after visual inspection passes with zero issues: `"✓ Visual verification & PR video ready"`\n\n'
+        f"The code is checked out in `{worktree_path}` at `{branch_name}`. "
         f"Read the run plan in `{plan_dir}` (`contract.md`, `stories.yaml`, and "
-        f"`tasks.yaml`) to understand the exact behavior added or fixed by this run. "
+        f"`tasks.yaml`) to verify the exact behavior added or fixed. "
         f"Make sure the app/CLI you launch actually runs the code from `{worktree_path}` "
-        f"(not the original checkout `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
-        "Your ONLY job right now is to actually launch and USE the implemented feature "
-        "end-to-end and record that real usage as a clean demo video:\n"
-        "- Exercise the feature's primary user flow and the concrete behavior changed by "
-        "this run. Do NOT record a generic Machina tour, a canned `/threads` walkthrough, "
-        "or a fake demo unrelated to the feature.\n"
-        "- If this is a web app, start its server and drive the real UI with browser "
-        "automation (Playwright if available) or another reliable screen capture. If it is "
-        "a CLI/TUI/desktop app, script real commands/interactions and capture the terminal "
-        "with VHS/ffmpeg or equivalent.\n"
-        "- Keep the final clip concise (roughly 10–30 seconds) and clean: no initial blank "
-        "or black frames, no idle shell/startup delay; wait for the app/feature to appear "
-        "before recording and trim any leading blank frames with `ffmpeg`.\n"
-        f"- Write the final MP4 (H.264/yuv420p preferred) to exactly: `{out_path}`. "
-        "Ensure the file exists, is non-empty, and starts on visible feature content "
-        "before you finish.\n"
-        "- Do not modify tracked source files in the worktree, do not commit or push "
-        "anything, and do not open/comment on a PR — Machina opens the single PR "
-        "immediately after you finish writing the video.\n\n"
-        "Reply with the output path and one sentence describing what the video shows."
+        f"(not `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
+        "Follow these mandatory rules:\n"
+        "1. **LAUNCH THE REAL APP / UI:** You must actually launch and USE the implemented "
+        "feature end-to-end and record that real usage:\n"
+        "   - For web apps: start the real server and drive it with Playwright/browser capture.\n"
+        "   - For TUI / Textual / CLI apps: launch the REAL interactive TUI/CLI inside VHS "
+        "or `textual-serve` + Playwright so the video shows the actual rendered UI and user "
+        "interaction.\n"
+        "   - **NEVER record raw Python `repr()`, Rich `Segment(...)` / `RichVisual(...)` "
+        "dumps, pytest stdout logs, tracebacks, or static/blank screens.** Do NOT record a "
+        "generic Machina tour or a fake demo unrelated to the feature.\n"
+        f"2. **WRITE CLEAN MP4:** Keep the clip concise (10–30s) with no initial blank "
+        f"or black frames (trim any leading blank frames), and write the H.264/yuv420p "
+        f"MP4 to exactly: `{out_path}`.\n"
+        "3. **MANDATORY VISUAL SELF-REVIEW:** After writing the MP4, extract 2–3 key frames "
+        "(e.g. via `ffmpeg` PNG snapshots at ~20%, 50%, 80%) or read the MP4 directly and "
+        "**inspect what the video actually shows** to confirm:\n"
+        "   - Real rendered UI/output is clearly visible (zero raw `Segment(...)`, `repr()`, "
+        "blank frames, or crashes).\n"
+        "   - The implemented feature actually works visibly as specified in the ACs.\n"
+        f"{fix_instructions}"
+        "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
+        "single PR immediately after your visual verification finishes with zero issues.\n\n"
+        "Reply with the output path, what you visually verified in the frames, and whether "
+        "any visual issue was fixed."
     )
 
 
@@ -404,11 +428,30 @@ def _record_via_exec_thread(
         return None, f"PR video request to exec thread failed: {exc}"
 
     thread_id = str(getattr(result, "thread_id", "") or exec_thread_id)
-    deadline = time.monotonic() + max(1, demo_cfg.timeout_seconds)
+    effective_timeout = max(1, int(demo_cfg.timeout_seconds))
+    deadline = time.monotonic() + effective_timeout
     last_thread_check = 0.0
     last_seen_size = -1
     stable_ticks = 0
+    saw_live_thread = False
     while time.monotonic() < deadline:
+        now = time.monotonic()
+        if dispatch_fn is None and thread_id and (now - last_thread_check) >= 3.0:
+            last_thread_check = now
+            snap = None
+            with suppress(Exception):
+                from machina.t3_runtime import show_t3_thread_snapshot
+
+                snap = show_t3_thread_snapshot(thread_id)
+            if snap is not None:
+                saw_live_thread = True
+                if snap.is_terminal:
+                    if out_path.exists() and out_path.stat().st_size > 0:
+                        return out_path, ""
+                    return (
+                        None,
+                        f"Exec agent (thread {thread_id}) finished without producing {out_path.name}.",
+                    )
         if out_path.exists():
             try:
                 cur_size = out_path.stat().st_size
@@ -416,41 +459,27 @@ def _record_via_exec_thread(
                 cur_size = 0
             if cur_size > 0:
                 if dispatch_fn is not None:
-                    # Synthetic/unit-test dispatchers write the file synchronously.
                     return out_path, ""
-                if cur_size == last_seen_size:
-                    stable_ticks += 1
-                else:
-                    last_seen_size = cur_size
-                    stable_ticks = 0
-                # Wait for 2s of stable file size (or thread completion below) so we
-                # never grab a half-encoded MP4 while ffmpeg is still writing.
-                if stable_ticks >= 4:
-                    return out_path, ""
-        # If using the real T3 dispatcher and the thread already finished its turn,
-        # return immediately (with the file if present, or early-exit without waiting 300s).
-        now = time.monotonic()
-        if dispatch_fn is None and thread_id and (now - last_thread_check) >= 4.0:
-            last_thread_check = now
-            snap = None
-            with suppress(Exception):
-                from machina.t3_runtime import show_t3_thread_snapshot
-
-                snap = show_t3_thread_snapshot(thread_id)
-            if snap is not None and snap.is_terminal:
-                if out_path.exists() and out_path.stat().st_size > 0:
-                    return out_path, ""
-                return (
-                    None,
-                    f"Exec agent (thread {thread_id}) finished without producing {out_path.name}.",
-                )
+                # Only fall back to file-size stability when no live T3 thread snapshot
+                # is available (e.g. mocked unit tests); for real T3 threads, wait for
+                # `snap.is_terminal` so Exec finishes visual inspection & any self-fix.
+                if not saw_live_thread:
+                    if cur_size == last_seen_size:
+                        stable_ticks += 1
+                    else:
+                        last_seen_size = cur_size
+                        stable_ticks = 0
+                    if stable_ticks >= 4:
+                        return out_path, ""
         time.sleep(0.5)
+    if out_path.exists() and out_path.stat().st_size > 0:
+        return out_path, ""
     detail = f" (thread {thread_id})" if thread_id else ""
     return (
         None,
         (
             f"Exec agent{detail} did not produce the PR video {out_path.name} within "
-            f"{demo_cfg.timeout_seconds}s."
+            f"{effective_timeout}s."
         ),
     )
 
@@ -763,7 +792,21 @@ def record_run_demos(
 
     artifacts: list[DemoArtifact] = []
     for stage, git_ref, heading in planned_demo_stages(run.profile, run):
-        wt_path = wm.create_detached_worktree(run.id, f"_demo_{stage}", git_ref)
+        wt_path: Path | None = None
+        if stage == "after" and wm.branch_exists(git_ref):
+            # Check out the actual integration branch so Exec can commit any visual
+            # bugfix discovered while recording/inspecting the demo video.
+            from machina.config import worktrees_dir
+
+            branch_wt = worktrees_dir(repo_path, run.id) / f"_demo_{stage}"
+            branch_wt.parent.mkdir(parents=True, exist_ok=True)
+            if branch_wt.exists():
+                wm.remove_worktree(branch_wt)
+            proc = wm._git(["worktree", "add", str(branch_wt), git_ref], check=False)
+            if proc.returncode == 0 and branch_wt.exists():
+                wt_path = branch_wt
+        if wt_path is None:
+            wt_path = wm.create_detached_worktree(run.id, f"_demo_{stage}", git_ref)
         try:
             recorder = resolve_recorder(
                 wt_path,

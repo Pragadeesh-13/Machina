@@ -41,7 +41,9 @@ class DefaultsConfig(BaseModel):
     t3_model: str | None = None
     t3_thought_level: str | None = None
     t3_plan_thread_id: str | None = None
+    t3_tester_thread_id: str | None = None
     t3_exec_thread_id: str | None = None
+    t3_review_thread_id: str | None = None
 
 
 class DemoConfig(BaseModel):
@@ -54,7 +56,7 @@ class DemoConfig(BaseModel):
     upload_strategy: Literal["release", "media_branch", "none"] = "release"
     release_tag: str = "machina-demos"
     media_branch: str = "machina-media"
-    timeout_seconds: int = Field(default=300, gt=0)
+    timeout_seconds: int = Field(default=420, gt=0)
 
 
 class MachinaConfig(BaseModel):

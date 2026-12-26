@@ -841,7 +841,8 @@ class MachinaTUI(App[None]):
     #threads-picker-box {
         width: 1fr;
         height: auto;
-        max-height: 20;
+        max-height: 12;
+        overflow-y: auto;
         border: round #8b5cf6;
         background: #0e0b18;
         padding: 0 1;
@@ -1228,7 +1229,9 @@ class MachinaTUI(App[None]):
         self._t3_thought_values: tuple[str, ...] = ()
         self._t3_thought_default: str = ""
         self._t3_plan_thread_id: str = ""
+        self._t3_tester_thread_id: str = ""
         self._t3_exec_thread_id: str = ""
+        self._t3_review_thread_id: str = ""
         self._demo_video_enabled: bool = False
 
     def compose(self) -> ComposeResult:
@@ -1396,6 +1399,30 @@ class MachinaTUI(App[None]):
                     with Horizontal(id="tp-exec-actions", classes="tp-actions"):
                         yield Static("Save", id="tp-exec-save", classes="action-btn -approve")
                         yield Static("New", id="tp-exec-new", classes="action-btn -neutral")
+                    with Horizontal(classes="tp-row"):
+                        yield Static("Test:", classes="tp-label")
+                        yield Input(
+                            value="",
+                            placeholder="fresh (or id)",
+                            id="tp-tester-input",
+                            classes="tp-input",
+                            select_on_focus=False,
+                        )
+                    with Horizontal(id="tp-tester-actions", classes="tp-actions"):
+                        yield Static("Save", id="tp-tester-save", classes="action-btn -approve")
+                        yield Static("New", id="tp-tester-new", classes="action-btn -neutral")
+                    with Horizontal(classes="tp-row"):
+                        yield Static("Rev:", classes="tp-label")
+                        yield Input(
+                            value="",
+                            placeholder="fresh (or id)",
+                            id="tp-review-input",
+                            classes="tp-input",
+                            select_on_focus=False,
+                        )
+                    with Horizontal(id="tp-review-actions", classes="tp-actions"):
+                        yield Static("Save", id="tp-review-save", classes="action-btn -approve")
+                        yield Static("New", id="tp-review-new", classes="action-btn -neutral")
                     with Horizontal(id="tp-footer-actions", classes="tp-actions"):
                         yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
                         yield Static("Close", id="tp-close", classes="action-btn -neutral")
@@ -1618,7 +1645,12 @@ class MachinaTUI(App[None]):
         self._t3_provider, self._t3_model = self._resolve_initial_t3_model()
         self._load_thinking_spec()
         self._t3_thought_level = self._resolve_initial_t3_thought_level()
-        self._t3_plan_thread_id, self._t3_exec_thread_id = self._resolve_initial_t3_threads()
+        (
+            self._t3_plan_thread_id,
+            self._t3_tester_thread_id,
+            self._t3_exec_thread_id,
+            self._t3_review_thread_id,
+        ) = self._resolve_initial_t3_threads()
         self._demo_video_enabled = self._resolve_initial_demo_video()
         self._sync_model_widgets()
         self._sync_thought_widgets()
@@ -1790,19 +1822,29 @@ class MachinaTUI(App[None]):
                 ttl=4.5,
             )
 
-    def _resolve_initial_t3_threads(self) -> tuple[str, str]:
+    def _resolve_initial_t3_threads(self) -> tuple[str, str, str, str]:
         env_plan = os.environ.get("MACHINA_T3_PLAN_THREAD_ID", "").strip()
+        env_tester = os.environ.get("MACHINA_T3_TESTER_THREAD_ID", "").strip()
         env_exec = os.environ.get("MACHINA_T3_EXEC_THREAD_ID", "").strip()
+        env_review = os.environ.get("MACHINA_T3_REVIEW_THREAD_ID", "").strip()
         cfg_plan = ""
+        cfg_tester = ""
         cfg_exec = ""
+        cfg_review = ""
         try:
             cfg = load_config(self.repo_path)
             cfg_plan = (cfg.defaults.t3_plan_thread_id or "").strip()
+            cfg_tester = (cfg.defaults.t3_tester_thread_id or "").strip()
             cfg_exec = (cfg.defaults.t3_exec_thread_id or "").strip()
+            cfg_review = (cfg.defaults.t3_review_thread_id or "").strip()
         except Exception:  # noqa: BLE001
-            cfg_plan = ""
-            cfg_exec = ""
-        return (env_plan or cfg_plan, env_exec or cfg_exec)
+            cfg_plan = cfg_tester = cfg_exec = cfg_review = ""
+        return (
+            env_plan or cfg_plan,
+            env_tester or cfg_tester,
+            env_exec or cfg_exec,
+            env_review or cfg_review,
+        )
 
     def _thinking_spec_for_selected_model(self) -> tuple[str, tuple[str, ...], str]:
         if not self._t3_catalog:
@@ -2015,10 +2057,15 @@ class MachinaTUI(App[None]):
         self._update_sidebar()
 
     def _threads_picker_label(self) -> str:
-        saved = int(bool(self._t3_plan_thread_id)) + int(bool(self._t3_exec_thread_id))
+        saved = (
+            int(bool(self._t3_plan_thread_id))
+            + int(bool(self._t3_tester_thread_id))
+            + int(bool(self._t3_exec_thread_id))
+            + int(bool(self._t3_review_thread_id))
+        )
         if saved == 0:
             return "Threads: new"
-        return f"Threads {saved}/2"
+        return f"Threads {saved}/4"
 
     def _toggle_threads_picker(self) -> None:
         box = self.query_one("#threads-picker-box", Vertical)
@@ -2039,7 +2086,11 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             self.query_one("#tp-plan-input", Input).value = self._t3_plan_thread_id
         with contextlib.suppress(Exception):
+            self.query_one("#tp-tester-input", Input).value = self._t3_tester_thread_id
+        with contextlib.suppress(Exception):
             self.query_one("#tp-exec-input", Input).value = self._t3_exec_thread_id
+        with contextlib.suppress(Exception):
+            self.query_one("#tp-review-input", Input).value = self._t3_review_thread_id
         with contextlib.suppress(Exception):
             self.query_one("#threads-picker-btn", Static).update(self._threads_picker_label())
         with contextlib.suppress(Exception):
@@ -2051,6 +2102,10 @@ class MachinaTUI(App[None]):
             clean = None
         if role == "plan":
             self._t3_plan_thread_id = clean or ""
+        elif role == "tester":
+            self._t3_tester_thread_id = clean or ""
+        elif role == "review":
+            self._t3_review_thread_id = clean or ""
         else:
             self._t3_exec_thread_id = clean or ""
         self._sync_thread_widgets()
@@ -2063,6 +2118,10 @@ class MachinaTUI(App[None]):
                 cfg = detect_repo_config(self.repo_path)
             if role == "plan":
                 cfg.defaults.t3_plan_thread_id = clean
+            elif role == "tester":
+                cfg.defaults.t3_tester_thread_id = clean
+            elif role == "review":
+                cfg.defaults.t3_review_thread_id = clean
             else:
                 cfg.defaults.t3_exec_thread_id = clean
             save_config(self.repo_path, cfg)
@@ -2075,7 +2134,12 @@ class MachinaTUI(App[None]):
         if clean and clean.lower() in ("new", "fresh", "clear", "reset"):
             clean = None
         saved = self._persist_t3_thread(role, clean)
-        label = "Planning" if role == "plan" else "Execution"
+        label = {
+            "plan": "Planning",
+            "tester": "Tester",
+            "exec": "Execution",
+            "review": "Code Review",
+        }.get(role, "Execution")
         if clean:
             suffix = " (saved)" if saved else ""
             self._show(
@@ -2752,7 +2816,12 @@ class MachinaTUI(App[None]):
                     return inp
         tbox = self.query_one("#threads-picker-box", Vertical)
         if tbox.display:
-            for iid in ("#tp-plan-input", "#tp-exec-input"):
+            for iid in (
+                "#tp-plan-input",
+                "#tp-exec-input",
+                "#tp-tester-input",
+                "#tp-review-input",
+            ):
                 inp = self.query_one(iid, Input)
                 if inp.region.contains(int(event.screen_x), int(event.screen_y)):
                     return inp
@@ -2793,11 +2862,14 @@ class MachinaTUI(App[None]):
                     elif active.status in (
                         RunStatus.PLANNING,
                         RunStatus.DOR_PENDING,
-                        RunStatus.AWAITING_APPROVAL,
                     ):
+                        prompt.placeholder = "Planning in progress — click ■ to stop…"
+                    elif active.status == RunStatus.AWAITING_APPROVAL:
                         prompt.placeholder = (
                             "Type changes to revise Stories / ACs / DoR, or click Confirm…"
                         )
+                    elif active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING):
+                        prompt.placeholder = "Sprint running — click ■ to stop…"
                     else:
                         next_round = (
                             max(1, int((active.baseline_metrics or {}).get("iteration") or 1)) + 1
@@ -3043,17 +3115,33 @@ class MachinaTUI(App[None]):
         if wid == "tp-exec-new":
             self._apply_t3_thread("exec", None)
             return
+        if wid == "tp-tester-save":
+            val = self.query_one("#tp-tester-input", Input).value.strip()
+            self._apply_t3_thread("tester", val or None)
+            return
+        if wid == "tp-tester-new":
+            self._apply_t3_thread("tester", None)
+            return
+        if wid == "tp-review-save":
+            val = self.query_one("#tp-review-input", Input).value.strip()
+            self._apply_t3_thread("review", val or None)
+            return
+        if wid == "tp-review-new":
+            self._apply_t3_thread("review", None)
+            return
         if wid == "tp-clear-both":
             self._persist_t3_thread("plan", None)
+            self._persist_t3_thread("tester", None)
             self._persist_t3_thread("exec", None)
+            self._persist_t3_thread("review", None)
             self._show(
-                Text("✓ Cleared saved plan and exec threads — next runs start fresh.", style="#a6e3a1")
+                Text("✓ Cleared all 4 saved threads — next runs start fresh.", style="#a6e3a1")
             )
             return
         if wid == "tp-close":
             self.query_one("#threads-picker-box", Vertical).display = False
             return
-        if wid in ("tp-plan-input", "tp-exec-input"):
+        if wid in ("tp-plan-input", "tp-tester-input", "tp-exec-input", "tp-review-input"):
             return
         if wid is not None and wid.startswith("provider-opt-"):
             try:
@@ -3213,13 +3301,22 @@ class MachinaTUI(App[None]):
         if metrics.get("demo_recording") or pr_vid_active or (
             "recording" in combined_demo and "video" in combined_demo
         ):
-            label = demo_msg or "Recording PR video…"
+            label = demo_msg or "Verifying feature & recording demo…"
             return (label, "#fbbf24")
         pr_msg = str(
-            metrics.get("pr_status") or (status_msg if "creating pr" in status_msg.lower() else "")
+            metrics.get("pr_status")
+            or (
+                status_msg
+                if ("creating pr" in status_msg.lower() or "preparing pr" in status_msg.lower())
+                else ""
+            )
         ).strip()
-        if metrics.get("pr_creating") or "creating pr" in pr_msg.lower():
-            return ("Creating PR…", "#c4b5fd")
+        if (
+            metrics.get("pr_creating")
+            or "creating pr" in pr_msg.lower()
+            or "preparing pr" in pr_msg.lower()
+        ):
+            return (pr_msg or "Preparing PR…", "#c4b5fd")
         return None
 
     def _partition_runs(self) -> tuple[list[RunRecord], list[RunRecord]]:
@@ -3601,6 +3698,47 @@ class MachinaTUI(App[None]):
                 txt.append(
                     f" · {exec_id}",
                     style="#a6e3a1" if self._t3_exec_thread_id else "#52525b",
+                )
+
+            def _short_tid(raw_tid: str) -> str:
+                return (raw_tid[:7] + "…") if len(raw_tid) > 8 else (raw_tid or "fresh")
+
+            active_metrics = (active_exec.baseline_metrics or {}) if active_exec else {}
+            orch_workers = active_metrics.get("orchestrator_workers")
+            orch_workers = orch_workers if isinstance(orch_workers, dict) else {}
+            tester_running = bool(
+                active_exec is not None
+                and not self._is_fast_run(active_exec)
+                and str((orch_workers.get("tester") or {}).get("status") or "") == "running"
+            )
+            review_running = bool(
+                active_exec is not None
+                and any(
+                    isinstance(w, dict)
+                    and str(w.get("role") or "") in ("code_review", "slop_reviewer")
+                    and str(w.get("status") or "") == "running"
+                    for w in orch_workers.values()
+                )
+            )
+
+            txt.append("\nTest ", style="#a1a1aa")
+            if tester_running:
+                txt.append("✦ running", style="#22d3ee")
+            else:
+                txt.append("● idle", style="#71717a")
+                txt.append(
+                    f" · {_short_tid(self._t3_tester_thread_id)}",
+                    style="#a6e3a1" if self._t3_tester_thread_id else "#52525b",
+                )
+
+            txt.append("\nRev  ", style="#a1a1aa")
+            if review_running:
+                txt.append("✦ running", style="#fbbf24")
+            else:
+                txt.append("● idle", style="#71717a")
+                txt.append(
+                    f" · {_short_tid(self._t3_review_thread_id)}",
+                    style="#a6e3a1" if self._t3_review_thread_id else "#52525b",
                 )
 
             widget.update(txt)
@@ -4648,12 +4786,18 @@ class MachinaTUI(App[None]):
             self._show(Text(f"✗ Merge PR failed: {exc}", style="#f38ba8"))
 
     def _sync_prompt_send_btn(self, active: RunRecord | None) -> None:
-        """Show red ■ stop icon only when viewing an ongoing run; otherwise ▶."""
+        """Show red ■ stop icon only when viewing an actively executing run; otherwise ▶."""
         is_stop_active = bool(
             active is not None
             and not self._new_run_page
             and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
-            and not self._is_completed_run(active)
+            and active.status
+            in (
+                RunStatus.PLANNING,
+                RunStatus.DOR_PENDING,
+                RunStatus.RUNNING,
+                RunStatus.INTEGRATING,
+            )
         )
         with contextlib.suppress(Exception):
             send_btn = self.query_one("#prompt-send", Static)
@@ -4694,12 +4838,11 @@ class MachinaTUI(App[None]):
             and active.pr_url
         )
 
-        is_plan_review_tab = self.active_tab in ("overview", "stories", "gates")
         is_plan_state = active is not None and active.status == RunStatus.AWAITING_APPROVAL
-        is_pr_tab = active is not None and self.active_tab == "pr" and has_pr
+        is_pr_tab = active is not None and self.active_tab == "pr" and has_pr and not is_plan_state
         if active is None or (
             self.active_tab != "overview"
-            and not (is_plan_review_tab and is_plan_state)
+            and not is_plan_state
             and not is_pr_tab
         ):
             self._action_context = ("", None)
@@ -4712,7 +4855,7 @@ class MachinaTUI(App[None]):
             (t for t in self.active_tasks if t.status == TaskStatus.ESCALATED),
             None,
         )
-        if active.status == RunStatus.AWAITING_APPROVAL and self.active_tab != "pr":
+        if is_plan_state:
             new_ctx = ("approval", active.id)
         elif is_pr_tab:
             can_merge_flag = "1" if (active.status == RunStatus.COMPLETED and not pr_merged) else "0"
@@ -5759,7 +5902,7 @@ class MachinaTUI(App[None]):
                     "Story agent",
                     "●" if story_active else "◌",
                     "#c4b5fd" if story_active else "#71717a",
-                    story_msg or (fallback_msg if story_active and fallback_msg else "Idle"),
+                    story_msg or (fallback_msg if story_active and fallback_msg else "Inspecting repo…"),
                 ),
                 self._orchestrator_card(
                     "AC agent",
@@ -8912,10 +9055,21 @@ class MachinaTUI(App[None]):
                 tid = str(payload.get("thread_id") or "")
                 if tid:
                     self._persist_t3_thread("plan", tid)
+            elif event_type == "orchestrator_tester_dispatched":
+                tid = str(payload.get("thread_id") or "")
+                if tid:
+                    self._persist_t3_thread("tester", tid)
             elif event_type == "orchestrator_worker_dispatched":
                 tid = str(payload.get("thread_id") or "")
                 if tid:
                     self._persist_t3_thread("exec", tid)
+            elif event_type in (
+                "orchestrator_code_review_dispatched",
+                "orchestrator_slop_reviewer_dispatched",
+            ):
+                tid = str(payload.get("thread_id") or "")
+                if tid:
+                    self._persist_t3_thread("review", tid)
             self._schedule_orchestrator_refresh()
 
         async def _runner() -> dict[str, Any]:
@@ -9321,8 +9475,15 @@ class MachinaTUI(App[None]):
         turns.append({"role": "user", "text": follow_up})
         metrics["turns"] = turns[-120:]
 
-        # Reset UI progress & stale diff/PR caches for the new round
+        # Reset UI progress, stale diff/PR caches, and jump back to Overview for the new round
         self._display_pct.pop(active.id, None)
+        self._action_context = ("", None)
+        self.active_tab = "overview"
+        for name in self._TAB_ORDER:
+            with contextlib.suppress(Exception):
+                self.query_one(f"#tab-{name}", Static).set_class(
+                    name == "overview", "-active"
+                )
         for _dk in [k for k in self._diff_cache if k[0] == active.id]:
             self._diff_cache.pop(_dk, None)
         if active.pr_url:
@@ -9530,6 +9691,12 @@ class MachinaTUI(App[None]):
             return
         if event.input.id == "tp-exec-input":
             self._apply_t3_thread("exec", event.value.strip() or None)
+            return
+        if event.input.id == "tp-tester-input":
+            self._apply_t3_thread("tester", event.value.strip() or None)
+            return
+        if event.input.id == "tp-review-input":
+            self._apply_t3_thread("review", event.value.strip() or None)
             return
         display_value = event.value
         raw = (

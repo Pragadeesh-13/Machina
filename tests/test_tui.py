@@ -2244,7 +2244,7 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
         assert app._t3_plan_thread_id == "plan-ui-1"
         assert app._t3_exec_thread_id == "exec-ui-2"
-        assert "Threads 2/2" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads 2/4" in str(app.query_one("#threads-picker-btn", Static).render())
         sidebar = str(app.query_one("#sidebar-content", Static).render())
         assert "plan-ui-1" not in sidebar
         assert "exec-ui-2" not in sidebar
@@ -2254,8 +2254,10 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
         await pilot.click("#tp-plan-new")
         assert app._t3_plan_thread_id == ""
-        assert "Threads 1/2" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads 1/4" in str(app.query_one("#threads-picker-btn", Static).render())
 
+        app.query_one("#tp-clear-both").scroll_visible(animate=False)
+        await pilot.pause()
         await pilot.click("#tp-clear-both")
         assert app._t3_plan_thread_id == ""
         assert app._t3_exec_thread_id == ""
@@ -2454,7 +2456,7 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
 
         status_text = str(sidebar.query_one("#agent-thread-status", Static).render())
         status_lines = status_text.splitlines()
-        assert len(status_lines) == 2
+        assert len(status_lines) == 4
         assert status_lines[0].startswith("Plan ")
         assert "idle" in status_lines[0]
         assert status_lines[1].startswith("Exec ")

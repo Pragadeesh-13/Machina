@@ -124,7 +124,7 @@ def build_run_graph(
             def _apply(updated_metrics: dict[str, Any]) -> None:
                 if recording:
                     updated_metrics["demo_recording"] = True
-                    updated_metrics["demo_status"] = "Recording PR video…"
+                    updated_metrics["demo_status"] = "Verifying feature & recording demo…"
                 else:
                     updated_metrics["demo_recording"] = False
                     updated_metrics.pop("demo_status", None)
@@ -157,11 +157,11 @@ def build_run_graph(
         demos = []
         if cfg.demo.enabled:
             await _set_demo_recording(True)
-            await _append_exec_status("Recording PR demo video…")
+            await _append_exec_status("Verifying feature visually & recording demo video…")
             await store.append_event(
                 run_id,
                 "pr_video_recording",
-                {"message": "Recording PR video…"},
+                {"message": "Verifying feature & recording demo…"},
             )
         try:
             demos = await asyncio.to_thread(
@@ -177,7 +177,7 @@ def build_run_graph(
         if demos:
             recorded_ok = any(d.local_path or d.remote_url for d in demos)
             if recorded_ok:
-                await _append_exec_status("✓ PR demo video ready.")
+                await _append_exec_status("✓ Visual verification & PR demo video ready.")
             await store.append_event(
                 run_id,
                 "demos_recorded",
@@ -188,7 +188,7 @@ def build_run_graph(
             def _apply(updated_metrics: dict[str, Any]) -> None:
                 if creating:
                     updated_metrics["pr_creating"] = True
-                    updated_metrics["pr_status"] = "Creating PR…"
+                    updated_metrics["pr_status"] = "Preparing PR…"
                 else:
                     updated_metrics["pr_creating"] = False
                     updated_metrics.pop("pr_status", None)
@@ -213,11 +213,11 @@ def build_run_graph(
             demos=demos,
         )
         await _set_pr_creating(True)
-        await _append_exec_status("Creating Pull Request…")
+        await _append_exec_status("Preparing Pull Request…")
         await store.append_event(
             run_id,
             "pr_creating",
-            {"message": "Creating PR…", "report_path": str(report_file)},
+            {"message": "Preparing PR…", "report_path": str(report_file)},
         )
         try:
             pr_url = await asyncio.to_thread(

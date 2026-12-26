@@ -1774,6 +1774,11 @@ def build_sprint_graph(
                             reverify_passed = False
                             reverify_trace = ""
                             if clean_snap.is_success:
+                                await _update_task_status(
+                                    run_id,
+                                    task_id,
+                                    f"Re-checking quality & tests after cleanup (pass {slop_attempt}/2)…",
+                                )
                                 after_slop = await asyncio.to_thread(
                                     analyze_worktree_slop,
                                     wt_dir,

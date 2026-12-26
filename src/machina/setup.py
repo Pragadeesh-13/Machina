@@ -415,12 +415,45 @@ def is_t3_mcp_configured(server_name: str = "machina") -> tuple[bool, str]:
     return False, f"`{server_name}` MCP server not added in T3 Code yet"
 
 
+_DOCKER_LAUNCH_ATTEMPTED = False
+
+
+def _try_launch_docker_desktop() -> bool:
+    """Best-effort one-shot auto-launch of Docker Desktop on Windows if installed."""
+    global _DOCKER_LAUNCH_ATTEMPTED
+    if _DOCKER_LAUNCH_ATTEMPTED or sys.platform != "win32":
+        return False
+    _DOCKER_LAUNCH_ATTEMPTED = True
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    prog_files = Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files")
+    candidates = [
+        local_app / "Programs" / "DockerDesktop" / "Docker Desktop.exe",
+        prog_files / "Docker" / "Docker" / "Docker Desktop.exe",
+    ]
+    for exe in candidates:
+        if exe.exists():
+            try:
+                subprocess.Popen(
+                    [str(exe)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
+                return True
+            except OSError:
+                return False
+    return False
+
+
 def check_docker_ready() -> StepResult:
     """Verify the Docker daemon is installed and responsive."""
     try:
         ver = DockerRunner(DockerConfig()).ensure_available(force_refresh=True)
         return StepResult("Docker", True, "ok", f"Server {ver}")
     except DockerUnavailableError as exc:
+        if _try_launch_docker_desktop():
+            return StepResult("Docker", False, "failed", "Starting Docker Desktop…")
         return StepResult("Docker", False, "failed", str(exc))
 
 

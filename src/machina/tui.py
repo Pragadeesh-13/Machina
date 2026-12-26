@@ -93,6 +93,7 @@ from machina.workers.t3_orchestrator import (
     run_t3_sprint,
     sprint_thread_id,
 )
+from machina.workers.t3_prompts import build_ask_prompt, build_ask_title
 
 LOGO_FULL = [
     "███╗   ███╗ █████╗  ██████╗██╗  ██╗██╗███╗   ██╗ █████╗ ",
@@ -188,6 +189,7 @@ _KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset(
         "/q",
         "/clear",
         "/new",
+        "/ask",
         "/overview",
         "/status",
         "/stories",
@@ -1233,6 +1235,7 @@ class MachinaTUI(App[None]):
 
     _SLASH_COMMANDS: ClassVar[list[tuple[str, str, bool]]] = [
         ("/new", "Start a guided run (feature / bugfix / optimize)", False),
+        ("/ask", "Start a read-only Ask conversation thread in T3 Code", False),
         (
             "/fast",
             "Toggle Fast Mode (Beyonder fast-split, no approval wait, 1-pass review)",
@@ -1341,6 +1344,7 @@ class MachinaTUI(App[None]):
         self._slash_idx: int = 0
         self._action_context: tuple[str, str | None] = ("", None)
         self._selected_profile: RunProfile | None = None
+        self._ask_mode: bool = False
         self._fast_mode: bool = False
         self._planning_in_progress: bool = False
         self._plan_started_at: float | None = None
@@ -1451,6 +1455,7 @@ class MachinaTUI(App[None]):
                     yield Static("Feature", id="prof-feature", classes="profile-chip")
                     yield Static("Bugfix", id="prof-bugfix", classes="profile-chip")
                     yield Static("Optimize", id="prof-optimize", classes="profile-chip")
+                    yield Static("Ask", id="prof-ask", classes="profile-chip")
                 yield Static("│", classes="bar-sep")
                 yield Static("⚡ Fast", id="fast-mode-btn", classes="profile-chip")
                 yield Static("", id="guided-hint")
@@ -1459,7 +1464,7 @@ class MachinaTUI(App[None]):
             with Horizontal(id="prompt-box"):
                 yield Static("▶ ", id="prompt-send")
                 yield _PromptInput(
-                    placeholder="Pick Feature / Bugfix / Optimize, or type / for commands",
+                    placeholder="Pick Feature / Bugfix / Optimize / Ask, or type / for commands",
                     id="prompt-input",
                     select_on_focus=False,
                 )
@@ -2889,8 +2894,30 @@ class MachinaTUI(App[None]):
                 ttl=5.0,
             )
 
+    def _set_ask_mode(self, enabled: bool) -> None:
+        self._ask_mode = enabled
+        with contextlib.suppress(Exception):
+            ask_chip = self.query_one("#prof-ask", Static)
+            ask_chip.set_class(enabled, "-selected")
+        if enabled:
+            self._selected_profile = None
+            with contextlib.suppress(Exception):
+                for prof in (RunProfile.FEATURE, RunProfile.BUGFIX, RunProfile.OPTIMIZE):
+                    self.query_one(f"#prof-{prof.value}", Static).set_class(False, "-selected")
+                self.query_one("#guided-hint", Static).update("read-only · Esc to cancel")
+                self.query_one("#prompt-input", _PromptInput).placeholder = (
+                    "Ask a question about this project (read-only) and press Enter..."
+                )
+            self._focus_prompt()
+        else:
+            self._set_guided_profile(self._selected_profile)
+
     def _set_guided_profile(self, profile: RunProfile | None) -> None:
         self._selected_profile = profile
+        if profile is not None:
+            self._ask_mode = False
+            with contextlib.suppress(Exception):
+                self.query_one("#prof-ask", Static).set_class(False, "-selected")
         prompt = self.query_one("#prompt-input", _PromptInput)
         hint = self.query_one("#guided-hint", Static)
         for prof in (RunProfile.FEATURE, RunProfile.BUGFIX, RunProfile.OPTIMIZE):
@@ -2901,7 +2928,7 @@ class MachinaTUI(App[None]):
             prompt.placeholder = (
                 "⚡ Pick Feature / Bugfix / Optimize for a fast burst..."
                 if self._fast_mode
-                else "Pick Feature / Bugfix / Optimize, or type / for commands"
+                else "Pick Feature / Bugfix / Optimize / Ask, or type / for commands"
             )
         else:
             prompts = {
@@ -3380,6 +3407,9 @@ class MachinaTUI(App[None]):
             self._focus_prompt()
             return
         if wid is not None and wid.startswith("prof-"):
+            if wid == "prof-ask":
+                self._set_ask_mode(True)
+                return
             raw_prof = wid.removeprefix("prof-")
             try:
                 prof = RunProfile(raw_prof)
@@ -3446,6 +3476,11 @@ class MachinaTUI(App[None]):
                             return
                 if self._pending_handoff is not None:
                     self._hide_handoff()
+                    event.stop()
+                    event.prevent_default()
+                    return
+                if self._ask_mode:
+                    self._set_ask_mode(False)
                     event.stop()
                     event.prevent_default()
                     return
@@ -4187,12 +4222,22 @@ class MachinaTUI(App[None]):
 
     def action_cycle_tab(self, step: int = 1) -> None:
         if self._new_run_page:
-            profiles = (RunProfile.FEATURE, RunProfile.BUGFIX, RunProfile.OPTIMIZE)
-            if self._selected_profile in profiles:
-                next_idx = (profiles.index(self._selected_profile) + step) % len(profiles)
+            items: tuple[RunProfile | str, ...] = (
+                RunProfile.FEATURE,
+                RunProfile.BUGFIX,
+                RunProfile.OPTIMIZE,
+                "ask",
+            )
+            current: RunProfile | str | None = "ask" if self._ask_mode else self._selected_profile
+            if current in items:
+                next_idx = (items.index(current) + step) % len(items)
             else:
-                next_idx = 0 if step >= 0 else len(profiles) - 1
-            self._set_guided_profile(profiles[next_idx])
+                next_idx = 0 if step >= 0 else len(items) - 1
+            nxt = items[next_idx]
+            if nxt == "ask":
+                self._set_ask_mode(True)
+            else:
+                self._set_guided_profile(nxt)  # type: ignore[arg-type]
             return
         idx = self._TAB_ORDER.index(self.active_tab) if self.active_tab in self._TAB_ORDER else 0
         self.action_set_tab(self._TAB_ORDER[(idx + step) % len(self._TAB_ORDER)])
@@ -4718,7 +4763,7 @@ class MachinaTUI(App[None]):
             fresh = Text()
             fresh.append("New run\n", style="bold #f4f4f5")
             fresh.append(
-                "Pick Feature, Bugfix, or Optimize below, then describe what you want to build.",
+                "Pick Feature, Bugfix, Optimize, or Ask below, then describe what you want to build.",
                 style="#71717a",
             )
             board.update(fresh)
@@ -10280,6 +10325,68 @@ class MachinaTUI(App[None]):
             ),
         )
 
+    async def _start_ask_thread(self, question: str) -> None:
+        if not question.strip():
+            self._show(
+                Text(
+                    "⚠ Input box is empty — enter a question for Ask mode.",
+                    style="#fbbf24",
+                ),
+                ttl=6.0,
+            )
+            self._focus_prompt()
+            return
+
+        formatted_question = format_intent_with_attachments(question, self._attached_images)
+        self._attached_images.clear()
+        await self._refresh_attachments_bar()
+
+        title = build_ask_title(question)
+        prompt_text = build_ask_prompt(
+            repo_path=str(self.repo_path),
+            question=formatted_question,
+        )
+
+        prov = self._t3_provider
+        model = self._t3_model
+        think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+
+        sending = Text()
+        sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
+        sending.append("Starting Ask thread in T3 Code (read-only)...", style="bold #c4b5fd")
+        self._show(sending)
+
+        try:
+            if self._injected_t3_launcher is not None:
+                thread_id = await self._injected_t3_launcher(self.repo_path, title, prompt_text)
+            else:
+                result = await asyncio.to_thread(
+                    dispatch_t3_prompt,
+                    repo_path=self.repo_path,
+                    title=title,
+                    prompt_text=prompt_text,
+                    existing_thread_id=None,
+                    provider=prov,
+                    model=model,
+                    thought_option_id=think_option_id,
+                    thought_level=think_value,
+                    timeout=30,
+                    which_fn=shutil.which,
+                    run_fn=subprocess.run,
+                )
+                thread_id = result.thread_id
+        except (FileNotFoundError, RuntimeError, OSError) as exc:
+            self._show(Text(f"✗ Could not start Ask thread: {exc}", style="#f38ba8"))
+            return
+
+        self._show(
+            Text(
+                f"✓ Started Ask thread {thread_id} in T3 Code (read-only)",
+                style="#a6e3a1",
+            )
+        )
+        self._set_ask_mode(False)
+
     async def _start_guided_run(
         self,
         profile: RunProfile,
@@ -10460,6 +10567,8 @@ class MachinaTUI(App[None]):
                     ttl=6.0,
                 )
                 self._focus_prompt()
+            elif self._ask_mode and (self._new_run_page or active_now is None):
+                await self._start_ask_thread(raw)
             return
         first_token = raw.split()[0].lower()
         is_slash_cmd = first_token.startswith("/") and (
@@ -10492,6 +10601,10 @@ class MachinaTUI(App[None]):
                 await self._submit_plan_revision(active_run, raw)
             else:
                 await self._continue_active_run(active_run, raw)
+        elif self._ask_mode:
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
+            await self._start_ask_thread(raw)
         elif self._selected_profile is not None:
             if isinstance(prompt_widget, _PromptInput):
                 prompt_widget.clear_pasted()
@@ -10526,6 +10639,15 @@ class MachinaTUI(App[None]):
 
         if cmd == "/new":
             self._open_new_run_page()
+            return
+
+        if cmd == "/ask":
+            if not args:
+                if not self._new_run_page:
+                    self._open_new_run_page()
+                self._set_ask_mode(True)
+                return
+            await self._start_ask_thread(" ".join(args))
             return
 
         if cmd == "/fast":

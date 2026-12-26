@@ -2415,6 +2415,11 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
         assert app._selected_profile == RunProfile.OPTIMIZE
         await pilot.press("tab")
         await pilot.pause()
+        assert app._ask_mode is True
+        assert app._selected_profile is None
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._ask_mode is False
         assert app._selected_profile == RunProfile.FEATURE
 
         app.action_set_tab("overview")
@@ -2432,8 +2437,9 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
             "prof-feature",
             "prof-bugfix",
             "prof-optimize",
+            "prof-ask",
         ]
-        assert app.query_one("#prof-optimize").region.right <= guided_bar.region.right
+        assert app.query_one("#prof-ask").region.right <= guided_bar.region.right
 
         assert app._ongoing_expanded is True
         sb_widget = sidebar.query_one("#sidebar-content", Static)
@@ -4739,6 +4745,225 @@ async def test_tui_fast_mode_active_placeholder_and_stop_button(tmp_path: Path) 
         await pilot.pause()
         assert "Round 2" in prompt.placeholder
         assert app.query_one("#act-stop-run", Static).display is False
+
+
+@pytest.mark.asyncio
+async def test_tui_ask_mode_chip_slash_tab_and_escape(tmp_path: Path) -> None:
+    """AC-3: #prof-ask, /ask, Tab cycling, and Escape toggle Ask mode cleanly."""
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-ask-nav",
+        title="Existing Run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="main",
+        status=RunStatus.RUNNING,
+    )
+    await store.create_run(run)
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        board_text = str(app.query_one("#live-board", Static).render())
+        assert "Ask" in board_text
+        prompt = app.query_one("#prompt-input")
+        assert prompt.placeholder == "Pick Feature / Bugfix / Optimize / Ask, or type / for commands"
+
+        # Clicking #prof-ask enables Ask mode and clears profile selection
+        app._set_guided_profile(RunProfile.BUGFIX)
+        await pilot.click("#prof-ask")
+        await pilot.pause()
+        assert app._ask_mode is True
+        assert app._selected_profile is None
+        assert app.query_one("#prof-ask").has_class("-selected") is True
+        assert app.query_one("#prof-bugfix").has_class("-selected") is False
+        assert "read-only" in str(app.query_one("#guided-hint", Static).render())
+        assert "read-only" in prompt.placeholder.lower()
+
+        # Escape exits Ask mode and restores default placeholder
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._ask_mode is False
+        assert app.query_one("#prof-ask").has_class("-selected") is False
+        assert prompt.placeholder == "Pick Feature / Bugfix / Optimize / Ask, or type / for commands"
+
+        # Selecting a profile exits Ask mode
+        app._set_ask_mode(True)
+        await pilot.pause()
+        assert app._ask_mode is True
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        assert app._ask_mode is False
+        assert app._selected_profile == RunProfile.FEATURE
+
+        # Tab cycling across (Feature, Bugfix, Optimize, Ask)
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.BUGFIX
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._selected_profile == RunProfile.OPTIMIZE
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._ask_mode is True
+        assert app._selected_profile is None
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._ask_mode is False
+        assert app._selected_profile == RunProfile.FEATURE
+
+        # /ask with no args from an existing run opens Ask mode on New Run page
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await app._handle_slash_command("/ask")
+        await pilot.pause()
+        assert app._new_run_page is True
+        assert app._ask_mode is True
+        assert app.query_one("#prof-ask").has_class("-selected") is True
+
+
+@pytest.mark.asyncio
+async def test_tui_ask_mode_submit_and_slash_inline_launch_fresh_thread(tmp_path: Path) -> None:
+    """AC-4: Enter in Ask mode and /ask <question> spawn a fresh read-only T3 thread."""
+    from machina.workers.t3_prompts import build_ask_prompt, build_ask_title
+
+    store = InMemoryStore()
+    launched: list[tuple[Path, str, str]] = []
+
+    async def fake_launcher(repo: Path, title: str, prompt_text: str) -> str:
+        launched.append((repo, title, prompt_text))
+        return f"ask-thread-{len(launched)}"
+
+    app = MachinaTUI(repo_path=tmp_path, store=store, t3_launcher=fake_launcher)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._set_ask_mode(True)
+        await pilot.pause()
+        inp = app.query_one("#prompt-input")
+        question = "How does the DAG scheduler work?"
+        inp.value = question
+        await app._handle_prompt_submitted(inp, question)
+        await pilot.pause()
+
+        assert len(launched) == 1
+        repo, title, prompt_text = launched[0]
+        assert repo == tmp_path.resolve()
+        assert title == build_ask_title(question)
+        assert prompt_text == build_ask_prompt(repo_path=str(tmp_path.resolve()), question=question)
+        assert app._ask_mode is False
+        assert "ask-thread-1" in str(app.query_one("#command-log", Static).render())
+        assert store.runs == {}
+
+        # /ask <question> works directly even when viewing an existing run
+        app._new_run_page = False
+        inline_q = "Where is retry logic?"
+        await app._handle_slash_command(f"/ask {inline_q}")
+        await pilot.pause()
+        assert len(launched) == 2
+        assert launched[1][1] == build_ask_title(inline_q)
+        assert launched[1][2] == build_ask_prompt(
+            repo_path=str(tmp_path.resolve()), question=inline_q
+        )
+        assert "ask-thread-2" in str(app.query_one("#command-log", Static).render())
+        assert store.runs == {}
+
+
+@pytest.mark.asyncio
+async def test_tui_ask_mode_offline_pg_fast_mode_and_preserves_thread_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: Offline Postgres, Fast Mode ON, and existing thread slots do not block or get mutated."""
+    from types import SimpleNamespace
+
+    import machina.tui as tui_mod
+
+    dispatch_calls: list[dict[str, object]] = []
+
+    def fake_dispatch(**kwargs: object) -> object:
+        dispatch_calls.append(kwargs)
+        return SimpleNamespace(thread_id="fresh-ask-99", reused=False, fell_back=False)
+
+    monkeypatch.setattr(tui_mod, "dispatch_t3_prompt", fake_dispatch)
+
+    app = MachinaTUI(repo_path=tmp_path, store=None)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.pg_online = False
+        app._set_fast_mode(True)
+        app._t3_plan_thread_id = "plan-keep"
+        app._t3_exec_thread_id = "exec-keep"
+        app._t3_tester_thread_id = "tester-keep"
+        app._t3_review_thread_id = "review-keep"
+
+        await pilot.click("#prof-ask")
+        await pilot.pause()
+        assert app._fast_mode is True
+        assert app._ask_mode is True
+
+        await app._start_ask_thread("Explain the holdout gate")
+        await pilot.pause()
+
+        assert len(dispatch_calls) == 1
+        assert dispatch_calls[0]["existing_thread_id"] is None
+        assert dispatch_calls[0]["repo_path"] == tmp_path.resolve()
+        assert app._fast_mode is True
+        assert app.runs == []
+        assert app._t3_plan_thread_id == "plan-keep"
+        assert app._t3_exec_thread_id == "exec-keep"
+        assert app._t3_tester_thread_id == "tester-keep"
+        assert app._t3_review_thread_id == "review-keep"
+        assert "fresh-ask-99" in str(app.query_one("#command-log", Static).render())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        FileNotFoundError("t3 not found"),
+        RuntimeError("boom"),
+        OSError("permission denied"),
+    ],
+)
+async def test_tui_ask_mode_blank_input_and_launcher_errors(
+    tmp_path: Path, exc: Exception
+) -> None:
+    """AC-6: Blank input shows amber warning; launcher errors render in #f38ba8 without crashing."""
+    store = InMemoryStore()
+    calls = 0
+
+    async def failing_launcher(repo: Path, title: str, prompt_text: str) -> str:
+        nonlocal calls
+        calls += 1
+        raise exc
+
+    app = MachinaTUI(repo_path=tmp_path, store=store, t3_launcher=failing_launcher)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._set_ask_mode(True)
+        await pilot.pause()
+
+        # Blank input via _start_ask_thread does not launch a thread
+        await app._start_ask_thread("   \n\t ")
+        await pilot.pause()
+        assert calls == 0
+        warn_text = str(app.query_one("#command-log", Static).render())
+        assert "empty" in warn_text.lower()
+
+        # Launcher error shows message in #f38ba8 without raising or creating a run
+        await app._start_ask_thread("Valid question?")
+        await pilot.pause()
+        assert calls == 1
+        log_widget = app.query_one("#command-log", Static)
+        err_renderable = log_widget.render()
+        assert "Could not start Ask thread" in str(err_renderable)
+        assert str(exc) in str(err_renderable)
+        assert any(str(getattr(sp, "style", "")) == "#f38ba8" for sp in getattr(err_renderable, "spans", ()))
+        assert store.runs == {}
+
 
 
 

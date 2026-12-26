@@ -179,7 +179,7 @@ def build_task_prompt(
     allowed_files = brief.get("allowed_files") or []
     if attempt > 1:
         hint_section = (
-            f"\nCode Review agent hint:\n{code_review_hint.strip()}\n"
+            f"\nBeyonder hint:\n{code_review_hint.strip()}\n"
             if code_review_hint.strip()
             else ""
         )
@@ -202,7 +202,7 @@ def build_task_prompt(
     retry_block = ""
     if sanitized_trace:
         hint_section = (
-            f"\nCode Review agent hint:\n{code_review_hint.strip()}\n"
+            f"\nBeyonder hint:\n{code_review_hint.strip()}\n"
             if code_review_hint.strip()
             else ""
         )
@@ -250,7 +250,7 @@ def build_code_review_prompt(
 ) -> str:
     """Prompt for the Code Review agent when Exec fails verification."""
     return (
-        f"You are Machina's Code Review agent for task `{task_id}` of run `{run_id}`.\n\n"
+        f"You are Machina's Beyonder agent (Code Review & Escalation) for task `{task_id}` of run `{run_id}`.\n\n"
         "The Exec worker failed Docker DoD verification (lint, typecheck, unit tests, build, or "
         "hidden holdout tests). Your job is to inspect the task worktree, the failure trace, and "
         "(for holdout failures) the holdout tests against the Interface Contract, diagnose the root "
@@ -264,7 +264,7 @@ def build_code_review_prompt(
         "Cannot edit application code or repository unit tests.\n"
         "- **Planner**: Read-only during execution — can ONLY reply with a text contract/scope "
         "clarification. Cannot edit files, fix tests, or widen `allowed_files` mid-sprint.\n"
-        "- **Code Review (YOU)**: Stay READ-ONLY for normal in-scope issues (route to Exec, Tester, "
+        "- **Beyonder (YOU)**: Stay READ-ONLY for normal in-scope issues (route to Exec, Tester, "
         "or Planner), **EXCEPT** when a failure is beyond Exec/Tester/Planner's permissions (for "
         "example: a pre-existing broken test or import in a file outside `allowed_files`). In that "
         f"case, YOU have elevated authority to step in and apply the minimal fix directly inside "
@@ -302,11 +302,11 @@ def build_tester_repair_prompt(
     return (
         f"You are Machina's Tester worker repairing holdout tests for task `{task_id}` "
         f"of run `{run_id}`.\n\n"
-        "The Code Review agent determined that the current holdout test contradicts the Interface "
+        "Beyonder determined that the current holdout test contradicts the Interface "
         "Contract (or asserts unrequested behavior). Update ONLY the holdout test file(s) for "
         f"`{task_id}` inside `{holdouts_dir}` so they strictly match the contract.\n\n"
         f"Interface contract:\n{contract.strip() or '(see contract.md)'}\n\n"
-        f"Code Review finding:\n{code_review_hint.strip()}\n\n"
+        f"Beyonder finding:\n{code_review_hint.strip()}\n\n"
         "Rules:\n"
         "- Edit ONLY files inside the holdouts directory; never touch application code or worktrees.\n"
         f"- After updating the holdout file(s), call `machina_submit_holdouts(run_id=\"{run_id}\", "
@@ -326,7 +326,7 @@ def build_slop_reviewer_prompt(
 ) -> str:
     """Prompt for the read-only Slop Reviewer after a task passes Docker DoD + holdouts."""
     return (
-        f"You are Machina's read-only Code Review agent performing the post-green code quality "
+        f"You are Machina's Beyonder agent performing the post-green code quality "
         f"& slop review for task `{task_id}` of run `{run_id}`.\n\n"
         "The Exec worker's implementation ALREADY PASSED all Docker DoD and hidden holdout tests, "
         "but Machina's deterministic static slop gate flagged structural issues.\n\n"

@@ -1281,7 +1281,7 @@ def build_sprint_graph(
                 await _update_task_status(
                     run_id,
                     task_id,
-                    "Code Review agent reviewing failure…",
+                    "Beyonder reviewing failure…",
                 )
                 code_review_prompt = build_code_review_prompt(
                     run_id=run_id,
@@ -1300,7 +1300,7 @@ def build_sprint_graph(
                             prev_review_run_id = str(getattr(prev_rev, "latest_run_id", "") or "")
                     review_disp = await rt.dispatch(
                         repo_path=repo_path,
-                        title=f"[code-review {task_id}] {(run.title or run_id)[:32]}",
+                        title=f"[beyonder {task_id}] {(run.title or run_id)[:32]}",
                         prompt_text=code_review_prompt,
                         existing_thread_id=code_review_thread_id or None,
                         provider=provider,
@@ -1356,7 +1356,7 @@ def build_sprint_graph(
                             await _update_task_status(
                                 run_id,
                                 task_id,
-                                f"Code Review stepped in & fixed out-of-scope issue: {fix_msg[:130]}",
+                                f"Beyonder stepped in & fixed out-of-scope issue: {fix_msg[:130]}",
                             )
                             if verify_status == TaskStatus.ESCALATED.value or (
                                 max_recorded > 0 and attempts_recorded >= max_recorded
@@ -1388,7 +1388,7 @@ def build_sprint_graph(
                             await _update_task_status(
                                 run_id,
                                 task_id,
-                                f"Code Review routed plan/contract issue to Planner: {planner_hint[:120]}",
+                                f"Beyonder routed plan/contract issue to Planner: {planner_hint[:120]}",
                             )
                             if existing_plan_tid:
                                 prev_plan_run_id = ""
@@ -1396,7 +1396,7 @@ def build_sprint_graph(
                                     prev_p = await rt.snapshot(existing_plan_tid)
                                     prev_plan_run_id = str(getattr(prev_p, "latest_run_id", "") or "")
                                 plan_clarify_prompt = (
-                                    f"Code Review flagged a plan/contract ambiguity on task `{task_id}` "
+                                    f"Beyonder flagged a plan/contract ambiguity on task `{task_id}` "
                                     f"of run `{run_id}`:\n{planner_hint}\n\n"
                                     "Reply concisely with the exact clarified contract/scope requirement "
                                     "so Exec and Tester can align cleanly."
@@ -1472,7 +1472,7 @@ def build_sprint_graph(
                                     async with metrics_lock:
                                         await engine.record_run_output(
                                             run_id,
-                                            f"Repairing holdout test for {task_id} per Code Review finding…",
+                                            f"Repairing holdout test for {task_id} per Beyonder finding…",
                                             role="status",
                                             task_id=task_id,
                                             agent="tester",
@@ -1540,7 +1540,7 @@ def build_sprint_graph(
                             await _update_task_status(
                                 run_id,
                                 task_id,
-                                f"Code Review guidance for Exec: {hint[:140]}",
+                                f"Beyonder guidance for Exec: {hint[:140]}",
                             )
                 except T3ThreadCancelled as exc:
                     await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)
@@ -1638,7 +1638,7 @@ def build_sprint_graph(
                 await _update_task_status(
                     run_id,
                     task_id,
-                    "Code Review agent reviewing code quality…",
+                    "Beyonder reviewing code quality…",
                 )
                 wm_snap = WorktreeManager(repo_path)
 
@@ -1698,7 +1698,7 @@ def build_sprint_graph(
                             prev_slop_rev_run_id = str(getattr(prev_sr, "latest_run_id", "") or "")
                     rev_disp = await rt.dispatch(
                         repo_path=wt_root,
-                        title=f"[code-review {task_id}] {(run.title or run_id)[:32]}",
+                        title=f"[beyonder {task_id}] {(run.title or run_id)[:32]}",
                         prompt_text=reviewer_prompt,
                         existing_thread_id=code_review_thread_id or None,
                         provider=provider,

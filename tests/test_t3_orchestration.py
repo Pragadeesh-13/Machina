@@ -1090,7 +1090,7 @@ def test_prompts_enforce_tighter_contract_and_code_review_guidance() -> None:
         sanitized_trace="=== holdout (exit 1) ===\nAssertionError",
         code_review_hint="Return product a * b for negative inputs too.",
     )
-    assert "Code Review agent hint:" in exec_prompt
+    assert "Beyonder hint:" in exec_prompt
     assert "Return product a * b" in exec_prompt
 
     review = build_code_review_prompt(
@@ -1102,7 +1102,7 @@ def test_prompts_enforce_tighter_contract_and_code_review_guidance() -> None:
         contract="multiply(a, b) -> int",
         sanitized_trace="=== holdout (exit 1) ===",
     )
-    assert "Code Review agent" in review
+    assert "Beyonder" in review
     assert "READ-ONLY" in review
     assert '"verdict": "code" | "holdout"' in review
 
@@ -1121,7 +1121,7 @@ async def test_code_review_agent_code_verdict_injects_hint_into_exec_retry(
     class _CodeReviewCodeRuntime(ScriptedT3Runtime):
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "code-review" in thread_id:
+            if "beyonder" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",
@@ -1171,10 +1171,10 @@ async def test_code_review_agent_code_verdict_injects_hint_into_exec_retry(
     )
     assert summary["status"] == "completed"
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
-    assert any(d["title"].startswith("[code-review T1]") for d in rt.dispatches)
+    assert any(d["title"].startswith("[beyonder T1]") for d in rt.dispatches)
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
     assert len(t1_execs) >= 2
-    assert "Code Review agent hint:" in t1_execs[1]["prompt"]
+    assert "Beyonder hint:" in t1_execs[1]["prompt"]
     assert "multiply must return a * b per contract" in t1_execs[1]["prompt"]
     events = [ev.event_type for ev in store.events.get(run_id, [])]
     assert "orchestrator_code_review_verdict" in events
@@ -1224,7 +1224,7 @@ async def test_code_review_agent_runs_on_non_holdout_test_failure(
     class _ReviewRuntime(ScriptedT3Runtime):
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "code-review" in thread_id:
+            if "beyonder" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",
@@ -1259,10 +1259,10 @@ async def test_code_review_agent_runs_on_non_holdout_test_failure(
     )
     assert summary["status"] == "completed"
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
-    assert any(d["title"].startswith("[code-review T1]") for d in rt.dispatches)
+    assert any(d["title"].startswith("[beyonder T1]") for d in rt.dispatches)
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
     assert len(t1_execs) == 2
-    assert "Code Review agent hint:" in t1_execs[1]["prompt"]
+    assert "Beyonder hint:" in t1_execs[1]["prompt"]
     assert "Fix assertion in multiply implementation" in t1_execs[1]["prompt"]
 
 
@@ -1322,7 +1322,7 @@ async def test_code_review_agent_holdout_verdict_routes_to_tester_repair_and_pas
 
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "code-review" in thread_id:
+            if "beyonder" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",
@@ -1364,7 +1364,7 @@ async def test_code_review_agent_holdout_verdict_routes_to_tester_repair_and_pas
     )
     assert summary["status"] == "completed"
     assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
-    assert any(d["title"].startswith("[code-review T1]") for d in rt.dispatches)
+    assert any(d["title"].startswith("[beyonder T1]") for d in rt.dispatches)
     assert any(d["title"].startswith("[tester-repair T1]") for d in rt.dispatches)
     # T1 did NOT need a 2nd Exec attempt because repairing the holdout made verification pass immediately.
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
@@ -1434,7 +1434,7 @@ async def test_slop_reviewer_cleans_up_and_reverts_when_broken(tmp_path: Path) -
 
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "code-review" in thread_id:
+            if "beyonder" in thread_id:
                 return T3ThreadSnapshot(
                     thread_id=thread_id,
                     status="completed",
@@ -1710,7 +1710,7 @@ async def test_code_review_steps_in_to_fix_out_of_scope_failure(tmp_path: Path) 
     class _CodeReviewFixRuntime(ScriptedT3Runtime):
         async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
             snap = await super().wait(thread_id, **kwargs)
-            if "code-review" in thread_id:
+            if "beyonder" in thread_id:
                 wt = tmp_path / ".machina" / "runs" / run_id / "worktrees" / "T1"
                 (wt / "app.py").write_text("def multiply(a, b):\n    return a * b\n", encoding="utf-8")
                 return T3ThreadSnapshot(
@@ -1757,7 +1757,7 @@ async def test_code_review_steps_in_to_fix_out_of_scope_failure(tmp_path: Path) 
     # Exec ran only ONCE for T1 because Code Review stepped in and fixed it directly!
     t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
     assert len(t1_execs) == 1
-    review_dispatches = [d for d in rt.dispatches if d["title"].startswith("[code-review T1]")]
+    review_dispatches = [d for d in rt.dispatches if d["title"].startswith("[beyonder T1]")]
     assert review_dispatches
     assert "Exact permissions of each Machina agent" in review_dispatches[0]["prompt"]
     assert "verdict='fixed'" in review_dispatches[0]["prompt"]

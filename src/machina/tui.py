@@ -1464,7 +1464,7 @@ class MachinaTUI(App[None]):
                         yield Static("Save", id="tp-tester-save", classes="action-btn -approve")
                         yield Static("New", id="tp-tester-new", classes="action-btn -neutral")
                     with Horizontal(classes="tp-row"):
-                        yield Static("Rev:", classes="tp-label")
+                        yield Static("Bynd:", classes="tp-label")
                         yield Input(
                             value="",
                             placeholder="fresh (or id)",
@@ -2190,7 +2190,7 @@ class MachinaTUI(App[None]):
             "plan": "Planning",
             "tester": "Tester",
             "exec": "Execution",
-            "review": "Code Review",
+            "review": "Beyonder",
         }.get(role, "Execution")
         if clean:
             suffix = " (saved)" if saved else ""
@@ -3797,7 +3797,7 @@ class MachinaTUI(App[None]):
                     style="#a6e3a1" if self._t3_tester_thread_id else "#52525b",
                 )
 
-            txt.append("\nRev  ", style="#a1a1aa")
+            txt.append("\nBynd ", style="#a1a1aa")
             if review_running:
                 txt.append("✦ running", style="#fbbf24")
             else:

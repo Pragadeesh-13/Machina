@@ -111,6 +111,7 @@ LOGO_MEDIUM = [
 
 _BRAND_PURPLE = "#8b5cf6"
 _BRAND_SHADOW = "#2e1065"
+_SIDEBAR_DELETE_ICON = "×"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 
@@ -3049,6 +3050,7 @@ class MachinaTUI(App[None]):
             return
         delete_run_id = self._click_hits_sidebar_delete(event)
         if delete_run_id is not None:
+            event.stop()
             self.screen.set_focus(None)
             await self._delete_completed_run(delete_run_id)
             return
@@ -3799,10 +3801,10 @@ class MachinaTUI(App[None]):
         )
         label = "Generating title…" if title_pending else (r.title or r.id)
         prefix_cols = 4 if is_fast else 2
-        delete_cols = (1 + cell_len("🗑")) if show_delete else 0
-        min_len = 12 if show_delete else 18
-        max_len = max(min_len, sb_width - prefix_cols - delete_cols - 3)
-        return (label[:max_len] + "…") if len(label) > max_len + 1 else label
+        delete_cols = (1 + cell_len(_SIDEBAR_DELETE_ICON)) if show_delete else 0
+        usable_cols = max(12, sb_width - 5)
+        max_len = max(6 if show_delete else 10, usable_cols - prefix_cols - delete_cols)
+        return (label[: max_len - 1] + "…") if len(label) > max_len else label
 
     def _append_sidebar_run_row(
         self,
@@ -3836,9 +3838,8 @@ class MachinaTUI(App[None]):
             txt.append(" ")
             line_before_icon = txt.plain.rsplit("\n", 1)[-1]
             start_col = cell_len(line_before_icon)
-            icon = "🗑"
-            txt.append(icon, style="#71717a")
-            end_col = start_col + cell_len(icon)
+            txt.append(_SIDEBAR_DELETE_ICON, style="#71717a")
+            end_col = start_col + cell_len(_SIDEBAR_DELETE_ICON) - 1
             self._sidebar_delete_lines.append((start_line, start_col, end_col, r.id))
         txt.append("\n")
         self._append_sidebar_run_status(

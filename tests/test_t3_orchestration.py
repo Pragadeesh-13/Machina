@@ -1992,6 +1992,73 @@ async def test_fast_mode_uses_beyonder_supreme_orchestrator_isolated_tester_and_
     assert len(tester_calls) == 1
 
 
+# ---------------------------------------------------------------------------
+# Ask mode prompt & title builder tests (AC-1, AC-2)
+# ---------------------------------------------------------------------------
+
+
+def test_build_ask_title_formats_truncates_and_preserves_unicode() -> None:
+    from machina.workers.t3_prompts import build_ask_title
+
+    assert build_ask_title("  how does\n  the DAG work? ") == "Ask: how does"
+    assert build_ask_title("\n\n   foo   \t  bar\nbaz") == "Ask: foo bar"
+    assert build_ask_title("Why does 🚀 fail?") == "Ask: Why does 🚀 fail?"
+
+    long_title = build_ask_title("a" * 100)
+    assert long_title.startswith("Ask: ")
+    assert long_title.endswith("...")
+    assert len(long_title) <= 45
+
+    exact_45 = build_ask_title("a" * 40)
+    assert len(exact_45) == 45
+    assert not exact_45.endswith("...")
+
+    over_45 = build_ask_title("a" * 41)
+    assert over_45.endswith("...")
+    assert len(over_45) <= 45
+
+
+def test_build_ask_title_rejects_blank_question() -> None:
+    from machina.workers.t3_prompts import build_ask_title
+
+    for bad in ("", "   ", "   \n\t  "):
+        with pytest.raises(ValueError, match="question must not be empty"):
+            build_ask_title(bad)
+
+
+def test_build_ask_prompt_contains_repo_question_and_read_only_rules() -> None:
+    from machina.workers.t3_prompts import build_ask_prompt
+
+    question = "line 1\nline 2 — why 🚀?"
+    prompt = build_ask_prompt(repo_path=" D:\\Machina ", question=f"  {question}  ")
+
+    assert "ASK MODE" in prompt
+    assert "D:\\Machina" in prompt
+    assert question in prompt
+    low = prompt.lower()
+    assert "edit" in low and "create" in low and "delete" in low and "rename" in low
+    assert "fix" in low
+    assert "mutating" in low
+    assert "commit" in low
+    assert "branch" in low
+    assert "pull request" in low
+    assert "plan" in low and "submit" in low and "exec" in low
+    assert "read-only" in low
+    assert "conversation" in low
+
+
+def test_build_ask_prompt_rejects_blank_inputs() -> None:
+    from machina.workers.t3_prompts import build_ask_prompt
+
+    for bad_repo in ("", "  ", "\n\t"):
+        with pytest.raises(ValueError, match="repo_path must not be empty"):
+            build_ask_prompt(repo_path=bad_repo, question="hi")
+
+    for bad_q in ("", "  \n ", "\t"):
+        with pytest.raises(ValueError, match="question must not be empty"):
+            build_ask_prompt(repo_path="D:\\Machina", question=bad_q)
+
+
 
 
 

@@ -217,7 +217,6 @@ class MachinaEngine:
         if run_id:
             existing_before = await self.store.get_run(rid)
             self._ensure_run_not_aborted(existing_before, rid)
-            self._ensure_not_fast_mode(existing_before, rid, "submit_plan")
         dor_items = [str(item).strip() for item in (definition_of_ready or []) if str(item).strip()]
         dod_items = [str(item).strip() for item in (definition_of_done or []) if str(item).strip()]
 
@@ -440,7 +439,6 @@ class MachinaEngine:
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
         self._ensure_run_not_aborted(run, run_id)
-        self._ensure_not_fast_mode(run, run_id, "approve_run")
         if not approved:
             await self.store.update_run_status(run_id, RunStatus.ABORTED)
             await self.store.append_event(run_id, "plan_rejected", {})
@@ -868,7 +866,6 @@ class MachinaEngine:
                 "title": clean_title,
                 "aborted": True,
             }
-        self._ensure_not_fast_mode(run, run_id, "report_plan_task")
         if not clean_id or not clean_title:
             raise ValueError("task_id and title are required.")
         item = {

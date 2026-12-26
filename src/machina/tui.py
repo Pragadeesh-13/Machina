@@ -2799,11 +2799,13 @@ class MachinaTUI(App[None]):
                 Text(
                     "⚡ Fast Mode ON — planning disabled, 1 anti-slop pass.",
                     style="#fbbf24",
-                )
+                ),
+                ttl=5.0,
             )
         else:
             self._show(
-                Text("Fast Mode OFF — full Machina planning, DoR & DoD gates enabled.", style="#a1a1aa")
+                Text("Fast Mode OFF — full Machina planning, DoR & DoD gates enabled.", style="#a1a1aa"),
+                ttl=5.0,
             )
 
     def _set_guided_profile(self, profile: RunProfile | None) -> None:
@@ -6143,6 +6145,20 @@ class MachinaTUI(App[None]):
                         )
                     )
                 blocks.append(b_hdr)
+                blocks.append(Rule(style="#3f3f46"))
+                t_idle = Text(justify="center")
+                t_idle.append("○ ", style="#71717a")
+                t_idle.append("Tester Orchestrator", style="bold #22d3ee")
+                t_idle.append("  ·  ", style="#52525b")
+                t_idle.append("Idle", style="#71717a")
+                blocks.append(t_idle)
+                blocks.append(Rule(style="#27272a"))
+                e_idle = Text(justify="center")
+                e_idle.append("○ ", style="#71717a")
+                e_idle.append("Exec Orchestrator", style="bold #c4b5fd")
+                e_idle.append("  ·  ", style="#52525b")
+                e_idle.append("Idle", style="#71717a")
+                blocks.append(e_idle)
                 blocks.append(Rule(style="#3f3f46"))
                 return Group(*blocks)
             post_phase = self._activity_indicator(active) is not None
@@ -10467,7 +10483,8 @@ class MachinaTUI(App[None]):
                     Text(
                         "⚡ Fast Mode ON — planning disabled, 1 anti-slop pass.",
                         style="#fbbf24",
-                    )
+                    ),
+                    ttl=5.0,
                 )
             elif sub in ("off", "false", "0"):
                 self._set_fast_mode(False)
@@ -10475,7 +10492,8 @@ class MachinaTUI(App[None]):
                     Text(
                         "Fast Mode OFF — full Machina planning, DoR & DoD gates enabled.",
                         style="#a1a1aa",
-                    )
+                    ),
+                    ttl=5.0,
                 )
             else:
                 self._toggle_fast_mode()

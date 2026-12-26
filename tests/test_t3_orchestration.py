@@ -1945,5 +1945,53 @@ async def test_plan_revision_reuses_warm_plan_thread_with_surgical_delta_prompt(
     assert "Also add keyboard shortcut" in plan_dispatches_2[1]["prompt"]
 
 
+@pytest.mark.asyncio
+async def test_fast_mode_uses_beyonder_supreme_orchestrator_isolated_tester_and_auto_approve(
+    tmp_path: Path,
+) -> None:
+    """Fast Mode splits via Beyonder, auto-approves without human gate, and runs isolated Tester ∥ Exec."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    engine = MachinaEngine(
+        store, checkpointer=checkpointer, docker_runner=_TaskAwareDockerRunner()
+    )  # type: ignore[arg-type]
+    run_id = "run-beyonder-fast"
+
+    class _FastSplitRuntime(ScriptedT3Runtime):
+        async def dispatch(self, *args: Any, **kwargs: Any) -> T3DispatchResult:
+            title = str(kwargs.get("title") or "")
+            if "[beyonder:fast-split]" in title:
+                # Simulate Beyonder fast-split submitting the lightweight plan
+                kwargs = {**kwargs, "title": title}
+                res = await super().dispatch(*args, **kwargs)
+                await self.engine.submit_plan(**_plan_kwargs(self.repo_path, self.run_id))
+                return res
+            return await super().dispatch(*args, **kwargs)
+
+    rt = _FastSplitRuntime(engine, repo_path=tmp_path, run_id=run_id)
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add multiply and square helpers",
+        fast_mode=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert summary["status"] == "completed"
+    assert summary.get("interrupted") is False
+    assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
+    split_calls = [d for d in rt.dispatches if d["title"].startswith("[beyonder:fast-split]")]
+    assert len(split_calls) == 1
+    assert "Beyonder" in split_calls[0]["prompt"]
+    assert "ZERO test leakage" in split_calls[0]["prompt"]
+    tester_calls = [d for d in rt.dispatches if d["title"].startswith("[tester]")]
+    assert len(tester_calls) == 1
+
+
+
 
 

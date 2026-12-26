@@ -73,6 +73,13 @@ Living log of key architectural, reliability, performance, and UX design finding
 - **Finding:** During a live parallel 3-task run against `greeting-kit` (which lacks `__pycache__/` in `.gitignore`), both `T1` and `T2` ran `pytest` and generated binary `__pycache__/*.pyc` files. `WorktreeManager.commit_all` ran `git add -A` and only unstaged `.machina`, committing `.pyc` files into both branches and causing an immediate binary merge conflict when the second task merged.
 - **Invariant:** `WorktreeManager.commit_all` and `changed_files` always exclude `.machina`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.tox`, `.nox`, `*.pyc`, `*.pyo`, `*.pyd`, `.coverage`, and `*.egg-info` regardless of the target repo's `.gitignore`.
 
+## 12. Beyonder as Fast Mode Supreme Orchestrator & Playwright-Only PR Demos
+- **Finding 1 (Fast Mode Isolation):** Nested subagents inside a single Fast Mode thread leaked test files to Exec and skipped Beyonder code quality review and visual self-review PR demos.
+- **Invariant 1:** Fast Mode runs through `sprint_graph.py` with `fast_mode=True, auto_approve=True`: Beyonder performs a lightweight fast task split (`[beyonder:fast-split]`, no human Confirm wait), then Machina's continuous DAG pool launches separate top-level Tester (hidden holdouts, zero test leakage) ∥ parallel Exec threads, Beyonder failure triage, Playwright PR video visual self-review, and a **1-pass** Beyonder code quality review (vs 2 passes in Normal Mode).
+- **Finding 2 (Demo Quality):** VHS blind keystroke tapes produced low-res, passive recordings on mouse-driven TUIs.
+- **Invariant 2:** VHS (`vhs`/`ttyd`) is removed from Machina's config/demos/installers; `playwright` + `textual-serve` are bundled in `pyproject.toml` and `playwright install chromium` runs in `install.ps1`/`install.sh`. PR demo prompts enforce `1280×720` Playwright recording with a strict per-story storyboard (`initial state → real user interaction → visible result held ~2s`) and zero startup dead air.
+
+
 
 
 

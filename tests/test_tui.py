@@ -2551,9 +2551,10 @@ async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
         assert handoff.display is False
         assert len(dispatched) == 1
         ho_prompt = dispatched[0][2]
-        assert "FAST MODE (feature)" in ho_prompt
+        assert "Beyonder" in ho_prompt
+        assert "Fast Mode Supreme Orchestrator" in ho_prompt
         assert "tweak sidebar spacing" in ho_prompt
-        assert "Exec + Tester" in ho_prompt
+        assert "ZERO test leakage" in ho_prompt
 
         await app._handle_slash_command("/fast off")
         await pilot.pause()
@@ -4702,6 +4703,43 @@ async def test_tui_permanent_stop_confirm_lock_resizer_arrow_and_live_steering(
         app.on_mouse_move(move_out)
         assert resizer.has_class("-hover") is False
         assert "↔" not in str(resizer.render())
+
+
+@pytest.mark.asyncio
+async def test_tui_fast_mode_active_placeholder_and_stop_button(tmp_path: Path) -> None:
+    """Active Fast Mode runs show in-progress placeholder + Stop button; completed Fast runs show Round 2."""
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-fast-ph",
+        title="Fast Placeholder",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="fast",
+        status=RunStatus.RUNNING,
+        baseline_metrics={"mode": "fast", "iteration": 1},
+    )
+    await store.create_run(run)
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        prompt = app.query_one("#prompt-input")
+        assert "in progress" in prompt.placeholder.lower()
+        assert "Round 2" not in prompt.placeholder
+        assert app.query_one("#act-stop-run", Static).display is True
+
+        await store.update_run_status(run.id, RunStatus.COMPLETED)
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert "Round 2" in prompt.placeholder
+        assert app.query_one("#act-stop-run", Static).display is False
+
 
 
 

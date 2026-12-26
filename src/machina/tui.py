@@ -86,7 +86,6 @@ from machina.t3_threads import interrupt_t3_threads
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 from machina.workers.t3_orchestrator import (
     resume_t3_sprint,
-    run_t3_fast,
     run_t3_sprint,
     sprint_thread_id,
 )
@@ -1197,7 +1196,11 @@ class MachinaTUI(App[None]):
 
     _SLASH_COMMANDS: ClassVar[list[tuple[str, str, bool]]] = [
         ("/new", "Start a guided run (feature / bugfix / optimize)", False),
-        ("/fast", "Toggle Fast Mode (skip planning, DoR & DoD for fast bursts)", False),
+        (
+            "/fast",
+            "Toggle Fast Mode (Beyonder fast-split, no approval wait, 1-pass review)",
+            False,
+        ),
         ("/overview", "Pipeline progress, stages, agents & tasks (F1)", False),
         ("/stories", "User stories & Given/When/Then ACs (F2)", False),
         ("/gates", "DoR & DoD criteria, exit codes & traces (F3)", False),
@@ -2794,7 +2797,7 @@ class MachinaTUI(App[None]):
         if self._fast_mode:
             self._show(
                 Text(
-                    "⚡ Fast Mode ON — bursts skip planning, DoR, and DoD verification.",
+                    "⚡ Fast Mode ON — Beyonder fast-splits tasks (no approval wait), isolated Tester ∥ Exec, 1-pass review.",
                     style="#fbbf24",
                 )
             )
@@ -2930,6 +2933,15 @@ class MachinaTUI(App[None]):
                     if self._is_aborted_run(active):
                         prompt.placeholder = (
                             "Run aborted — read-only (use /new or + New Run for a fresh run)"
+                        )
+                    elif self._is_fast_run(active) and active.status in (
+                        RunStatus.PLANNING,
+                        RunStatus.DOR_PENDING,
+                        RunStatus.RUNNING,
+                        RunStatus.INTEGRATING,
+                    ):
+                        prompt.placeholder = (
+                            "⚡ Fast run in progress — click ■ Stop above to stop…"
                         )
                     elif self._is_fast_run(active):
                         next_round = (
@@ -9462,56 +9474,18 @@ class MachinaTUI(App[None]):
         prompt_text: str = "",
         existing_thread_id: str | None = None,
     ) -> asyncio.Task[Any]:
-        """Run a Fast Mode burst through LangGraph (`run_t3_fast`) in the background."""
+        """Run Fast Mode via Beyonder Supreme Orchestrator (fast split → isolated Tester ∥ Exec → 1-pass Beyonder)."""
+        _ = prompt_text, existing_thread_id
         self._cancel_orchestrator_task(run_id)
-        prov, model, think_option_id, think_value = self._resolve_tui_t3_options()
-        repo = str(Path(repo_path or self.repo_path).resolve())
-
-        def _on_event(event_type: str, payload: dict[str, Any], _task_id: str | None) -> None:
-            if event_type == "fast_burst_dispatched":
-                tid = str(payload.get("thread_id") or "")
-                if tid:
-                    self._persist_t3_thread("exec", tid)
-            self._schedule_orchestrator_refresh()
-
-        async def _runner() -> dict[str, Any]:
-            try:
-                rt = self._resolve_t3_runtime()
-
-                async def _exec(s: MachinaStore) -> dict[str, Any]:
-                    return await run_t3_fast(
-                        MachinaEngine(s),
-                        run_id,
-                        runtime=rt,
-                        repo_path=repo,
-                        profile=profile,
-                        intent=intent,
-                        title=title,
-                        prompt_text=prompt_text,
-                        existing_thread_id=existing_thread_id,
-                        provider=prov,
-                        model=model,
-                        thought_option_id=think_option_id,
-                        thought_level=think_value,
-                        event_callback=_on_event,
-                    )
-
-                res = await self._with_store(_exec, retry=False)
-                with contextlib.suppress(Exception):
-                    await self._refresh_state(force=True)
-                return res
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._show(Text(f"✗ Fast burst error: {exc}", style="#f38ba8"), ttl=8.0)
-                return {"run_id": run_id, "status": "failed", "error": str(exc)}
-            finally:
-                if self._orchestrator_tasks.get(run_id) is asyncio.current_task():
-                    self._orchestrator_tasks.pop(run_id, None)
-
-        task = asyncio.create_task(_runner())
-        self._orchestrator_tasks[run_id] = task
-        return task
+        return self._launch_langgraph_sprint(
+            run_id,
+            repo_path=repo_path,
+            profile=profile,
+            intent=intent,
+            title=title,
+            fast_mode=True,
+            auto_approve=True,
+        )
 
     def _launch_langgraph_sprint(
         self,
@@ -9521,6 +9495,7 @@ class MachinaTUI(App[None]):
         profile: str | None = None,
         intent: str = "",
         title: str = "",
+        fast_mode: bool = False,
         auto_approve: bool = False,
         resume_value: Any | None = None,
     ) -> asyncio.Task[Any]:
@@ -9590,6 +9565,7 @@ class MachinaTUI(App[None]):
                         model=model,
                         thought_option_id=think_option_id,
                         thought_level=think_value,
+                        fast_mode=fast_mode,
                         auto_approve=auto_approve,
                         human_escalation=True,
                         event_callback=_on_event,
@@ -10439,7 +10415,7 @@ class MachinaTUI(App[None]):
                 self._set_fast_mode(True)
                 self._show(
                     Text(
-                        "⚡ Fast Mode ON — bursts skip planning, DoR, and DoD verification.",
+                        "⚡ Fast Mode ON — Beyonder fast-splits tasks (no approval wait), isolated Tester ∥ Exec, 1-pass review.",
                         style="#fbbf24",
                     )
                 )

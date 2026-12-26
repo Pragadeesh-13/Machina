@@ -144,6 +144,56 @@ def build_plan_steer_prompt(
     )
 
 
+def build_beyonder_fast_split_prompt(
+    *,
+    run_id: str,
+    repo_path: str,
+    profile: str,
+    intent: str,
+    title: str = "",
+    iteration: int = 1,
+    existing_branch: str = "",
+) -> str:
+    """Fast Mode Supreme Orchestrator prompt for Beyonder: split tasks quickly, zero ceremony."""
+    title_note = f"Suggested title: {title}\n" if title else ""
+    continuation_note = (
+        f"CONTINUATION (Round {iteration}): This Fast Mode run already completed an earlier round"
+        + (f" on branch `{existing_branch}`" if existing_branch else "")
+        + ". Split ONLY the new follow-up changes below on top of existing work.\n\n"
+        if iteration > 1
+        else ""
+    )
+    return (
+        f"You are **Beyonder**, Machina's Fast Mode Supreme Orchestrator for run `{run_id}` "
+        f"(`{profile}`) in `{repo_path}`.\n\n"
+        f"{continuation_note}"
+        f"User request:\n{intent}\n\n"
+        f"{title_note}"
+        "FAST MODE — BE CONCISE AND FAST (skip lengthy Agile story/AC/DoR ceremony; Machina "
+        "will auto-approve immediately and launch separate isolated Tester ∥ Exec threads so "
+        "there is ZERO test leakage):\n"
+        f'1. IMMEDIATELY call `machina_set_title(run_id="{run_id}", title="<short 3-6 word title>")` '
+        "(max 45 chars) and emit "
+        f'`machina_fast_status(run_id="{run_id}", worker="dag", message="Beyonder splitting request into parallel tasks…")`.\n'
+        "2. Quickly inspect only the relevant files in the repository so your file paths and "
+        "function signatures are 100% accurate.\n"
+        "3. Split the request into minimal, parallelizable tasks (`T1`, `T2`, …) with "
+        "non-overlapping `allowed_files` and `depends_on` only for real dependencies. Emit "
+        f'`machina_plan_task(run_id="{run_id}", task_id="T1", title="...")` as you define each task.\n'
+        "4. Write a concise, unambiguous `contract` (exact signatures, key edge cases, error types) "
+        "so both the isolated Tester thread and Exec threads share one source of truth.\n"
+        "5. OMIT `holdouts` — a separate top-level Tester thread writes hidden holdout tests.\n\n"
+        f'Call `machina_submit_plan(run_id="{run_id}", repo_path="{repo_path}", '
+        f'profile="{profile}", title=<short 3-6 word title>, intent=<request>, '
+        "stories=[<1-3 brief stories with key ACs>], contract=..., tasks=..., "
+        'definition_of_ready=["Fast Mode — auto-approved"], '
+        "definition_of_done=[<concise verification checks>])` using the Machina MCP server "
+        f'(or write `{repo_path}/.machina/runs/{run_id}/plan_payload.json` and run '
+        f'`machina _submit-plan --file "{repo_path}/.machina/runs/{run_id}/plan_payload.json"`).\n'
+        "After `machina_submit_plan` succeeds, reply with a one-sentence summary and stop immediately."
+    )
+
+
 def build_tester_prompt(
     *,
     run_id: str,

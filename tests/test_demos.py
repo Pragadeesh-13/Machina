@@ -86,28 +86,21 @@ def test_record_run_demos_bugfix_before_and_after_command(tmp_path: Path) -> Non
     assert demos[1].local_path and Path(demos[1].local_path).read_text().startswith("after:STATE = 'fixed'")
 
 
-def test_vhs_recorder_falls_back_to_repo_tape_and_finds_winget_tools(
+def test_playwright_recorder_resolves_for_web_repos_without_vhs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import shutil
-
     from machina import demos
     from machina.config import DemoConfig
 
-    repo = tmp_path / "repo"
     worktree = tmp_path / "worktree"
-    (repo / ".machina").mkdir(parents=True)
-    (repo / ".machina" / "demo.tape").write_text("Set Shell powershell\n", encoding="utf-8")
     worktree.mkdir()
+    (worktree / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
     cfg = DemoConfig(enabled=True, mode="auto", upload_strategy="none")
 
-    fake_vhs = tmp_path / "vhs.exe"
-    fake_vhs.write_text("", encoding="utf-8")
-    monkeypatch.setattr(demos, "_find_vhs", lambda: str(fake_vhs))
-    monkeypatch.setattr(shutil, "which", lambda name: None if name == "vhs" else f"/bin/{name}")
-
-    assert demos._find_tape(worktree, cfg, repo) == (repo / ".machina" / "demo.tape").resolve()
-    assert demos.resolve_recorder(worktree, cfg, repo) == "vhs"
+    monkeypatch.setattr(demos, "_has_playwright", lambda: True)
+    assert demos.resolve_recorder(worktree, cfg, tmp_path) == "playwright"
+    assert not hasattr(demos, "_find_vhs")
+    assert not hasattr(demos, "_record_via_vhs")
 
 
 def test_record_run_demos_uses_exec_thread_with_selected_model(
@@ -315,5 +308,7 @@ def test_pr_video_prompt_includes_multi_story_checklist_and_zero_dead_air(tmp_pa
     assert "[US-2] Composer spacing polish" in prompt
     assert "[US-3] Persisted plan revision turns in Conversation" in prompt
     assert "ZERO STARTUP DEAD AIR" in prompt
-    assert "`Hide`" in prompt and "`Show`" in prompt
+    assert "Playwright" in prompt
+    assert "STRICT PER-STORY STORYBOARD" in prompt
+    assert "Do NOT use VHS" in prompt
 

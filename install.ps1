@@ -41,6 +41,24 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to install Machina via uv tool."
 }
 
+# 5. Install Playwright Chromium browser for PR demo video recording (best-effort)
+Write-Host "Installing Playwright Chromium browser..." -ForegroundColor Cyan
+$prevErrPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $toolPy = Join-Path $env:APPDATA "uv\tools\machina\Scripts\python.exe"
+    if (-not (Test-Path $toolPy)) {
+        $toolPy = Join-Path $env:LOCALAPPDATA "uv\tools\machina\Scripts\python.exe"
+    }
+    if (Test-Path $toolPy) {
+        & $toolPy -m playwright install chromium 2>$null | Out-Null
+    }
+} catch {
+    # Optional browser install: do not abort Machina installation if offline
+} finally {
+    $ErrorActionPreference = $prevErrPref
+}
+
 # Persist ~/.local/bin in user PATH and current session
 $prevErrPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"

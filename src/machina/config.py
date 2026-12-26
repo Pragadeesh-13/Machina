@@ -48,11 +48,10 @@ class DefaultsConfig(BaseModel):
 
 class DemoConfig(BaseModel):
     enabled: bool = False
-    mode: Literal["auto", "command", "playwright", "vhs"] = "auto"
+    mode: Literal["auto", "command", "playwright"] = "auto"
     command: str | None = None
     url: str | None = None
     start_server: str | None = None
-    tape: str | None = None
     upload_strategy: Literal["release", "media_branch", "none"] = "release"
     release_tag: str = "machina-demos"
     media_branch: str = "machina-media"

@@ -60,9 +60,7 @@ def _find_tool(name: str) -> str | None:
     home = Path.home()
     local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
     winget_globs = {
-        "vhs": ("charmbracelet.vhs*", "vhs.exe"),
         "ffmpeg": ("Gyan.FFmpeg*", "ffmpeg.exe"),
-        "ttyd": ("tsl0922.ttyd*", "ttyd.exe"),
     }
     if name in winget_globs:
         pattern, exe_name = winget_globs[name]
@@ -84,10 +82,6 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
-def _find_vhs() -> str | None:
-    return _find_tool("vhs")
-
-
 def resolve_recorder(
     worktree_path: Path,
     demo_cfg: DemoConfig,
@@ -98,6 +92,7 @@ def resolve_recorder(
     exec_thread_id: str = "",
 ) -> str | None:
     """Choose the best available recorder for `worktree_path` based on `demo_cfg`."""
+    _ = repo_path
     mode = demo_cfg.mode
     has_exec_thread_target = bool(
         (provider or "").strip()
@@ -109,8 +104,6 @@ def resolve_recorder(
         return "command" if demo_cfg.command else None
     if mode == "playwright":
         return "playwright" if _has_playwright() else None
-    if mode == "vhs":
-        return "vhs" if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path) else None
 
     if demo_cfg.command:
         return "command"
@@ -118,32 +111,11 @@ def resolve_recorder(
         return "exec_thread"
     if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
         return "playwright"
-    if _find_vhs() and _find_tape(worktree_path, demo_cfg, repo_path):
-        return "vhs"
     return None
 
 
 def _has_playwright() -> bool:
     return importlib.util.find_spec("playwright") is not None
-
-
-def _find_tape(
-    worktree_path: Path, demo_cfg: DemoConfig, repo_path: Path | None = None
-) -> Path | None:
-    """Find the VHS tape in the worktree OR the local repo (`.machina/` is gitignored)."""
-    roots = [worktree_path]
-    if repo_path is not None and repo_path.resolve() != worktree_path.resolve():
-        roots.append(repo_path)
-    for root in roots:
-        if demo_cfg.tape:
-            candidate = (root / demo_cfg.tape).resolve()
-            if candidate.exists():
-                return candidate
-        else:
-            default_tape = root / ".machina" / "demo.tape"
-            if default_tape.exists():
-                return default_tape
-    return None
 
 
 def _record_via_command(
@@ -185,47 +157,6 @@ def _record_via_command(
         if alt.exists():
             return alt, ""
     return None, f"Demo command succeeded but did not produce {out_path.name}."
-
-
-def _record_via_vhs(
-    *,
-    worktree_path: Path,
-    out_path: Path,
-    demo_cfg: DemoConfig,
-    repo_path: Path | None = None,
-) -> tuple[Path | None, str]:
-    tape = _find_tape(worktree_path, demo_cfg, repo_path)
-    if tape is None:
-        return None, "No VHS tape file found (.machina/demo.tape)."
-    vhs_exe = _find_vhs()
-    if not vhs_exe:
-        return None, "VHS executable not found."
-    env = os.environ.copy()
-    tool_dirs = [
-        str(Path(exe).parent)
-        for exe in (vhs_exe, _find_tool("ffmpeg"), _find_tool("ttyd"))
-        if exe
-    ]
-    if tool_dirs:
-        env["PATH"] = os.pathsep.join([*tool_dirs, env.get("PATH", "")])
-    try:
-        proc = subprocess.run(
-            [vhs_exe, str(tape), "-o", str(out_path)],
-            cwd=worktree_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=demo_cfg.timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, f"VHS timed out after {demo_cfg.timeout_seconds}s."
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
-        return None, f"VHS exited {proc.returncode}: {err[:300]}"
-    return (out_path if out_path.exists() else None), ""
 
 
 def _record_via_playwright(
@@ -394,33 +325,38 @@ def _build_pr_video_thread_prompt(
         f"(not `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
         f"{story_checklist}"
         "Follow these mandatory rules:\n"
-        "1. **LAUNCH THE REAL APP / UI & COVER EVERY FEATURE:** You must actually launch and "
-        "USE the implemented feature end-to-end — covering **every implemented story/feature** "
-        "in sequence — and record that real usage:\n"
-        "   - Walk through each story/feature in the checklist above (click buttons, switch "
-        "views/tabs, trigger actions/toasts, inspect updated UI states) — NEVER stop after "
-        "demonstrating only 1 feature when multiple features/fixes were implemented.\n"
-        "   - For web apps: start the real server and drive it with Playwright/browser capture.\n"
-        "   - For TUI / Textual / CLI apps: launch the REAL interactive TUI/CLI inside VHS "
-        "or `textual-serve` + Playwright so the video shows the actual rendered UI and user "
-        "interaction.\n"
-        "   - **ZERO STARTUP DEAD AIR:** In VHS tapes, ALWAYS wrap the app launch command in "
-        "`Hide` ... `Sleep` (until the UI is mounted) ... `Show` so the video opens straight "
-        "on the live rendered UI (never waste 5–7 seconds recording a shell prompt or command "
-        "typing). In Playwright, wait until the UI is visible before recording or trim leading "
-        "launch frames.\n"
+        "1. **RECORD WITH PLAYWRIGHT AT 1280×720 & COVER EVERY FEATURE:** You must actually "
+        "launch and USE the implemented feature end-to-end — covering **every implemented "
+        "story/feature** in sequence — using **Playwright** (`viewport={'width': 1280, 'height': 720}`):\n"
+        "   - For web apps: start the real server and drive it interactively with Playwright "
+        "(`record_video_dir`, real clicks/typing/navigation).\n"
+        "   - For TUI / Textual apps: start the real app with `textual_serve.server.Server` "
+        "(serving the worktree's app on a local port) and drive it interactively with **Playwright** "
+        "(`1280×720`) so real mouse clicks, hovers, typing, scrolling, and toasts are captured crisply. "
+        "Do NOT use VHS or blind keystroke tapes.\n"
+        "   - **STRICT PER-STORY STORYBOARD:** For EVERY story/feature in the checklist above, "
+        "clearly demonstrate:\n"
+        "     (a) Initial / before state (~1s),\n"
+        "     (b) Real user interaction (typing, clicking buttons, hovering, switching tabs),\n"
+        "     (c) Visible result (toast, updated panel, state transition) held for ~2s so a human "
+        "reviewer can clearly read it.\n"
+        "     NEVER stop after demonstrating only 1 feature or record a passive static screen.\n"
+        "   - **ZERO STARTUP DEAD AIR:** Wait until the UI is fully mounted and rendered before "
+        "starting capture (or trim leading startup/loading frames with `ffmpeg`) so frame 0 opens "
+        "immediately on the live UI.\n"
         "   - **NEVER record raw Python `repr()`, Rich `Segment(...)` / `RichVisual(...)` "
         "dumps, pytest stdout logs, tracebacks, or static/blank screens.** Do NOT record a "
         "generic Machina tour or a fake demo unrelated to the feature.\n"
-        f"2. **WRITE CLEAN MP4:** Keep the clip concise (10–40s depending on story count) with "
-        f"no initial blank, black, or shell-launch frames, and write the H.264/yuv420p "
-        f"MP4 to exactly: `{out_path}`.\n"
+        f"2. **WRITE CLEAN MP4:** Convert Playwright's WebM to H.264/yuv420p MP4 (1280×720, "
+        f"10–40s depending on story count, no initial blank, black, or loading lead-in frames) at exactly: "
+        f"`{out_path}`.\n"
         "3. **MANDATORY VISUAL SELF-REVIEW:** After writing the MP4, extract key frames "
         "spanning **each demonstrated story** (e.g. via `ffmpeg` PNG snapshots at ~15%, 40%, "
         "65%, 90%) or read the MP4 directly and **inspect what the video actually shows** to confirm:\n"
-        "   - The video opens immediately on the live rendered UI (zero shell-launch dead air, "
+        "   - Frame 0 opens immediately on the live rendered UI (zero loading/shell dead air, "
         "zero raw `Segment(...)`, `repr()`, blank frames, or crashes).\n"
-        "   - **EVERY story in the checklist** is visibly demonstrated and works as specified in the ACs.\n"
+        "   - **EVERY story in the checklist** visibly shows a real interaction AND its resulting "
+        "UI change (reject & re-record if the screen looks passive/static across frames or misses any story).\n"
         f"{fix_instructions}"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
         "single PR immediately after your visual verification finishes with zero issues.\n\n"
@@ -894,7 +830,7 @@ def record_run_demos(
                             "No video recorder configured or installed. "
                             "Set `demo.command` in `.machina/config.yaml` (writing to `$MACHINA_DEMO_OUT`), "
                             "keep a selected T3 provider/model plus active exec thread for in-thread "
-                            "recording, or install Playwright (web) / VHS (CLI/TUI)."
+                            "recording, or install Playwright (`playwright install chromium`)."
                         ),
                     )
                 )
@@ -924,13 +860,6 @@ def record_run_demos(
                         stage=stage,
                         run=run,
                         demo_cfg=config.demo,
-                    )
-                elif recorder == "vhs":
-                    recorded, err = _record_via_vhs(
-                        worktree_path=wt_path,
-                        out_path=out_path,
-                        demo_cfg=config.demo,
-                        repo_path=repo_path,
                     )
                 elif recorder == "playwright":
                     recorded, err = _record_via_playwright(

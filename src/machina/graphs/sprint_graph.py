@@ -49,6 +49,7 @@ from machina.t3_runtime import (
     T3ThreadTimeout,
 )
 from machina.workers.t3_prompts import (
+    build_beyonder_fast_split_prompt,
     build_code_review_prompt,
     build_plan_prompt,
     build_plan_revision_prompt,
@@ -144,6 +145,7 @@ class SprintGraphState(TypedDict, total=False):
     thought_level: str | None
     intent: str
     title: str
+    fast_mode: bool
     auto_approve: bool
     human_escalation: bool
     timeout_seconds: float
@@ -404,12 +406,25 @@ def build_sprint_graph(
 
         tasks = await store.list_tasks(run_id)
         intent_text = str(state.get("intent") or "").strip()
-        if run.status in (
-            RunStatus.AWAITING_APPROVAL,
-            RunStatus.RUNNING,
-            RunStatus.INTEGRATING,
-            RunStatus.COMPLETED,
-        ) or (tasks and not intent_text):
+        is_fast_mode = bool(state.get("fast_mode")) or (
+            str((run.baseline_metrics or {}).get("mode") or "") == "fast"
+        )
+        if not is_fast_mode and (
+            run.status
+            in (
+                RunStatus.AWAITING_APPROVAL,
+                RunStatus.RUNNING,
+                RunStatus.INTEGRATING,
+                RunStatus.COMPLETED,
+            )
+            or (tasks and not intent_text)
+        ):
+            return {
+                "repo_path": str(repo_path),
+                "profile": run.profile.value,
+                "plan_status": run.status.value,
+            }
+        if is_fast_mode and tasks and not intent_text:
             return {
                 "repo_path": str(repo_path),
                 "profile": run.profile.value,
@@ -426,8 +441,13 @@ def build_sprint_graph(
                 ),
             }
 
-        title_prefix = f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
         run_metrics = dict(run.baseline_metrics or {})
+        is_fast_mode = bool(state.get("fast_mode")) or str(run_metrics.get("mode") or "") == "fast"
+        title_prefix = (
+            f"[beyonder:fast-split] {(run.title or run_id)[:30]}"
+            if is_fast_mode
+            else f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
+        )
         iteration = max(1, int(run_metrics.get("iteration") or 1))
         is_revision = str(state.get("plan_status") or "") == "revise"
         revision_feedback = str(state.get("revision_feedback") or "").strip()
@@ -446,7 +466,17 @@ def build_sprint_graph(
             with contextlib.suppress(Exception):
                 prev_ps = await rt.snapshot(existing_plan_tid)
                 prev_plan_run_id = str(getattr(prev_ps, "latest_run_id", "") or "")
-        if is_revision and existing_plan_tid and revision_feedback:
+        if is_fast_mode:
+            prompt = build_beyonder_fast_split_prompt(
+                run_id=run_id,
+                repo_path=str(repo_path),
+                profile=run.profile.value,
+                intent=intent,
+                title=run.title,
+                iteration=iteration,
+                existing_branch=existing_branch,
+            )
+        elif is_revision and existing_plan_tid and revision_feedback:
             prompt = build_plan_revision_prompt(
                 run_id=run_id,
                 repo_path=str(repo_path),
@@ -565,7 +595,10 @@ def build_sprint_graph(
         if not tasks:
             return {"status": "failed", "error": "Cannot execute a run with no tasks."}
 
-        user_approved = bool((run.baseline_metrics or {}).get("user_approved"))
+        is_fast_mode = bool(state.get("fast_mode")) or (
+            str((run.baseline_metrics or {}).get("mode") or "") == "fast"
+        )
+        user_approved = bool((run.baseline_metrics or {}).get("user_approved")) or is_fast_mode
         if not bool(state.get("auto_approve", False)) and not user_approved:
             decision = interrupt(
                 {
@@ -2337,17 +2370,21 @@ def build_sprint_graph(
                                     any_accepted = False
                                     last_reason = ""
 
-                                    for slop_attempt in range(1, 3):
+                                    is_fast_slop = bool(state.get("fast_mode")) or (
+                                        str((run.baseline_metrics or {}).get("mode") or "") == "fast"
+                                    )
+                                    max_slop_passes = 1 if is_fast_slop else 2
+                                    for slop_attempt in range(1, max_slop_passes + 1):
                                         if await _is_aborted(run_id):
                                             break
                                         await _append_exec_status(
-                                            f"Refining code quality (pass {slop_attempt}/2)…"
+                                            f"Refining code quality (pass {slop_attempt}/{max_slop_passes})…"
                                         )
                                         if primary_task is not None:
                                             await _update_task_status(
                                                 run_id,
                                                 primary_tid,
-                                                f"Refining code quality (pass {slop_attempt}/2)…",
+                                                f"Refining code quality (pass {slop_attempt}/{max_slop_passes})…",
                                             )
                                         prev_exec_run_id = ""
                                         if exec_tid:
@@ -2391,13 +2428,13 @@ def build_sprint_graph(
                                         reverify_trace = ""
                                         if clean_snap.is_success:
                                             await _append_exec_status(
-                                                f"Re-checking quality & tests after cleanup (pass {slop_attempt}/2)…"
+                                                f"Re-checking quality & tests after cleanup (pass {slop_attempt}/{max_slop_passes})…"
                                             )
                                             if primary_task is not None:
                                                 await _update_task_status(
                                                     run_id,
                                                     primary_tid,
-                                                    f"Re-checking quality & tests after cleanup (pass {slop_attempt}/2)…",
+                                                    f"Re-checking quality & tests after cleanup (pass {slop_attempt}/{max_slop_passes})…",
                                                 )
                                             after_slop = await asyncio.to_thread(
                                                 analyze_worktree_slop,
@@ -2444,9 +2481,9 @@ def build_sprint_graph(
                                             current_best_sha = await asyncio.to_thread(
                                                 _snapshot_green
                                             )
-                                            if slop_attempt < 2 and not await _is_aborted(run_id):
+                                            if slop_attempt < max_slop_passes and not await _is_aborted(run_id):
                                                 await _append_exec_status(
-                                                    f"Beyonder re-reviewing refactored code (pass {slop_attempt}/2)…"
+                                                    f"Beyonder re-reviewing refactored code (pass {slop_attempt}/{max_slop_passes})…"
                                                 )
                                                 prev_rerev_id = ""
                                                 if code_review_thread_id:

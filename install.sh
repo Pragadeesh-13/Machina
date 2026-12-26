@@ -26,5 +26,12 @@ printf "Installing Machina...\n"
 uv tool install --force --python ">=3.11" --from "git+https://github.com/Pragadeesh-13/Machina.git" machina
 uv tool update-shell >/dev/null 2>&1 || true
 
+# 4. Install Playwright Chromium browser for PR demo video recording (best-effort)
+printf "Installing Playwright Chromium browser...\n"
+TOOL_PY="$HOME/.local/share/uv/tools/machina/bin/python"
+if [ -x "$TOOL_PY" ]; then
+  "$TOOL_PY" -m playwright install chromium >/dev/null 2>&1 || true
+fi
+
 printf "\n✓ Machina installed!\n"
 printf "  Run 'machina' inside any Git repository to start.\n\n"

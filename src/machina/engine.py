@@ -98,6 +98,7 @@ class MachinaEngine:
             self.checkpointer = MemorySaver()
         self.docker_runner = docker_runner
         self._fallback_merge_locks: dict[str, asyncio.Lock] = {}
+        self._fallback_metrics_locks: dict[str, asyncio.Lock] = {}
 
     @asynccontextmanager
     async def _merge_run_lock(self, run_id: str):
@@ -178,14 +179,16 @@ class MachinaEngine:
         """Atomically update `baseline_metrics` via Postgres row lock (with InMemory fallback)."""
         if hasattr(self.store, "mutate_run_metrics"):
             return await self.store.mutate_run_metrics(run_id, mutator)
-        run = await self.store.get_run(run_id)
-        if run is None:
-            raise ValueError(f"Run not found: {run_id}")
-        current = dict(run.baseline_metrics or {})
-        updated = mutator(current)
-        final = current if updated is None else dict(updated)
-        await self.store.update_run_metrics(run_id, final)
-        return final
+        lock = self._fallback_metrics_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
+            run = await self.store.get_run(run_id)
+            if run is None:
+                raise ValueError(f"Run not found: {run_id}")
+            current = dict(run.baseline_metrics or {})
+            updated = mutator(current)
+            final = current if updated is None else dict(updated)
+            await self.store.update_run_metrics(run_id, final)
+            return final
 
     async def submit_plan(
         self,

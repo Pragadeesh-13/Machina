@@ -174,6 +174,45 @@ async def _maybe_sleep(seconds: float) -> None:
     await asyncio.sleep(max(0.0, seconds))
 
 
+def _parse_plan_approval_decision(decision: Any) -> tuple[bool, str, str]:
+    """Normalize a plan-approval interrupt decision into `(approved, action, feedback)`."""
+    if isinstance(decision, dict):
+        action = str(decision.get("action") or "").strip().lower()
+        feedback = str(decision.get("feedback") or decision.get("changes") or "").strip()
+        approved = bool(decision.get("approved", action != "revise"))
+        return approved, action, feedback
+    if isinstance(decision, bool):
+        return decision, "", ""
+    if isinstance(decision, str):
+        low = decision.strip().lower()
+        if low.startswith("revise:"):
+            return False, "revise", decision.split(":", 1)[1].strip()
+        return low not in ("reject", "abort", "false", "no"), "", ""
+    return True, "", ""
+
+
+def _append_plan_revision_turns(
+    metrics: dict[str, Any] | None,
+    feedback: str,
+) -> dict[str, Any] | None:
+    """Return updated metrics with Plan Revision divider + user turn, or None if unchanged."""
+    if not feedback:
+        return None
+    updated = dict(metrics or {})
+    turns = list(updated.get("turns") or [])
+    last_turn = turns[-1] if turns and isinstance(turns[-1], dict) else None
+    if (
+        last_turn is not None
+        and last_turn.get("role") == "user"
+        and str(last_turn.get("text") or "") == feedback
+    ):
+        return None
+    turns.append({"role": "divider", "text": "Plan Revision"})
+    turns.append({"role": "user", "text": feedback})
+    updated["turns"] = turns[-120:]
+    return updated
+
+
 def build_sprint_graph(
     store: MachinaStore,
     checkpointer: BaseCheckpointSaver[Any],
@@ -522,24 +561,11 @@ def build_sprint_graph(
                     "tasks": [{"id": t.id, "title": t.title} for t in tasks],
                 }
             )
-            approved = True
-            feedback = ""
-            action = ""
-            if isinstance(decision, dict):
-                action = str(decision.get("action") or "").strip().lower()
-                feedback = str(decision.get("feedback") or decision.get("changes") or "").strip()
-                approved = bool(decision.get("approved", action != "revise"))
-            elif isinstance(decision, bool):
-                approved = decision
-            elif isinstance(decision, str):
-                low = decision.strip().lower()
-                if low.startswith("revise:"):
-                    approved = False
-                    action = "revise"
-                    feedback = decision.split(":", 1)[1].strip()
-                else:
-                    approved = low not in ("reject", "abort", "false", "no")
+            approved, action, feedback = _parse_plan_approval_decision(decision)
             if not approved and (action == "revise" or feedback):
+                updated_metrics = _append_plan_revision_turns(run.baseline_metrics, feedback)
+                if updated_metrics is not None:
+                    await store.update_run_metrics(run_id, updated_metrics)
                 base_intent = str(state.get("intent") or "").strip()
                 revised_intent = (
                     f"{base_intent}\n\nRequested plan changes:\n{feedback}"

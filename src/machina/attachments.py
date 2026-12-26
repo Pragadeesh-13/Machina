@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
-from collections.abc import Sequence
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -150,3 +155,182 @@ def format_intent_with_attachments(intent: str, attachments: Sequence[Path | str
         return base
     lines = "\n".join(f"- {path}" for path in attachments)
     return f"{base}\n\nAttached images:\n{lines}"
+
+
+def extract_pasted_image_paths(raw: str, *, base_dir: Path | None = None) -> list[Path]:
+    """Extract validated, deduplicated image paths from a pasted string (all-or-nothing)."""
+    if not raw:
+        return []
+    lines = [
+        line for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()
+    ]
+    if not lines:
+        return []
+    result: list[Path] = []
+    for line in lines:
+        try:
+            validated = validate_image_path(line, base_dir=base_dir)
+        except (ValueError, OSError):
+            return []
+        result = dedupe_attachments(result, validated)
+    return result
+
+
+def save_clipboard_image(data: bytes, dest_dir: Path, *, ext: str = ".png") -> Path:
+    """Persist raw clipboard image bytes content-addressed under `dest_dir`."""
+    if not data:
+        raise ValueError("Clipboard image data cannot be empty.")
+    raw_ext = ext.strip().lower()
+    norm_ext = (raw_ext if raw_ext.startswith(".") else f".{raw_ext}") if raw_ext else ""
+    if norm_ext not in IMAGE_EXTENSIONS:
+        supported = ", ".join(sorted(IMAGE_EXTENSIONS))
+        raise ValueError(
+            f"Unsupported image extension '{norm_ext or '(none)'}'. Supported: {supported}"
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    target = (dest_dir / f"pasted-{digest}{norm_ext}").resolve()
+    if not target.exists():
+        target.write_bytes(data)
+    return target
+
+
+def _run_clipboard_cmd(
+    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    args: list[str],
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return runner(args, capture_output=True, check=False, timeout=timeout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def read_clipboard_image_paths(
+    dest_dir: Path,
+    *,
+    platform: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    timeout: float = 5.0,
+) -> list[Path]:
+    """Read image file drop paths or raw image bytes from the OS clipboard."""
+    plat = sys.platform if platform is None else platform
+    run = subprocess.run if runner is None else runner
+    locate = shutil.which if which is None else which
+
+    try:
+        if plat.startswith("win") or plat == "win32":
+            ps = locate("powershell") or locate("pwsh")
+            if not ps:
+                return []
+            drop_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$files = [System.Windows.Forms.Clipboard]::GetFileDropList(); "
+                'if ($files) { $files -join "`n" }'
+            )
+            drop_res = _run_clipboard_cmd(
+                run,
+                [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", drop_script],
+                timeout,
+            )
+            if drop_res is not None and drop_res.returncode == 0 and drop_res.stdout:
+                text = drop_res.stdout.decode("utf-8", errors="replace")
+                dropped: list[Path] = []
+                for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                    if not line.strip():
+                        continue
+                    try:
+                        validated = validate_image_path(line)
+                    except (ValueError, OSError):
+                        continue
+                    dropped = dedupe_attachments(dropped, validated)
+                if dropped:
+                    return dropped
+
+            img_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "Add-Type -AssemblyName System.Drawing; "
+                "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+                "if ($img -ne $null) { "
+                "$ms = New-Object System.IO.MemoryStream; "
+                "$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); "
+                "$out = [Console]::OpenStandardOutput(); "
+                "$bytes = $ms.ToArray(); "
+                "$out.Write($bytes, 0, $bytes.Length); "
+                "$ms.Dispose(); $img.Dispose() }"
+            )
+            img_res = _run_clipboard_cmd(
+                run,
+                [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", img_script],
+                timeout,
+            )
+            if (
+                img_res is not None
+                and img_res.returncode == 0
+                and img_res.stdout
+                and img_res.stdout.strip()
+            ):
+                return [save_clipboard_image(img_res.stdout, dest_dir, ext=".png")]
+            return []
+
+        if plat == "darwin":
+            pngpaste = locate("pngpaste")
+            if pngpaste:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_png = Path(tmp_dir) / "clipboard.png"
+                    res = _run_clipboard_cmd(run, [pngpaste, str(tmp_png)], timeout)
+                    if res is not None and res.returncode == 0 and tmp_png.is_file():
+                        data = tmp_png.read_bytes()
+                        if data:
+                            return [save_clipboard_image(data, dest_dir, ext=".png")]
+                return []
+
+            osascript = locate("osascript")
+            if osascript:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    for clip_class, ext in (("PNGf", ".png"), ("TIFF", ".tiff")):
+                        tmp_img = Path(tmp_dir) / f"clipboard{ext}"
+                        escaped_path = str(tmp_img).replace("\\", "\\\\").replace('"', '\\"')
+                        script = (
+                            f'set theFile to open for access (POSIX file "{escaped_path}") '
+                            "with write permission\n"
+                            "try\n"
+                            f"    set imgData to the clipboard as «class {clip_class}»\n"
+                            "    set eof of theFile to 0\n"
+                            "    write imgData to theFile\n"
+                            "    close access theFile\n"
+                            "on error errMsg\n"
+                            "    close access theFile\n"
+                            "    error errMsg\n"
+                            "end try"
+                        )
+                        res = _run_clipboard_cmd(run, [osascript, "-e", script], timeout)
+                        if res is not None and res.returncode == 0 and tmp_img.is_file():
+                            data = tmp_img.read_bytes()
+                            if data:
+                                return [save_clipboard_image(data, dest_dir, ext=ext)]
+                return []
+            return []
+
+        wl_paste = locate("wl-paste")
+        if wl_paste:
+            res = _run_clipboard_cmd(run, [wl_paste, "--type", "image/png"], timeout)
+            if res is not None and res.returncode == 0 and res.stdout and res.stdout.strip():
+                return [save_clipboard_image(res.stdout, dest_dir, ext=".png")]
+            return []
+
+        xclip = locate("xclip")
+        if xclip:
+            res = _run_clipboard_cmd(
+                run,
+                [xclip, "-selection", "clipboard", "-t", "image/png", "-o"],
+                timeout,
+            )
+            if res is not None and res.returncode == 0 and res.stdout and res.stdout.strip():
+                return [save_clipboard_image(res.stdout, dest_dir, ext=".png")]
+            return []
+
+        return []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []

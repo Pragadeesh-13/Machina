@@ -2547,7 +2547,8 @@ class MachinaTUI(App[None]):
                 if isinstance(prompt, _PromptInput)
                 else prompt.value
             )
-            if "\n" in expanded or len(expanded) > 72:
+            avail_w = max(40, (prompt.content_size.width or prompt.size.width or 80) - 2)
+            if "\n" in expanded or len(expanded) > avail_w:
                 line_count = expanded.count("\n") + 1
                 preview_box.border_title = (
                     f"Prompt ({line_count} lines · scroll to review)"

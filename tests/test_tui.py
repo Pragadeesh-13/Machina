@@ -45,7 +45,7 @@ async def test_tui_logo_is_responsive_across_widths() -> None:
         narrow = str(app3.query_one("#logo", Static).render())
         assert "M A C H I N A" in narrow
 
-        prompt = app3.query_one("#prompt-input", Input)
+        prompt = app3.query_one("#prompt-input")
         prompt.value = "/help"
         await pilot.click("#prompt-send")
         await pilot.pause()
@@ -65,7 +65,7 @@ async def test_tui_photo_attachments_flow(tmp_path: Path) -> None:
     app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         bar = app.query_one("#attachments-bar")
         assert bar.display is False
         assert len(app.query("#prompt-attach")) == 0
@@ -200,7 +200,7 @@ async def test_tui_photo_attachments_hardening(
     app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         bar = app.query_one("#attachments-bar")
         cmd_log = app.query_one("#command-log", Static)
         assert len(app.query("#prompt-attach")) == 0
@@ -2536,7 +2536,7 @@ async def test_tui_fast_mode_skips_planning_and_dor_dod(tmp_path: Path) -> None:
 
         await pilot.click("#prof-feature")
         await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         prompt.value = "tweak sidebar spacing"
         await pilot.press("enter")
         await pilot.pause()
@@ -2616,7 +2616,7 @@ async def test_tui_normal_run_continual_loop_output_and_toast_ttl(tmp_path: Path
             snapshot_fn=lambda tid: T3ThreadSnapshot(thread_id=tid, status="running"),
             interrupt_fn=lambda tids, **_: {t: True for t in tids},
         )
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         prompt.value = "add dark mode toggle too"
         await pilot.press("enter")
         await pilot.pause()
@@ -3609,7 +3609,7 @@ async def test_tui_aborted_run_is_terminal_retires_threads_and_cannot_resume(
         assert any(r.id == run.id for r in completed)
 
         # Prompt bar is read-only and continuing an aborted run is blocked.
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         assert "aborted" in prompt.placeholder.lower()
         await app._continue_active_run(store.runs[run.id], "keep going")
         await pilot.pause()
@@ -3789,19 +3789,18 @@ async def test_tui_multiline_paste_preserves_all_lines_and_bullets(tmp_path: Pat
     )
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
+        assert len(app.query("#prompt-preview")) == 0
         await pilot.click("#prof-feature")
         await pilot.pause()
         prompt.post_message(events.Paste(multiline))
         await pilot.pause()
-        assert "4 lines" in prompt.value
-        assert app.query_one("#prompt-preview").display is True
-        assert "- Attrition rate by department" in str(
-            app.query_one("#prompt-preview-text", Static).render()
-        )
+        assert prompt.value == multiline
+        assert int(prompt.styles.height.value) == 4
         await pilot.press("enter")
         await pilot.pause(0.2)
-        assert app.query_one("#prompt-preview").display is False
+        assert prompt.value == ""
+        assert int(prompt.styles.height.value) == 1
 
     assert len(store.runs) == 1
     run = next(iter(store.runs.values()))
@@ -3868,7 +3867,7 @@ async def test_tui_continue_completed_run_ui_and_state_reset(
         await app._refresh_state(force=True)
         await pilot.pause()
 
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         assert "Round 2" in prompt.placeholder
 
         # Continue the completed run
@@ -3950,7 +3949,7 @@ async def test_tui_continue_completed_fast_run_reopens_and_renders_round_2(
         await app._refresh_state(force=True)
         await pilot.pause()
 
-        prompt = app.query_one("#prompt-input", Input)
+        prompt = app.query_one("#prompt-input")
         assert "Round 2" in prompt.placeholder
 
         await app._continue_active_run(app._active_run(), "Add subtle border glow")  # type: ignore[arg-type]

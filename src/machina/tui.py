@@ -38,7 +38,8 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Input, Static
+from textual.message import Message
+from textual.widgets import Input, Static, TextArea
 
 from machina import __version__
 from machina.attachments import (
@@ -285,13 +286,86 @@ def _looks_like_explicit_image_path(raw: str) -> bool:
     return False
 
 
-class _PromptInput(Input):
-    """Single-line prompt Input that preserves full multi-line pastes (bullets, newlines, code)."""
+class _PromptInput(TextArea):
+    """Self-expanding multi-line prompt composer (1 line -> grows up to 6 lines, then scrolls).
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._pasted_blocks: dict[str, str] = {}
-        self._paste_seq: int = 0
+    - `Enter` submits the prompt (via `_PromptInput.Submitted`).
+    - `Shift+Enter` / `Ctrl+J` inserts a newline.
+    - Multi-line pastes stay natively inline inside the box and expand it automatically.
+    - Exposes `.value`, `.cursor_position`, `.action_submit()`, `.expand_pasted()`, and
+      `.clear_pasted()` for seamless compatibility with Machina handlers and tests.
+    """
+
+    class Submitted(Message):
+        def __init__(self, input_widget: _PromptInput, value: str) -> None:
+            self.input = input_widget
+            self.value = value
+            super().__init__()
+
+    def __init__(
+        self,
+        *,
+        placeholder: str = "",
+        id: str | None = None,
+        select_on_focus: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        del select_on_focus
+        super().__init__(
+            "",
+            placeholder=placeholder,
+            soft_wrap=True,
+            compact=True,
+            show_line_numbers=False,
+            highlight_cursor_line=False,
+            tab_behavior="focus",
+            id=id,
+            **kwargs,
+        )
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, val: str) -> None:
+        self.load_text(val or "")
+        self.move_cursor(self.document.end)
+        self._sync_height()
+
+    @property
+    def cursor_position(self) -> int:
+        return len(self.text)
+
+    @cursor_position.setter
+    def cursor_position(self, pos: int) -> None:
+        text = self.text
+        clamped = max(0, min(len(text), int(pos)))
+        prefix = text[:clamped]
+        row = prefix.count("\n")
+        col = len(prefix.rsplit("\n", 1)[-1])
+        self.move_cursor((row, col))
+
+    def _sync_height(self) -> None:
+        avail_w = max(20, (self.content_size.width or self.size.width or 80) - 1)
+        lines = (self.text or "").split("\n")
+        wrapped = sum(max(1, (len(ln) + avail_w - 1) // avail_w) for ln in lines)
+        target_h = max(1, min(6, wrapped))
+        self.styles.height = target_h
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":
+            event.prevent_default()
+            event.stop()
+            await self.action_submit()
+            return
+        if event.key in ("shift+enter", "ctrl+j"):
+            event.prevent_default()
+            event.stop()
+            self.insert("\n")
+            self._sync_height()
+            return
+        await super()._on_key(event)
 
     def _on_paste(self, event: events.Paste) -> None:
         raw = event.text or ""
@@ -300,48 +374,22 @@ class _PromptInput(Input):
             event.stop()
             return
         normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
-        if "\n" not in normalized:
-            super()._on_paste(event)
-            return
-        lines = normalized.split("\n")
-        non_empty = [ln.strip() for ln in lines if ln.strip()]
-        preview = (
-            (non_empty[0][:28] + "…")
-            if non_empty and len(non_empty[0]) > 28
-            else (non_empty[0] if non_empty else "")
-        )
-        self._paste_seq += 1
-        token = (
-            f"[Pasted #{self._paste_seq} · {len(lines)} lines: {preview}]"
-            if preview
-            else f"[Pasted #{self._paste_seq} · {len(lines)} lines]"
-        )
-        self._pasted_blocks[token] = normalized
-        selection = self.selection
-        if selection.is_empty:
-            self.insert_text_at_cursor(token)
-        else:
-            self.replace(token, *selection)
+        self.insert(normalized)
+        self._sync_height()
         event.prevent_default()
         event.stop()
-        sync_fn = getattr(self.app, "_sync_prompt_preview", None)
-        if callable(sync_fn):
-            sync_fn()
+
+    def on_resize(self) -> None:
+        self._sync_height()
+
+    async def action_submit(self) -> None:
+        self.post_message(self.Submitted(self, self.text))
 
     def expand_pasted(self, text: str | None = None) -> str:
-        """Expand any multi-line paste tokens back to the exact original multi-line text."""
-        out = self.value if text is None else text
-        for token, content in self._pasted_blocks.items():
-            if token in out:
-                out = out.replace(token, content)
-        return out
+        return self.text if text is None else text
 
     def clear_pasted(self) -> None:
-        self._pasted_blocks.clear()
-        self._paste_seq = 0
-        sync_fn = getattr(self.app, "_sync_prompt_preview", None)
-        if callable(sync_fn):
-            sync_fn()
+        self._sync_height()
 
 
 class MachinaTUI(App[None]):
@@ -1020,34 +1068,14 @@ class MachinaTUI(App[None]):
         background: #4c1d95;
     }
 
-    #prompt-preview {
-        display: none;
-        width: 1fr;
-        height: auto;
-        max-height: 7;
-        overflow-y: auto;
-        scrollbar-size: 1 1;
-        scrollbar-color: #8b5cf6;
-        scrollbar-color-hover: #c4b5fd;
-        scrollbar-background: #181326;
-        border: round #2e1065;
-        background: #0e0b18;
-        padding: 0 1;
-        margin: 0;
-    }
-
-    #prompt-preview-text {
-        width: 1fr;
-        height: auto;
-        color: #e4e4e7;
-    }
-
     #prompt-box {
-        height: 3;
+        height: auto;
+        min-height: 3;
+        max-height: 8;
         border: round #2e1065;
         background: #08070c;
         padding: 0 1;
-        align: left middle;
+        align: left top;
     }
 
     #prompt-box:focus-within {
@@ -1057,10 +1085,16 @@ class MachinaTUI(App[None]):
     #prompt-input {
         width: 1fr;
         height: 1;
+        min-height: 1;
+        max-height: 6;
         border: none;
         background: #08070c;
         color: #f4f4f5;
         padding: 0;
+        scrollbar-size: 1 1;
+        scrollbar-color: #8b5cf6;
+        scrollbar-color-hover: #c4b5fd;
+        scrollbar-background: #181326;
     }
 
     #prompt-input:focus {
@@ -1069,10 +1103,14 @@ class MachinaTUI(App[None]):
         background-tint: transparent;
     }
 
-    #prompt-input > .input--cursor {
+    #prompt-input > .text-area--cursor {
         background: #8b5cf6;
         color: #08070c;
         text-style: bold;
+    }
+
+    #prompt-input > .text-area--placeholder {
+        color: #52525b;
     }
 
     #prompt-send {
@@ -1338,8 +1376,6 @@ class MachinaTUI(App[None]):
                 yield Static("", id="guided-hint")
             with Horizontal(id="attachments-bar"):
                 pass
-            with VerticalScroll(id="prompt-preview"):
-                yield Static("", id="prompt-preview-text", markup=False)
             with Horizontal(id="prompt-box"):
                 yield Static("▶ ", id="prompt-send")
                 yield _PromptInput(
@@ -2537,35 +2573,14 @@ class MachinaTUI(App[None]):
             self._render_live_board(force=True)
 
     def _sync_prompt_preview(self) -> None:
-        """Show a growing, scrollable prompt preview for multi-line pastes or long prompts."""
+        """Auto-resize the self-expanding `#prompt-input` box (1 -> 6 lines)."""
         with contextlib.suppress(Exception):
-            prompt = self.query_one("#prompt-input", Input)
-            preview_box = self.query_one("#prompt-preview", VerticalScroll)
-            preview_txt = self.query_one("#prompt-preview-text", Static)
-            expanded = (
-                prompt.expand_pasted(prompt.value)
-                if isinstance(prompt, _PromptInput)
-                else prompt.value
-            )
-            avail_w = max(40, (prompt.content_size.width or prompt.size.width or 80) - 2)
-            if "\n" in expanded or len(expanded) > avail_w:
-                line_count = expanded.count("\n") + 1
-                preview_box.border_title = (
-                    f"Prompt ({line_count} lines · scroll to review)"
-                    if line_count > 1
-                    else "Prompt (scroll to review)"
-                )
-                preview_txt.update(expanded)
-                preview_box.display = True
-                return
-            preview_txt.update("")
-            preview_box.display = False
+            prompt = self.query_one("#prompt-input", _PromptInput)
+            prompt._sync_height()
 
     def _focus_prompt(self) -> None:
-        prompt = self.query_one("#prompt-input", Input)
+        prompt = self.query_one("#prompt-input", _PromptInput)
         self.screen.set_focus(prompt, scroll_visible=False)
-        # Keep cursor steady (no blinking) to prevent caret-jump artifacts during live repaints.
-        prompt.cursor_blink = False
         with contextlib.suppress(Exception):
             prompt._pause_blink(visible=True)
 
@@ -2749,7 +2764,7 @@ class MachinaTUI(App[None]):
 
     def _set_guided_profile(self, profile: RunProfile | None) -> None:
         self._selected_profile = profile
-        prompt = self.query_one("#prompt-input", Input)
+        prompt = self.query_one("#prompt-input", _PromptInput)
         hint = self.query_one("#guided-hint", Static)
         for prof in (RunProfile.FEATURE, RunProfile.BUGFIX, RunProfile.OPTIMIZE):
             chip = self.query_one(f"#prof-{prof.value}", Static)
@@ -2824,6 +2839,12 @@ class MachinaTUI(App[None]):
             self._update_slash_menu(event.value)
             self._sync_prompt_preview()
 
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "prompt-input":
+            self._slash_idx = 0
+            self._update_slash_menu(event.text_area.text)
+            self._sync_prompt_preview()
+
     def _click_hits_handoff_input(self, event: events.MouseEvent) -> Input | None:
         box = self.query_one("#handoff-box", Vertical)
         if box.display:
@@ -2864,7 +2885,7 @@ class MachinaTUI(App[None]):
             if not self._new_run_page:
                 active = self._active_run()
                 if active is not None:
-                    prompt = self.query_one("#prompt-input", Input)
+                    prompt = self.query_one("#prompt-input", _PromptInput)
                     if self._is_aborted_run(active):
                         prompt.placeholder = (
                             "Run aborted — read-only (use /new or + New Run for a fresh run)"
@@ -3048,7 +3069,7 @@ class MachinaTUI(App[None]):
                 await self._stop_turn_only(active)
                 self._focus_prompt()
                 return
-            prompt = self.query_one("#prompt-input", Input)
+            prompt = self.query_one("#prompt-input", _PromptInput)
             await prompt.action_submit()
             self._focus_prompt()
             return
@@ -3059,7 +3080,7 @@ class MachinaTUI(App[None]):
                 return
             if 0 <= idx < len(self._slash_matches):
                 cmd, _, needs_args = self._slash_matches[idx]
-                prompt = self.query_one("#prompt-input", Input)
+                prompt = self.query_one("#prompt-input", _PromptInput)
                 self._hide_slash_menu()
                 if needs_args:
                     prompt.value = f"{cmd} "
@@ -9320,7 +9341,7 @@ class MachinaTUI(App[None]):
         """Send proposed plan changes back to the Planner via LangGraph."""
         self._pending_plan_revision_run_id = None
         with contextlib.suppress(Exception):
-            self.query_one("#prompt-input", Input).placeholder = (
+            self.query_one("#prompt-input", _PromptInput).placeholder = (
                 "Describe what you want to build, fix, or optimize…"
             )
         formatted = format_intent_with_attachments(feedback, self._attached_images)
@@ -9348,7 +9369,7 @@ class MachinaTUI(App[None]):
     async def _reject_plan_via_langgraph(self, active: RunRecord) -> None:
         """Require user feedback on Reject and route proposed changes back to the Planner."""
         try:
-            prompt = self.query_one("#prompt-input", Input)
+            prompt = self.query_one("#prompt-input", _PromptInput)
             raw_val = prompt.value
             expanded = (
                 prompt.expand_pasted(raw_val)
@@ -9578,7 +9599,7 @@ class MachinaTUI(App[None]):
 
         if self._injected_store is None and not self.pg_online:
             with contextlib.suppress(Exception):
-                inp = self.query_one("#prompt-input", Input)
+                inp = self.query_one("#prompt-input", _PromptInput)
                 inp.value = intent
                 inp.cursor_position = len(intent)
             self._show(
@@ -9729,6 +9750,9 @@ class MachinaTUI(App[None]):
             self._update_agent_thread_status()
             self._sync_guided_bar()
 
+    async def on__prompt_input_submitted(self, event: _PromptInput.Submitted) -> None:
+        await self._handle_prompt_submitted(event.input, event.value)
+
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id in ("ho-provider", "ho-model", "ho-thread"):
             await self._handle_handoff_action("ho-send-t3")
@@ -9745,29 +9769,33 @@ class MachinaTUI(App[None]):
         if event.input.id == "tp-review-input":
             self._apply_t3_thread("review", event.value.strip() or None)
             return
-        display_value = event.value
+        await self._handle_prompt_submitted(event.input, event.value)
+
+    async def _handle_prompt_submitted(
+        self, prompt_widget: Input | _PromptInput, display_value: str
+    ) -> None:
         raw = (
-            event.input.expand_pasted(display_value).strip()
-            if isinstance(event.input, _PromptInput)
+            prompt_widget.expand_pasted(display_value).strip()
+            if isinstance(prompt_widget, _PromptInput)
             else display_value.strip()
         )
         if self._slash_matches and raw.startswith("/") and " " not in raw:
             cmd, _, needs_args = self._slash_matches[self._slash_idx]
             self._hide_slash_menu()
             if needs_args and raw != cmd:
-                event.input.value = f"{cmd} "
-                event.input.cursor_position = len(event.input.value)
+                prompt_widget.value = f"{cmd} "
+                prompt_widget.cursor_position = len(prompt_widget.value)
                 return
-            event.input.value = ""
-            if isinstance(event.input, _PromptInput):
-                event.input.clear_pasted()
+            prompt_widget.value = ""
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
             await self._handle_slash_command(cmd)
             return
         self._hide_slash_menu()
-        event.input.value = ""
+        prompt_widget.value = ""
         if not raw:
-            if isinstance(event.input, _PromptInput):
-                event.input.clear_pasted()
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
             active_now = self._active_run()
             if (
                 not self._new_run_page
@@ -9789,31 +9817,31 @@ class MachinaTUI(App[None]):
             or ("/" not in first_token[1:] and not is_probably_image_path(raw))
         )
         if is_slash_cmd:
-            if isinstance(event.input, _PromptInput):
-                event.input.clear_pasted()
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
             await self._handle_slash_command(raw)
         elif is_probably_image_path(raw) and (
             await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
             or _looks_like_explicit_image_path(raw)
         ):
-            if isinstance(event.input, _PromptInput):
-                event.input.clear_pasted()
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
             return
         elif not self._new_run_page and (active_run := self._active_run()) is not None:
-            if isinstance(event.input, _PromptInput):
-                event.input.clear_pasted()
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
             if self._pending_plan_revision_run_id == active_run.id:
                 await self._submit_plan_revision(active_run, raw)
             else:
                 await self._continue_active_run(active_run, raw)
         elif self._selected_profile is not None:
-            if isinstance(event.input, _PromptInput):
-                event.input.clear_pasted()
+            if isinstance(prompt_widget, _PromptInput):
+                prompt_widget.clear_pasted()
             await self._start_guided_run(self._selected_profile, raw)
         else:
             self._set_guided_profile(RunProfile.FEATURE)
-            event.input.value = display_value
-            event.input.cursor_position = len(display_value)
+            prompt_widget.value = display_value
+            prompt_widget.cursor_position = len(display_value)
             msg = Text()
             msg.append("▶ ", style=_BRAND_PURPLE)
             msg.append("Pick ", style="#a1a1aa")

@@ -12,7 +12,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Pra
 
 **A local-first software factory control plane for AI coding agents.**
 
-Machina brings real software engineering discipline to LLM-driven development. Instead of letting a coding agent edit files unguided and grade its own work, Machina orchestrates the full delivery lifecycle—turning a plain-English request into a reviewed engineering plan, isolated Git worktrees, independent hidden acceptance tests, deterministic `network=none` Docker verification, assertion-backed cinematic Playwright visual QA, automated **Beyonder** code-quality cleanup, and a merge-ready GitHub pull request.
+Machina brings real software engineering discipline to LLM-driven development. Instead of letting a coding agent edit files unguided and grade its own work, Machina orchestrates the full delivery lifecycle—turning a plain-English request into a reviewed engineering plan, isolated Git worktrees, independent hidden acceptance tests, deterministic network-isolated Docker verification, assertion-backed cinematic Playwright visual QA, automated **Beyonder** code-quality cleanup, and a merge-ready GitHub pull request.
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python">
@@ -29,15 +29,15 @@ Machina brings real software engineering discipline to LLM-driven development. I
 AI coding agents write code fast, but left unguided they routinely miss edge cases, grade their own weak tests, duplicate logic across files, and ship broken UI changes. Machina separates **deterministic orchestration** (LangGraph + PostgreSQL) from **focused single-role AI execution** (running through your existing coding tools):
 
 - **Structured planning & live mid-planning steering** — requests decompose into user stories, Given/When/Then acceptance criteria, an interface contract, and a dependency DAG. You can steer the planner live mid-plan or send warm surgical delta revisions without starting over.
-- **Zero self-grading** — an independent Tester agent authors hidden acceptance holdout tests stored outside every coding worktree and mounted read-only inside `network=none` Docker containers. Coding agents can never read or game the grading suite.
-- **Continuous parallel DAG execution** — independent tasks run concurrently in isolated Git worktrees via a `FIRST_COMPLETED` worker pool (no wave barriers): the millisecond a dependency merges, newly unlocked downstream tasks dispatch immediately.
-- **Beyonder (Supreme Orchestrator, Triage & Anti-Slop Reviewer)** — understands every agent's exact permission boundaries. When a task stalls on hidden tests or a base-branch failure outside `allowed_files`, Beyonder diagnoses root cause, guides Exec or Tester—or steps in with elevated authority to fix it directly. After visual verification, Beyonder runs **2-pass** anti-slop cleanup in Normal Mode (**1-pass** in Fast Mode) with automatic rollback if tests fail or code quality does not improve.
-- **Assertion-backed cinematic Playwright PR demos** — before opening the PR, Exec launches the real app/TUI at `1280×720` with [`demo_effects.py`](src/machina/demo_effects.py) (visible cursor, click ripples, smooth cursor glides), asserts real before→after UI & persisted state transitions, inspects extracted PNG frames, fixes any visual bugs directly on the integration branch, and passes deterministic `ffprobe`/`ffmpeg` quality & worktree hygiene gates.
+- **Zero self-grading** — an independent Tester agent authors hidden acceptance holdout tests stored outside every coding worktree and mounted read-only inside network-isolated Docker containers. Coding agents can never read or game the grading suite.
+- **Continuous parallel DAG execution** — independent tasks run concurrently in isolated Git worktrees via a continuous parallel worker pool (no wave barriers): the millisecond a dependency merges, newly unlocked downstream tasks dispatch immediately.
+- **Beyonder (Supreme Orchestrator, Triage & Anti-Slop Reviewer)** — understands every agent's exact permission boundaries. When a task stalls on hidden tests or a base-branch failure outside a worker's file scope, Beyonder diagnoses root cause, guides Exec or Tester—or steps in with elevated authority to fix it directly. After visual verification, Beyonder runs **2-pass** anti-slop cleanup in Normal Mode (**1-pass** in Fast Mode) with automatic rollback if tests fail or code quality does not improve.
+- **Assertion-backed cinematic Playwright PR demos** — before opening the PR, Exec launches the real app/TUI at `1280×720` with visible cursor glides and click ripples, asserts real before→after UI & persisted state transitions, inspects extracted PNG frames, fixes any visual bugs directly on the integration branch, and passes deterministic video quality & worktree hygiene gates.
 - **Fast Mode & Read-Only Ask Mode** — **Fast Mode** skips Stories/ACs/DoR/DoD approval ceremony while keeping Beyonder task splitting, isolated top-level Tester ∥ parallel Exec threads, Docker holdouts, Playwright visual QA, and 1-pass anti-slop. **Ask Mode** (`Ask` chip or `/ask`) spawns a fresh read-only T3 Code thread for instant codebase Q&A with zero file edits or run ceremony.
 
 ## Demo — Interactive TUI Walkthrough
 
-Real `1280×720` Playwright captures of the live Machina TUI using [`CinematicPointer`](src/machina/demo_effects.py) (smooth cursor glides and click ripples, with no zoom).
+Real `1280×720` Playwright captures of the live Machina TUI with smooth cursor glides and click ripples (no zoom).
 
 ### 1. New Run, Modes & Read-Only Ask Mode
 
@@ -98,11 +98,11 @@ Detailed methodology and raw data are available in [`docs/t3-langgraph-benchmark
 
 ```mermaid
 flowchart TD
-    Req["User Request (TUI or CLI)"] --> Mode{"RunModePolicy"}
+    Req["User Request (TUI or CLI)"] --> Mode{"Mode Policy"}
     Mode -->|Normal Mode| Plan["Planner Agent\nStories, ACs, Contract & Task DAG\n(+ Live Mid-Planning Steering)"]
     Plan --> Approve{"Human Review Gate\n(Confirm / Delta Revise / Stop)"}
     Approve -->|Delta Revision| Plan
-    Approve -->|Confirm| Pool["Continuous Parallel DAG Pool\n(FIRST_COMPLETED, Zero Wave Barriers)"]
+    Approve -->|Confirm| Pool["Continuous Parallel DAG Pool\n(Zero Wave Barriers)"]
     Mode -->|Fast Mode| BeyonderSplit["Beyonder Supreme Orchestrator\nFast Task Split (No Approval Wait)"]
     BeyonderSplit --> Pool
     Pool --> Tester["Independent Tester Thread\nHidden Acceptance Holdouts"]
@@ -122,7 +122,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Exec["Exec Agent\n(Isolated Worktree)"] --> DoD["Docker Quality Gate\n(network=none + Read-Only Holdouts)"]
+    Exec["Exec Agent\n(Isolated Worktree)"] --> DoD["Docker Quality Gate\n(Network-Isolated + Read-Only Holdouts)"]
     DoD -->|Fail| Beyonder["Beyonder Failure Triage\n(Permission-Aware Root Cause)"]
     Beyonder -->|Code Bug| Hint["Contract-Level Guidance\n(No Holdout Leakage)"] --> Exec
     Beyonder -->|Faulty Holdout| Repair["Tester Repairs Holdout"] --> DoD
@@ -166,17 +166,17 @@ machina doctor                                             # verify Git, Docker,
 | Layer | Responsibility |
 | :--- | :--- |
 | **Interface** | Interactive Textual TUI (with Git Sync, Ask mode, Fast Mode, multi-line composer & image paste), Typer CLI, and local FastMCP server. |
-| **Orchestration** | Deterministic LangGraph state machines (`sprint_graph.py`), centralized `RunModePolicy`, continuous `FIRST_COMPLETED` DAG pool, and live mid-planning steering. |
-| **Verification Gates** | Docker-isolated (`network=none`) linting, unit tests, per-task scoped read-only holdouts, AST-based static slop detection, and `ffprobe`/`ffmpeg` video & worktree hygiene gates. |
-| **Visual QA &amp; Demos** | Assertion-backed `1280×720` Playwright walkthroughs via `textual-serve` with [`demo_effects.py`](src/machina/demo_effects.py) (eased cursor and click ripples, with no zoom) and automatic bugfix re-recording. |
+| **Orchestration** | Deterministic LangGraph state machines, centralized mode policy, continuous parallel DAG pool, and live mid-planning steering. |
+| **Verification Gates** | Network-isolated Docker linting, unit tests, per-task scoped read-only holdouts, AST-based static slop detection, and deterministic video & worktree hygiene gates. |
+| **Visual QA &amp; Demos** | Assertion-backed `1280×720` Playwright walkthroughs (eased cursor and click ripples, with no zoom) and automatic bugfix re-recording. |
 | **Isolation &amp; Execution** | Per-task Git worktrees (with transient cache exclusion), resource-capped Docker containers, and single-role T3 Code threads (`Plan`, `Tester`, `Exec`, `Beyonder`). |
 | **Persistence &amp; Delivery** | Crash-resumable PostgreSQL state and checkpoints, topological merge queue with conflict rollback, GitHub PR creation, and acceptance-criteria traceability reports. |
 
 ## Core Engineering Principles
 
-1. **No self-grading** — hidden acceptance tests stay outside coding workspaces and mount read-only inside `network=none` Docker containers.
-2. **Strict isolation** — every task builds in its own Git worktree and verifies inside a resource-capped container; transient caches (`__pycache__`, `.pytest_cache`, `.machina`) are never committed.
-3. **Single source of truth** — Normal vs. Fast Mode orchestration and UI behavior live in one canonical `RunModePolicy` (`src/machina/models.py`).
+1. **No self-grading** — hidden acceptance tests stay outside coding workspaces and mount read-only inside network-isolated Docker containers.
+2. **Strict isolation** — every task builds in its own Git worktree and verifies inside a resource-capped container; transient caches are never committed.
+3. **Single source of truth** — Normal vs. Fast Mode orchestration and UI behavior live in one centralized mode policy.
 4. **Visual proof, not rubber stamps** — PR demos run real Playwright assertions on before→after UI and persisted state, verified by programmatic container, resolution, motion, and clean-worktree gates.
 5. **Zero-regression code hygiene** — post-green Beyonder refactoring is accepted only when Docker tests stay green and static slop measurably drops; otherwise Machina rolls back automatically.
 

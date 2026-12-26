@@ -44,8 +44,10 @@ from textual.widgets import Input, Static, TextArea
 from machina import __version__
 from machina.attachments import (
     dedupe_attachments,
+    extract_pasted_image_paths,
     format_intent_with_attachments,
     is_probably_image_path,
+    read_clipboard_image_paths,
     remove_attachment,
     validate_image_path,
 )
@@ -302,6 +304,12 @@ class _PromptInput(TextArea):
             self.value = value
             super().__init__()
 
+    class ImagePasteRequested(Message):
+        def __init__(self, input_widget: _PromptInput, paths: list[Path] | None = None) -> None:
+            self.input = input_widget
+            self.paths = paths
+            super().__init__()
+
     def __init__(
         self,
         *,
@@ -365,6 +373,11 @@ class _PromptInput(TextArea):
             self.insert("\n")
             self._sync_height()
             return
+        if event.key == "ctrl+v":
+            event.prevent_default()
+            event.stop()
+            self.post_message(self.ImagePasteRequested(self, paths=None))
+            return
         await super()._on_key(event)
 
     def _on_paste(self, event: events.Paste) -> None:
@@ -372,6 +385,18 @@ class _PromptInput(TextArea):
         if not raw:
             event.prevent_default()
             event.stop()
+            self.post_message(self.ImagePasteRequested(self, paths=None))
+            return
+        base_dir: Path | None = None
+        with contextlib.suppress(Exception):
+            candidate = getattr(self.app, "repo_path", None)
+            if isinstance(candidate, Path):
+                base_dir = candidate
+        matched = extract_pasted_image_paths(raw, base_dir=base_dir)
+        if matched:
+            event.prevent_default()
+            event.stop()
+            self.post_message(self.ImagePasteRequested(self, paths=matched))
             return
         normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
         self.insert(normalized)
@@ -3929,10 +3954,7 @@ class MachinaTUI(App[None]):
             return round(clamped)
         # Never go backwards while a run is actively progressing
         goal = max(prev, min(99.0, clamped))
-        if goal - prev <= 0.2:
-            nxt = goal
-        else:
-            nxt = min(goal, prev + max(0.4, (goal - prev) * 0.25))
+        nxt = goal if goal - prev <= 0.2 else min(goal, prev + max(0.4, (goal - prev) * 0.25))
         self._display_pct[rid] = nxt
         return min(99, max(0, round(nxt)))
 
@@ -5798,7 +5820,7 @@ class MachinaTUI(App[None]):
                         return "✓", "#a6e3a1", done_msg, False
                     active_pairs = [
                         (k, v.strip(), worker_seq.get(k, 0))
-                        for (k, v), is_done in zip(items, done_flags)
+                        for (k, v), is_done in zip(items, done_flags, strict=True)
                         if not is_done and v.strip()
                     ]
                     latest_worker = (
@@ -8421,6 +8443,49 @@ class MachinaTUI(App[None]):
         ]
         await bar.mount(*chips)
         bar.display = True
+
+    async def on__prompt_input_image_paste_requested(
+        self, event: _PromptInput.ImagePasteRequested
+    ) -> None:
+        if event.paths is not None:
+            paths = list(event.paths)
+        else:
+            dest_dir = self.repo_path / ".machina" / "attachments"
+            try:
+                paths = await asyncio.to_thread(read_clipboard_image_paths, dest_dir)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                self._show(Text(f"Clipboard check failed: {exc}", style="#f38ba8"))
+                return
+            if not paths:
+                self._show(
+                    Text(
+                        "No image found in clipboard — paste an image path or use /attach <path>.",
+                        style="#a1a1aa",
+                    )
+                )
+                return
+
+        if not paths:
+            return
+        added: list[Path] = []
+        skipped: list[Path] = []
+        for path in paths:
+            before = len(self._attached_images)
+            self._attached_images = dedupe_attachments(self._attached_images, path)
+            if len(self._attached_images) > before:
+                added.append(path.resolve())
+            else:
+                skipped.append(path.resolve())
+        await self._refresh_attachments_bar()
+        if added:
+            if len(added) == 1:
+                self._show(Text(f"✓ Attached {added[0].name} ({added[0]})", style="#a6e3a1"))
+            else:
+                names = ", ".join(p.name for p in added)
+                self._show(Text(f"✓ Attached {len(added)} images: {names}", style="#a6e3a1"))
+        elif skipped:
+            names = ", ".join(p.name for p in skipped)
+            self._show(Text(f"Already attached: {names}", style="#a1a1aa"))
 
     async def _attach_image(self, raw_path: str) -> bool:
         try:

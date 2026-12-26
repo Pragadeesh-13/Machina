@@ -4027,6 +4027,181 @@ async def test_tui_round2_confirm_bar_precedence_and_sidebar_resizer(
         assert app.query_one("#prompt-send", Static).has_class("-stop") is False
 
 
+@pytest.mark.asyncio
+async def test_tui_paste_image_paths_preserve_draft_and_fallback(
+    tmp_path: Path,
+) -> None:
+    from urllib.parse import quote
+
+    from textual import events
+
+    img1 = tmp_path / "shot.png"
+    img2 = tmp_path / "screen two.jpg"
+    notes = tmp_path / "notes.txt"
+    img1.write_bytes(b"\x89PNG\r\n\x1a\nshot1")
+    img2.write_bytes(b"\xff\xd8\xffshot2")
+    notes.write_text("not an image", encoding="utf-8")
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input")
+        bar = app.query_one("#attachments-bar")
+        cmd_log = app.query_one("#command-log", Static)
+
+        # Single pasted image path preserves existing draft text
+        prompt.value = "Compare with "
+        prompt.post_message(events.Paste(str(img1)))
+        await pilot.pause()
+        assert prompt.value == "Compare with "
+        assert app._attached_images == [img1.resolve()]
+        assert bar.display is True
+        assert "🖼 shot.png ×" in str(app.query_one("#att-chip-0", Static).render())
+        assert "Attached shot.png" in str(cmd_log.render())
+
+        # Re-pasting same image via file:// URI reports already attached and does not duplicate
+        prompt.post_message(events.Paste(f"file://{quote(str(img1))}"))
+        await pilot.pause()
+        assert app._attached_images == [img1.resolve()]
+        assert "Already attached" in str(cmd_log.render())
+        assert prompt.value == "Compare with "
+
+        # Multiple newline-separated image paths (with duplicate) attach in first-seen order
+        multi = f'"{img2}"\r\n{img1}\n{img2}'
+        prompt.post_message(events.Paste(multi))
+        await pilot.pause()
+        assert app._attached_images == [img1.resolve(), img2.resolve()]
+        assert prompt.value == "Compare with "
+        assert "🖼 screen two.jpg ×" in str(app.query_one("#att-chip-1", Static).render())
+
+        # Mixed valid image path + prose falls back to inline text paste (all-or-nothing)
+        cmd_log.update("")
+        prompt.value = ""
+        mixed = f"{img1}\nFix this layout"
+        prompt.post_message(events.Paste(mixed))
+        await pilot.pause()
+        assert prompt.value == mixed
+        assert app._attached_images == [img1.resolve(), img2.resolve()]
+        assert "Attach failed" not in str(cmd_log.render())
+
+        # Multi-line prose paste inserts inline without attaching
+        prompt.value = ""
+        prose = "Build HR app\n- Item one\n- Item two"
+        prompt.post_message(events.Paste(prose))
+        await pilot.pause()
+        assert prompt.value == prose
+        assert app._attached_images == [img1.resolve(), img2.resolve()]
+
+        # Non-existent image path and .txt file paste inline without attaching
+        prompt.value = ""
+        prompt.post_message(events.Paste(str(tmp_path / "missing.png")))
+        await pilot.pause()
+        assert prompt.value == str(tmp_path / "missing.png")
+        assert "Attach failed" not in str(cmd_log.render())
+
+        prompt.value = ""
+        prompt.post_message(events.Paste(str(notes)))
+        await pilot.pause()
+        assert prompt.value == str(notes)
+        assert app._attached_images == [img1.resolve(), img2.resolve()]
+
+
+@pytest.mark.asyncio
+async def test_tui_clipboard_image_paste_ctrl_v_empty_paste_and_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from textual import events
+
+    import machina.tui as tui_mod
+
+    clip1 = tmp_path / ".machina" / "attachments" / "pasted-111111111111.png"
+    clip2 = tmp_path / ".machina" / "attachments" / "pasted-222222222222.png"
+    clip1.parent.mkdir(parents=True, exist_ok=True)
+    clip1.write_bytes(b"\x89PNGclip1")
+    clip2.write_bytes(b"\x89PNGclip2")
+
+    calls: list[Path] = []
+    next_result: list[Path] = []
+
+    def _fake_read_clipboard(dest_dir: Path) -> list[Path]:
+        calls.append(dest_dir)
+        return list(next_result)
+
+    monkeypatch.setattr(tui_mod, "read_clipboard_image_paths", _fake_read_clipboard)
+
+    store = InMemoryStore()
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt-input")
+        bar = app.query_one("#attachments-bar")
+        cmd_log = app.query_one("#command-log", Static)
+
+        # Empty clipboard on empty paste shows informational message and leaves draft untouched
+        next_result = []
+        prompt.value = "Draft text"
+        prompt.post_message(events.Paste(""))
+        await pilot.pause()
+        assert calls[-1] == tmp_path / ".machina" / "attachments"
+        assert prompt.value == "Draft text"
+        assert app._attached_images == []
+        assert bar.display is False
+        assert "No image found in clipboard" in str(cmd_log.render())
+
+        # Empty bracketed paste with clipboard image attaches clip1
+        next_result = [clip1]
+        prompt.post_message(events.Paste(""))
+        await pilot.pause()
+        assert app._attached_images == [clip1.resolve()]
+        assert prompt.value == "Draft text"
+        assert bar.display is True
+        assert f"🖼 {clip1.name} ×" in str(app.query_one("#att-chip-0", Static).render())
+        assert f"Attached {clip1.name}" in str(cmd_log.render())
+
+        # Ctrl+V with clipboard image attaches clip2
+        next_result = [clip2]
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert app._attached_images == [clip1.resolve(), clip2.resolve()]
+        assert prompt.value == "Draft text"
+        assert f"🖼 {clip2.name} ×" in str(app.query_one("#att-chip-1", Static).render())
+
+        # Ctrl+V with empty clipboard keeps draft and existing attachments untouched
+        next_result = []
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert app._attached_images == [clip1.resolve(), clip2.resolve()]
+        assert prompt.value == "Draft text"
+        assert "No image found in clipboard" in str(cmd_log.render())
+
+        # Click-to-remove works on pasted clipboard chip
+        await pilot.click("#att-chip-0")
+        await pilot.pause()
+        assert app._attached_images == [clip2.resolve()]
+
+        # Submit includes pasted clipboard attachment in Attached images section
+        launched_prompts: list[str] = []
+
+        async def _fake_plan_launcher(repo: str, title: str, msg: str) -> str:
+            del repo, title
+            launched_prompts.append(msg)
+            return "thread-paste-1"
+
+        app._injected_t3_launcher = _fake_plan_launcher
+        await pilot.click("#prof-feature")
+        await pilot.pause()
+        prompt.value = "Implement from screenshot"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        assert len(launched_prompts) == 1
+        assert f"Attached images:\n- {clip2.resolve()}" in launched_prompts[0]
+        assert app._attached_images == []
+        assert bar.display is False
+
+
+
 
 
 

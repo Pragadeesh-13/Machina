@@ -3428,6 +3428,44 @@ class MachinaTUI(App[None]):
         if self._click_hits_prompt(event):
             self._focus_prompt()
 
+    def _handle_slash_menu_key(self, key: str) -> bool:
+        if key == "down":
+            self._slash_idx = (self._slash_idx + 1) % len(self._slash_matches)
+            self._render_slash_menu()
+            return True
+        if key == "up":
+            self._slash_idx = (self._slash_idx - 1) % len(self._slash_matches)
+            self._render_slash_menu()
+            return True
+        if key == "escape":
+            self._hide_slash_menu()
+            return True
+        return False
+
+    def _dismiss_active_overlay(self) -> bool:
+        for picker_id in (
+            "#provider-picker-box",
+            "#model-picker-box",
+            "#thought-picker-box",
+            "#threads-picker-box",
+            "#actions-menu-box",
+        ):
+            with contextlib.suppress(Exception):
+                picker = self.query_one(picker_id, Vertical)
+                if picker.display:
+                    picker.display = False
+                    return True
+        if self._pending_handoff is not None:
+            self._hide_handoff()
+            return True
+        if self._ask_mode:
+            self._set_ask_mode(False)
+            return True
+        if self._selected_profile is not None:
+            self._set_guided_profile(None)
+            return True
+        return False
+
     async def on_event(self, event: events.Event) -> None:
         """Handle slash-menu navigation, Esc cancel, and auto-focus `#prompt-input`."""
         if not self.is_mounted:
@@ -3440,57 +3478,20 @@ class MachinaTUI(App[None]):
                 return
             await super().on_event(event)
             return
-        if isinstance(event, events.Key) and not event.is_forwarded:
-            if self._slash_matches:
-                if event.key == "down":
-                    self._slash_idx = (self._slash_idx + 1) % len(self._slash_matches)
-                    self._render_slash_menu()
-                    event.stop()
-                    event.prevent_default()
-                    return
-                if event.key == "up":
-                    self._slash_idx = (self._slash_idx - 1) % len(self._slash_matches)
-                    self._render_slash_menu()
-                    event.stop()
-                    event.prevent_default()
-                    return
-                if event.key == "escape":
-                    self._hide_slash_menu()
-                    event.stop()
-                    event.prevent_default()
-                    return
-            elif event.key == "escape":
-                for picker_id in (
-                    "#provider-picker-box",
-                    "#model-picker-box",
-                    "#thought-picker-box",
-                    "#threads-picker-box",
-                    "#actions-menu-box",
-                ):
-                    with contextlib.suppress(Exception):
-                        picker = self.query_one(picker_id, Vertical)
-                        if picker.display:
-                            picker.display = False
-                            event.stop()
-                            event.prevent_default()
-                            return
-                if self._pending_handoff is not None:
-                    self._hide_handoff()
-                    event.stop()
-                    event.prevent_default()
-                    return
-                if self._ask_mode:
-                    self._set_ask_mode(False)
-                    event.stop()
-                    event.prevent_default()
-                    return
-                if self._selected_profile is not None:
-                    self._set_guided_profile(None)
-                    event.stop()
-                    event.prevent_default()
-                    return
-            if self.focused is None and event.is_printable and event.character:
-                self._focus_prompt()
+        if not isinstance(event, events.Key) or event.is_forwarded:
+            await super().on_event(event)
+            return
+        handled = (
+            self._handle_slash_menu_key(event.key)
+            if self._slash_matches
+            else event.key == "escape" and self._dismiss_active_overlay()
+        )
+        if handled:
+            event.stop()
+            event.prevent_default()
+            return
+        if self.focused is None and event.is_printable and event.character:
+            self._focus_prompt()
         await super().on_event(event)
 
     def _active_run(self) -> RunRecord | None:
@@ -10325,6 +10326,28 @@ class MachinaTUI(App[None]):
             ),
         )
 
+    async def _dispatch_ask_thread(self, title: str, prompt_text: str) -> str:
+        if self._injected_t3_launcher is not None:
+            return str(await self._injected_t3_launcher(self.repo_path, title, prompt_text))
+        prov = self._t3_provider
+        model = self._t3_model
+        think_option_id, think_value = self._thinking_dispatch_option(prov, model)
+        result = await asyncio.to_thread(
+            dispatch_t3_prompt,
+            repo_path=self.repo_path,
+            title=title,
+            prompt_text=prompt_text,
+            existing_thread_id=None,
+            provider=prov,
+            model=model,
+            thought_option_id=think_option_id,
+            thought_level=think_value,
+            timeout=30,
+            which_fn=shutil.which,
+            run_fn=subprocess.run,
+        )
+        return str(result.thread_id)
+
     async def _start_ask_thread(self, question: str) -> None:
         if not question.strip():
             self._show(
@@ -10347,34 +10370,13 @@ class MachinaTUI(App[None]):
             question=formatted_question,
         )
 
-        prov = self._t3_provider
-        model = self._t3_model
-        think_option_id, think_value = self._thinking_dispatch_option(prov, model)
-
         sending = Text()
         sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
         sending.append("Starting Ask thread in T3 Code (read-only)...", style="bold #c4b5fd")
         self._show(sending)
 
         try:
-            if self._injected_t3_launcher is not None:
-                thread_id = await self._injected_t3_launcher(self.repo_path, title, prompt_text)
-            else:
-                result = await asyncio.to_thread(
-                    dispatch_t3_prompt,
-                    repo_path=self.repo_path,
-                    title=title,
-                    prompt_text=prompt_text,
-                    existing_thread_id=None,
-                    provider=prov,
-                    model=model,
-                    thought_option_id=think_option_id,
-                    thought_level=think_value,
-                    timeout=30,
-                    which_fn=shutil.which,
-                    run_fn=subprocess.run,
-                )
-                thread_id = result.thread_id
+            thread_id = await self._dispatch_ask_thread(title, prompt_text)
         except (FileNotFoundError, RuntimeError, OSError) as exc:
             self._show(Text(f"✗ Could not start Ask thread: {exc}", style="#f38ba8"))
             return
@@ -10528,6 +10530,78 @@ class MachinaTUI(App[None]):
             return
         await self._handle_prompt_submitted(event.input, event.value)
 
+    @staticmethod
+    def _clear_prompt_pasted(prompt_widget: Input | _PromptInput) -> None:
+        if isinstance(prompt_widget, _PromptInput):
+            prompt_widget.clear_pasted()
+
+    async def _submit_selected_slash_match(
+        self, prompt_widget: Input | _PromptInput, raw: str
+    ) -> bool:
+        if not (self._slash_matches and raw.startswith("/") and " " not in raw):
+            return False
+        cmd, _, needs_args = self._slash_matches[self._slash_idx]
+        self._hide_slash_menu()
+        if needs_args and raw != cmd:
+            prompt_widget.value = f"{cmd} "
+            prompt_widget.cursor_position = len(prompt_widget.value)
+            return True
+        prompt_widget.value = ""
+        self._clear_prompt_pasted(prompt_widget)
+        await self._handle_slash_command(cmd)
+        return True
+
+    async def _handle_empty_prompt_submit(self) -> None:
+        active_now = self._active_run()
+        if (
+            not self._new_run_page
+            and active_now is not None
+            and self._pending_plan_revision_run_id == active_now.id
+        ):
+            self._show(
+                Text(
+                    "⚠ Input box is empty — please describe the changes you want before sending.",
+                    style="#fbbf24",
+                ),
+                ttl=6.0,
+            )
+            self._focus_prompt()
+            return
+        if self._ask_mode and (self._new_run_page or active_now is None):
+            await self._start_ask_thread("")
+
+    async def _route_active_run_prompt(self, active_run: RunRecord, raw: str) -> None:
+        if (
+            active_run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)
+            and get_run_mode_policy(active_run).allow_live_plan_steer
+        ):
+            await self._steer_active_plan(active_run, raw)
+            return
+        if (
+            self._pending_plan_revision_run_id == active_run.id
+            or active_run.status == RunStatus.AWAITING_APPROVAL
+        ):
+            await self._submit_plan_revision(active_run, raw)
+            return
+        await self._continue_active_run(active_run, raw)
+
+    def _prompt_pick_profile(
+        self, prompt_widget: Input | _PromptInput, display_value: str
+    ) -> None:
+        self._set_guided_profile(RunProfile.FEATURE)
+        prompt_widget.value = display_value
+        prompt_widget.cursor_position = len(display_value)
+        msg = Text()
+        msg.append("▶ ", style=_BRAND_PURPLE)
+        msg.append("Pick ", style="#a1a1aa")
+        msg.append("Feature", style="bold #c4b5fd")
+        msg.append(", ", style="#71717a")
+        msg.append("Bugfix", style="bold #c4b5fd")
+        msg.append(", or ", style="#71717a")
+        msg.append("Optimize", style="bold #c4b5fd")
+        msg.append(" above, then press Enter to start.", style="#a1a1aa")
+        self._show(msg)
+
     async def _handle_prompt_submitted(
         self, prompt_widget: Input | _PromptInput, display_value: str
     ) -> None:
@@ -10536,39 +10610,13 @@ class MachinaTUI(App[None]):
             if isinstance(prompt_widget, _PromptInput)
             else display_value.strip()
         )
-        if self._slash_matches and raw.startswith("/") and " " not in raw:
-            cmd, _, needs_args = self._slash_matches[self._slash_idx]
-            self._hide_slash_menu()
-            if needs_args and raw != cmd:
-                prompt_widget.value = f"{cmd} "
-                prompt_widget.cursor_position = len(prompt_widget.value)
-                return
-            prompt_widget.value = ""
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
-            await self._handle_slash_command(cmd)
+        if await self._submit_selected_slash_match(prompt_widget, raw):
             return
         self._hide_slash_menu()
         prompt_widget.value = ""
         if not raw:
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
-            active_now = self._active_run()
-            if (
-                not self._new_run_page
-                and active_now is not None
-                and self._pending_plan_revision_run_id == active_now.id
-            ):
-                self._show(
-                    Text(
-                        "⚠ Input box is empty — please describe the changes you want before sending.",
-                        style="#fbbf24",
-                    ),
-                    ttl=6.0,
-                )
-                self._focus_prompt()
-            elif self._ask_mode and (self._new_run_page or active_now is None):
-                await self._start_ask_thread(raw)
+            self._clear_prompt_pasted(prompt_widget)
+            await self._handle_empty_prompt_submit()
             return
         first_token = raw.split()[0].lower()
         is_slash_cmd = first_token.startswith("/") and (
@@ -10576,334 +10624,177 @@ class MachinaTUI(App[None]):
             or ("/" not in first_token[1:] and not is_probably_image_path(raw))
         )
         if is_slash_cmd:
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
+            self._clear_prompt_pasted(prompt_widget)
             await self._handle_slash_command(raw)
-        elif is_probably_image_path(raw) and (
+            return
+        if is_probably_image_path(raw) and (
             await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
             or _looks_like_explicit_image_path(raw)
         ):
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
+            self._clear_prompt_pasted(prompt_widget)
             return
-        elif not self._new_run_page and (active_run := self._active_run()) is not None:
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
-            if (
-                active_run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)
-                and get_run_mode_policy(active_run).allow_live_plan_steer
-            ):
-                await self._steer_active_plan(active_run, raw)
-            elif (
-                self._pending_plan_revision_run_id == active_run.id
-                or active_run.status == RunStatus.AWAITING_APPROVAL
-            ):
-                await self._submit_plan_revision(active_run, raw)
-            else:
-                await self._continue_active_run(active_run, raw)
-        elif self._ask_mode:
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
+        if not self._new_run_page and (active_run := self._active_run()) is not None:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._route_active_run_prompt(active_run, raw)
+            return
+        if self._ask_mode:
+            self._clear_prompt_pasted(prompt_widget)
             await self._start_ask_thread(raw)
-        elif self._selected_profile is not None:
-            if isinstance(prompt_widget, _PromptInput):
-                prompt_widget.clear_pasted()
+            return
+        if self._selected_profile is not None:
+            self._clear_prompt_pasted(prompt_widget)
             await self._start_guided_run(self._selected_profile, raw)
-        else:
-            self._set_guided_profile(RunProfile.FEATURE)
-            prompt_widget.value = display_value
-            prompt_widget.cursor_position = len(display_value)
-            msg = Text()
-            msg.append("▶ ", style=_BRAND_PURPLE)
-            msg.append("Pick ", style="#a1a1aa")
-            msg.append("Feature", style="bold #c4b5fd")
-            msg.append(", ", style="#71717a")
-            msg.append("Bugfix", style="bold #c4b5fd")
-            msg.append(", or ", style="#71717a")
-            msg.append("Optimize", style="bold #c4b5fd")
-            msg.append(" above, then press Enter to start.", style="#a1a1aa")
-            self._show(msg)
-
-    async def _handle_slash_command(self, raw: str) -> None:
-        parts = raw.split()
-        cmd = parts[0].lower()
-        args = parts[1:]
-
-        if cmd in ("/quit", "/exit", "/q"):
-            self.exit()
             return
+        self._prompt_pick_profile(prompt_widget, display_value)
 
-        if cmd == "/clear":
-            self._show("")
+    _SLASH_TAB_COMMANDS: ClassVar[dict[str, str]] = {
+        "/overview": "overview",
+        "/status": "overview",
+        "/stories": "stories",
+        "/ac": "stories",
+        "/acs": "stories",
+        "/gates": "gates",
+        "/dor": "gates",
+        "/dod": "gates",
+        "/events": "events",
+        "/diff": "diff",
+        "/report": "report",
+        "/pull": "pr",
+    }
+
+    async def _cmd_ask(self, args: list[str]) -> None:
+        if not args:
+            if not self._new_run_page:
+                self._open_new_run_page()
+            self._set_ask_mode(True)
             return
+        await self._start_ask_thread(" ".join(args))
 
-        if cmd == "/new":
-            self._open_new_run_page()
+    def _cmd_fast(self, args: list[str]) -> None:
+        sub = args[0].lower() if args else ""
+        if sub in ("on", "true", "1"):
+            self._set_fast_mode(True)
+            self._show(
+                Text("⚡ Fast Mode ON — planning disabled, 1 anti-slop pass.", style="#fbbf24"),
+                ttl=5.0,
+            )
             return
-
-        if cmd == "/ask":
-            if not args:
-                if not self._new_run_page:
-                    self._open_new_run_page()
-                self._set_ask_mode(True)
-                return
-            await self._start_ask_thread(" ".join(args))
-            return
-
-        if cmd == "/fast":
-            sub = args[0].lower() if args else ""
-            if sub in ("on", "true", "1"):
-                self._set_fast_mode(True)
-                self._show(
-                    Text(
-                        "⚡ Fast Mode ON — planning disabled, 1 anti-slop pass.",
-                        style="#fbbf24",
-                    ),
-                    ttl=5.0,
-                )
-            elif sub in ("off", "false", "0"):
-                self._set_fast_mode(False)
-                self._show(
-                    Text(
-                        "Fast Mode OFF — full Machina planning, DoR & DoD gates enabled.",
-                        style="#a1a1aa",
-                    ),
-                    ttl=5.0,
-                )
-            else:
-                self._toggle_fast_mode()
-            return
-
-        if cmd in ("/overview", "/status"):
-            await self._refresh_state()
-            self.action_set_tab("overview")
-            self._show("")
-            return
-
-        if cmd in ("/stories", "/ac", "/acs"):
-            await self._refresh_state()
-            self.action_set_tab("stories")
-            self._show("")
-            return
-
-        if cmd in ("/gates", "/dor", "/dod"):
-            await self._refresh_state()
-            self.action_set_tab("gates")
-            self._show("")
-            return
-
-        if cmd == "/events":
-            await self._refresh_state()
-            self.action_set_tab("events")
-            self._show("")
-            return
-
-        if cmd == "/diff":
-            await self._refresh_state()
-            self.action_set_tab("diff")
-            self._show("")
-            return
-
-        if cmd == "/report":
-            await self._refresh_state()
-            self.action_set_tab("report")
-            self._show("")
-            return
-
-        if cmd == "/pull":
-            await self._refresh_state()
-            self.action_set_tab("pr")
-            self._show("")
-            return
-
-        if cmd == "/open-pr":
-            await self._open_pr_in_browser(self._active_run())
-            return
-
-        if cmd == "/provider":
-            if not args:
-                self._toggle_provider_picker()
-                return
-            self._apply_t3_provider(args[0].strip())
-            return
-
-        if cmd == "/help":
-            txt = Text()
-            for name, desc, _ in self._SLASH_COMMANDS:
-                txt.append(f"{name:<14}", style=_BRAND_PURPLE)
-                txt.append(f"{desc}\n", style="#bac2de")
-            self._show(txt)
-            return
-
-        if cmd == "/runs":
-            await self._refresh_state()
-            txt = Text()
-            if not self.runs:
-                txt.append("No runs recorded yet.", style="#7f849c")
-            else:
-                ongoing, completed = self._partition_runs()
-                active = self._active_run()
-                for heading, group in (("ONGOING", ongoing), ("COMPLETED", completed)):
-                    if not group:
-                        continue
-                    txt.append(f"{heading} ({len(group)})\n", style="bold #71717a")
-                    for r in group:
-                        mark = "▶ " if active and r.id == active.id else "  "
-                        label = r.title or r.id
-                        txt.append(mark, style=_BRAND_PURPLE)
-                        if self._is_fast_run(r):
-                            txt.append("⚡ ", style="bold #fbbf24")
-                        txt.append(f"{label:<28} ", style="#cdd6f4")
-                        txt.append(f"{r.id:<14} ", style="#52525b")
-                        txt.append(f"{r.profile.value:<9}", style=_BRAND_PURPLE)
-                        txt.append(f" {r.status.value}\n", style="#7f849c")
-                    txt.append("\n")
-            self._show(txt)
-            return
-
-        if cmd == "/use" and args:
-            target_id = args[0]
-            if any(r.id == target_id for r in self.runs):
-                self._new_run_page = False
-                self.active_run_id = target_id
-                self._sync_guided_bar()
-                self.action_set_tab("overview")
-                await self._refresh_state(force=True)
-                return
-            self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
-            return
-
-        if cmd == "/done":
-            active = self._active_run()
-            if active is None or self._is_completed_run(active):
-                self._show(Text("No ongoing run selected to mark done.", style="#f38ba8"))
-                return
-            await self._complete_fast_run(active)
-            return
-
-        if cmd == "/pause":
-            active = self._active_run()
-            if active is None or self._is_completed_run(active):
-                self._show(Text("No ongoing run selected to stop turn.", style="#f38ba8"))
-                return
-            await self._stop_turn_only(active)
-            return
-
-        if cmd == "/pr":
-            active = self._active_run()
-            if active is None:
-                self._show(Text("No run selected to create a PR for.", style="#f38ba8"))
-                return
-            await self._create_pr_for_run(active)
-            return
-
-        if cmd == "/merge-pr":
-            active = self._active_run()
-            if active is None:
-                self._show(Text("No run selected to merge a PR for.", style="#f38ba8"))
-                return
-            await self._merge_pr_for_run(active)
-            return
-
-        if cmd == "/stop":
-            active = self._active_run()
-            if active is None or self._is_completed_run(active):
-                self._show(Text("No ongoing run selected to stop.", style="#f38ba8"))
-                return
-            await self._stop_and_clear_run(active)
-            return
-
-        if cmd == "/approve":
-            target_id = args[0] if args else (self._active_run().id if self._active_run() else "")
-            if not target_id:
-                self._show(Text("No run selected to approve.", style="#f38ba8"))
-                return
-            target_run = next((r for r in self.runs if r.id == target_id), None)
-            if target_run is None:
-                try:
-                    async def _get_run(s: MachinaStore) -> RunRecord | None:
-                        return await s.get_run(target_id)
-
-                    target_run = await self._with_store(_get_run)
-                except Exception as exc:  # noqa: BLE001
-                    self._show(Text(f"Approve failed: {exc}", style="#f38ba8"))
-                    return
-            if target_run is None:
-                self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
-                return
-            await self._confirm_plan_via_langgraph(target_run)
-            return
-
-        if cmd == "/resume" and len(args) >= 2:
-            active = self._active_run()
-            if not active:
-                self._show(Text("No active run.", style="#f38ba8"))
-                return
-            task_id, action = args[0], args[1]
-            await self._resume_escalation_via_langgraph(active, task_id, action=action)
-            return
-
-        if cmd == "/attach":
-            raw_path = raw[len(parts[0]) :].strip()
-            await self._attach_image(raw_path)
-            return
-
-        if cmd == "/detach":
-            selector = raw[len(parts[0]) :].strip() or None
-            await self._detach_image(selector)
-            return
-
-        if cmd == "/model":
-            if not args:
-                self._toggle_model_picker()
-                return
-            if len(args) == 1 and args[0].lower() in ("clear", "reset"):
-                self._apply_t3_model(None, None)
-                return
-            if len(args) >= 2:
-                prov = args[0].strip()
-                model = " ".join(args[1:]).strip()
-                self._apply_t3_model(prov, model)
-                return
+        if sub in ("off", "false", "0"):
+            self._set_fast_mode(False)
             self._show(
                 Text(
-                    "Usage: /model  |  /model <provider> <model>  |  /model clear",
-                    style="#f38ba8",
+                    "Fast Mode OFF — full Machina planning, DoR & DoD gates enabled.",
+                    style="#a1a1aa",
+                ),
+                ttl=5.0,
+            )
+            return
+        self._toggle_fast_mode()
+
+    async def _cmd_runs(self) -> None:
+        await self._refresh_state()
+        txt = Text()
+        if not self.runs:
+            txt.append("No runs recorded yet.", style="#7f849c")
+            self._show(txt)
+            return
+        ongoing, completed = self._partition_runs()
+        active = self._active_run()
+        for heading, group in (("ONGOING", ongoing), ("COMPLETED", completed)):
+            if not group:
+                continue
+            txt.append(f"{heading} ({len(group)})\n", style="bold #71717a")
+            for r in group:
+                mark = "▶ " if active and r.id == active.id else "  "
+                txt.append(mark, style=_BRAND_PURPLE)
+                if self._is_fast_run(r):
+                    txt.append("⚡ ", style="bold #fbbf24")
+                txt.append(f"{(r.title or r.id):<28} ", style="#cdd6f4")
+                txt.append(f"{r.id:<14} ", style="#52525b")
+                txt.append(f"{r.profile.value:<9}", style=_BRAND_PURPLE)
+                txt.append(f" {r.status.value}\n", style="#7f849c")
+            txt.append("\n")
+        self._show(txt)
+
+    async def _cmd_use(self, args: list[str]) -> None:
+        target_id = args[0]
+        if any(r.id == target_id for r in self.runs):
+            self._new_run_page = False
+            self.active_run_id = target_id
+            self._sync_guided_bar()
+            self.action_set_tab("overview")
+            await self._refresh_state(force=True)
+            return
+        self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
+
+    async def _cmd_run_action(self, cmd: str) -> None:
+        actions: dict[str, tuple[bool, str, Any]] = {
+            "/done": (True, "No ongoing run selected to mark done.", self._complete_fast_run),
+            "/pause": (True, "No ongoing run selected to stop turn.", self._stop_turn_only),
+            "/pr": (False, "No run selected to create a PR for.", self._create_pr_for_run),
+            "/merge-pr": (False, "No run selected to merge a PR for.", self._merge_pr_for_run),
+            "/stop": (True, "No ongoing run selected to stop.", self._stop_and_clear_run),
+        }
+        require_ongoing, error_msg, handler = actions[cmd]
+        active = self._active_run()
+        if active is None or (require_ongoing and self._is_completed_run(active)):
+            self._show(Text(error_msg, style="#f38ba8"))
+            return
+        await handler(active)
+
+    async def _cmd_approve(self, args: list[str]) -> None:
+        target_id = args[0] if args else (self._active_run().id if self._active_run() else "")
+        if not target_id:
+            self._show(Text("No run selected to approve.", style="#f38ba8"))
+            return
+        target_run = next((r for r in self.runs if r.id == target_id), None)
+        if target_run is None:
+            try:
+                async def _get_run(s: MachinaStore) -> RunRecord | None:
+                    return await s.get_run(target_id)
+
+                target_run = await self._with_store(_get_run)
+            except Exception as exc:  # noqa: BLE001
+                self._show(Text(f"Approve failed: {exc}", style="#f38ba8"))
+                return
+        if target_run is None:
+            self._show(Text(f"Run not found: {target_id}", style="#f38ba8"))
+            return
+        await self._confirm_plan_via_langgraph(target_run)
+
+    def _cmd_model(self, args: list[str]) -> None:
+        if not args:
+            self._toggle_model_picker()
+            return
+        if len(args) == 1 and args[0].lower() in ("clear", "reset"):
+            self._apply_t3_model(None, None)
+            return
+        if len(args) >= 2:
+            self._apply_t3_model(args[0].strip(), " ".join(args[1:]).strip())
+            return
+        self._show(
+            Text(
+                "Usage: /model  |  /model <provider> <model>  |  /model clear",
+                style="#f38ba8",
+            )
+        )
+
+    def _cmd_threads(self, args: list[str]) -> None:
+        if not args:
+            self._show(self._format_threads_status())
+            return
+        sub = args[0].lower()
+        if sub in ("clear", "reset"):
+            self._persist_t3_thread("plan", None)
+            self._persist_t3_thread("exec", None)
+            self._show(
+                Text(
+                    "✓ Cleared saved plan and exec threads — next runs start fresh.",
+                    style="#a6e3a1",
                 )
             )
             return
-
-        if cmd in ("/threads", "/thread"):
-            if not args:
-                self._show(self._format_threads_status())
-                return
-            sub = args[0].lower()
-            if sub in ("clear", "reset"):
-                self._persist_t3_thread("plan", None)
-                self._persist_t3_thread("exec", None)
-                self._show(
-                    Text(
-                        "✓ Cleared saved plan and exec threads — next runs start fresh.",
-                        style="#a6e3a1",
-                    )
-                )
-                return
-            if sub in ("plan", "exec"):
-                if len(args) == 1:
-                    current = (
-                        self._t3_plan_thread_id if sub == "plan" else self._t3_exec_thread_id
-                    )
-                    label = "Planning" if sub == "plan" else "Execution"
-                    self._show(
-                        Text(
-                            f"{label} thread: {current or '(none — next run starts fresh)'}",
-                            style=_BRAND_PURPLE if current else "#71717a",
-                        )
-                    )
-                    return
-                target = " ".join(args[1:]).strip()
-                self._apply_t3_thread(sub, target)
-                return
+        if sub not in ("plan", "exec"):
             self._show(
                 Text(
                     "Usage: /threads  |  /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
@@ -10911,34 +10802,98 @@ class MachinaTUI(App[None]):
                 )
             )
             return
-
-        if cmd == "/doctor":
-            await self._refresh_state(force=True)
-            txt = Text()
-            txt.append(f"git      : {shutil.which('git') or 'MISSING'}\n", style="#bac2de")
-            txt.append(f"gh       : {shutil.which('gh') or 'MISSING'}\n", style="#bac2de")
-            txt.append(
-                f"Docker   : {self.docker_version or 'UNAVAILABLE'}\n",
-                style="#a6e3a1" if self.docker_version else "#f38ba8",
+        if len(args) == 1:
+            current = self._t3_plan_thread_id if sub == "plan" else self._t3_exec_thread_id
+            label = "Planning" if sub == "plan" else "Execution"
+            self._show(
+                Text(
+                    f"{label} thread: {current or '(none — next run starts fresh)'}",
+                    style=_BRAND_PURPLE if current else "#71717a",
+                )
             )
-            txt.append(
-                f"Postgres : {get_database_url() if self.pg_online else 'UNAVAILABLE'}\n",
-                style="#a6e3a1" if self.pg_online else "#f38ba8",
-            )
-            self._show(txt)
             return
+        self._apply_t3_thread(sub, " ".join(args[1:]).strip())
 
-        if cmd == "/start-postgres":
+    async def _cmd_doctor(self) -> None:
+        await self._refresh_state(force=True)
+        txt = Text()
+        txt.append(f"git      : {shutil.which('git') or 'MISSING'}\n", style="#bac2de")
+        txt.append(f"gh       : {shutil.which('gh') or 'MISSING'}\n", style="#bac2de")
+        txt.append(
+            f"Docker   : {self.docker_version or 'UNAVAILABLE'}\n",
+            style="#a6e3a1" if self.docker_version else "#f38ba8",
+        )
+        txt.append(
+            f"Postgres : {get_database_url() if self.pg_online else 'UNAVAILABLE'}\n",
+            style="#a6e3a1" if self.pg_online else "#f38ba8",
+        )
+        self._show(txt)
+
+    def _cmd_help(self) -> None:
+        txt = Text()
+        for name, desc, _ in self._SLASH_COMMANDS:
+            txt.append(f"{name:<14}", style=_BRAND_PURPLE)
+            txt.append(f"{desc}\n", style="#bac2de")
+        self._show(txt)
+
+    async def _handle_slash_command(self, raw: str) -> None:
+        parts = raw.split()
+        cmd = parts[0].lower()
+        args = parts[1:]
+        tail = raw[len(parts[0]) :].strip()
+
+        if cmd in ("/quit", "/exit", "/q"):
+            self.exit()
+        elif cmd == "/clear":
+            self._show("")
+        elif cmd == "/new":
+            self._open_new_run_page()
+        elif cmd == "/ask":
+            await self._cmd_ask(args)
+        elif cmd == "/fast":
+            self._cmd_fast(args)
+        elif (tab := self._SLASH_TAB_COMMANDS.get(cmd)) is not None:
+            await self._refresh_state()
+            self.action_set_tab(tab)
+            self._show("")
+        elif cmd == "/open-pr":
+            await self._open_pr_in_browser(self._active_run())
+        elif cmd == "/provider":
+            self._apply_t3_provider(args[0].strip()) if args else self._toggle_provider_picker()
+        elif cmd == "/help":
+            self._cmd_help()
+        elif cmd == "/runs":
+            await self._cmd_runs()
+        elif cmd == "/use" and args:
+            await self._cmd_use(args)
+        elif cmd in ("/done", "/pause", "/pr", "/merge-pr", "/stop"):
+            await self._cmd_run_action(cmd)
+        elif cmd == "/approve":
+            await self._cmd_approve(args)
+        elif cmd == "/resume" and len(args) >= 2:
+            active = self._active_run()
+            if not active:
+                self._show(Text("No active run.", style="#f38ba8"))
+                return
+            await self._resume_escalation_via_langgraph(active, args[0], action=args[1])
+        elif cmd == "/attach":
+            await self._attach_image(tail)
+        elif cmd == "/detach":
+            await self._detach_image(tail or None)
+        elif cmd == "/model":
+            self._cmd_model(args)
+        elif cmd in ("/threads", "/thread"):
+            self._cmd_threads(args)
+        elif cmd == "/doctor":
+            await self._cmd_doctor()
+        elif cmd == "/start-postgres":
             await self._start_postgres()
-            return
-
-        if cmd == "/init":
+        elif cmd == "/init":
             cfg = detect_repo_config(self.repo_path)
             saved = save_config(self.repo_path, cfg)
             self._show(Text(f"Initialized {saved} ({cfg.docker.image})", style="#a6e3a1"))
-            return
-
-        self._show(Text(f"Unknown command: {cmd}. Type /help.", style="#f38ba8"))
+        else:
+            self._show(Text(f"Unknown command: {cmd}. Type /help.", style="#f38ba8"))
 
 
 def _install_windows_webdriver_esc_fix() -> None:

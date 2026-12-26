@@ -2805,9 +2805,16 @@ class MachinaTUI(App[None]):
             return None
         line_idx = int(event.screen_y) - content_reg.y
         col_idx = int(event.screen_x) - content_reg.x
+        reg_width = content_reg.width
         for target_line, start_col, end_col, run_id in self._sidebar_delete_lines:
             if line_idx == target_line and start_col <= col_idx <= end_col:
                 return run_id
+            if reg_width > 0 and end_col >= reg_width:
+                wrapped_line = target_line + (start_col // reg_width)
+                wrapped_start = start_col % reg_width
+                wrapped_end = wrapped_start + (end_col - start_col)
+                if line_idx == wrapped_line and wrapped_start <= col_idx <= wrapped_end:
+                    return run_id
         return None
 
     async def _delete_completed_run(self, run_id: str) -> None:
@@ -3792,6 +3799,7 @@ class MachinaTUI(App[None]):
         is_fast: bool,
         sb_width: int,
         show_delete: bool = False,
+        prefix: str | None = None,
     ) -> str:
         """Compute the truncated display title for a sidebar run row."""
         title_pending = (
@@ -3799,12 +3807,33 @@ class MachinaTUI(App[None]):
             and not bool((r.baseline_metrics or {}).get("title_generated"))
             and (r.status == RunStatus.PLANNING or is_fast)
         )
-        label = "Generating title…" if title_pending else (r.title or r.id)
-        prefix_cols = 4 if is_fast else 2
+        raw_label = "Generating title…" if title_pending else (r.title or r.id)
+        label = re.sub(r"\s+", " ", raw_label).strip() or r.id
+        if prefix is not None:
+            prefix_cols = cell_len(prefix)
+        else:
+            prefix_cols = cell_len("✓ ") + (cell_len("⚡ ") if is_fast else 0)
         delete_cols = (1 + cell_len(_SIDEBAR_DELETE_ICON)) if show_delete else 0
         usable_cols = max(12, sb_width - 5)
-        max_len = max(6 if show_delete else 10, usable_cols - prefix_cols - delete_cols)
-        return (label[: max_len - 1] + "…") if len(label) > max_len else label
+        max_cols = max(0, usable_cols - prefix_cols - delete_cols)
+        if max_cols <= 0:
+            return ""
+        if cell_len(label) <= max_cols:
+            return label
+        ellipsis = "…"
+        ellipsis_cols = cell_len(ellipsis)
+        if max_cols <= ellipsis_cols:
+            return ellipsis if max_cols == ellipsis_cols else ""
+        target_cols = max_cols - ellipsis_cols
+        out: list[str] = []
+        used = 0
+        for ch in label:
+            ch_w = cell_len(ch)
+            if used + ch_w > target_cols:
+                break
+            out.append(ch)
+            used += ch_w
+        return "".join(out).rstrip() + ellipsis
 
     def _append_sidebar_run_row(
         self,
@@ -3826,21 +3855,27 @@ class MachinaTUI(App[None]):
         glyph, g_style = self._sidebar_run_glyph(
             r, is_active=is_active, is_active_stage=is_active_stage
         )
+        prefix = f"{glyph}⚡ " if is_fast else glyph
         txt.append(glyph, style=g_style)
         if is_fast:
             txt.append("⚡ ", style="bold #fbbf24")
         show_delete = self._is_completed_run(r)
         short_label = self._format_sidebar_run_label(
-            r, is_fast=is_fast, sb_width=sb_width, show_delete=show_delete
+            r,
+            is_fast=is_fast,
+            sb_width=sb_width,
+            show_delete=show_delete,
+            prefix=prefix,
         )
         txt.append(short_label, style="bold #f4f4f5" if is_active else "#a1a1aa")
         if show_delete:
             txt.append(" ")
+            delete_line = txt.plain.count("\n")
             line_before_icon = txt.plain.rsplit("\n", 1)[-1]
             start_col = cell_len(line_before_icon)
             txt.append(_SIDEBAR_DELETE_ICON, style="#71717a")
             end_col = start_col + cell_len(_SIDEBAR_DELETE_ICON) - 1
-            self._sidebar_delete_lines.append((start_line, start_col, end_col, r.id))
+            self._sidebar_delete_lines.append((delete_line, start_col, end_col, r.id))
         txt.append("\n")
         self._append_sidebar_run_status(
             txt,
@@ -3850,7 +3885,8 @@ class MachinaTUI(App[None]):
             is_fast=is_fast,
             narrow_sb=sb_width < 34,
         )
-        self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
+        end_line = max(start_line, txt.plain.count("\n") - 1)
+        self._sidebar_run_lines.append((start_line, end_line, r.id))
 
     def _append_sidebar_system_section(self, txt: Text) -> None:
         """Append the SYSTEM health rows (Postgres, Start PG action, Docker, Git Sync)."""
@@ -3925,9 +3961,12 @@ class MachinaTUI(App[None]):
         self._sidebar_ongoing_header_line = None
         self._sidebar_completed_header_line = None
         try:
-            sb_width = max(24, self.query_one("#sidebar").size.width)
+            sidebar = self.query_one("#sidebar")
+            sidebar_content = self.query_one("#sidebar-content", Static)
+            content_width = sidebar_content.content_region.width
+            sb_width = content_width if content_width > 0 else max(24, sidebar.size.width) - 5
         except Exception:  # noqa: BLE001
-            sb_width = 30
+            sb_width = 25
 
         self._append_sidebar_run_group(
             txt,

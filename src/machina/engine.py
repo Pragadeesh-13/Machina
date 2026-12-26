@@ -1295,9 +1295,13 @@ class MachinaEngine:
                     metrics["planning_workers"] = workers
             low_w = clean_worker.lower()
             fast_agent = (
-                "tester"
-                if any(tok in low_w for tok in ("test", "holdout", "qa"))
-                else "executor"
+                "beyonder"
+                if any(tok in low_w for tok in ("beyonder", "review", "slop"))
+                else (
+                    "tester"
+                    if any(tok in low_w for tok in ("test", "holdout", "qa"))
+                    else "executor"
+                )
             )
             if orch_lane is None:
                 self._append_status_turn(

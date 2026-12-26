@@ -5590,9 +5590,13 @@ class MachinaTUI(App[None]):
             blocks.append(wait_line)
 
         if self._is_fast_run(active):
-            for lane in ("tester", "executor"):
-                if lane not in seen_status_lanes:
-                    _append_lane(lane)
+            if not self.active_tasks:
+                if "beyonder" not in seen_status_lanes:
+                    _append_lane("beyonder")
+            else:
+                for lane in ("tester", "executor"):
+                    if lane not in seen_status_lanes:
+                        _append_lane(lane)
         elif section is None:
             if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING):
                 _append_lane("planner")
@@ -5620,7 +5624,7 @@ class MachinaTUI(App[None]):
             "executor": ("Exec Orchestrator", "bold #a6e3a1"),
             "beyonder": ("Beyonder", "bold #fbbf24"),
         }
-        status_agent = agent_raw if agent_raw in ("planner", "tester") else "executor"
+        status_agent = agent_raw if agent_raw in ("planner", "tester", "beyonder") else "executor"
         seen_status_lanes.add(status_agent)
         if section != status_agent:
             if len(blocks) > 1:

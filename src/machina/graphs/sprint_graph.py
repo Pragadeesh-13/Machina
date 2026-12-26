@@ -282,6 +282,19 @@ def build_sprint_graph(
         async with metrics_lock:
             await engine.update_task_status(run_id, task_id, message)
 
+    async def _append_beyonder_status(
+        run_id: str, message: str, *, task_id: str | None = None
+    ) -> None:
+        with contextlib.suppress(Exception):
+            async with metrics_lock:
+                await engine.record_run_output(
+                    run_id,
+                    message,
+                    role="status",
+                    task_id=task_id,
+                    agent="beyonder",
+                )
+
     async def _mark_task_failed(
         run_id: str,
         task_id: str,
@@ -528,14 +541,10 @@ def build_sprint_graph(
                 "orchestrator_code_review_dispatched",
                 {"thread_id": plan_thread_id, "role": "beyonder_fast_split"},
             )
-            with contextlib.suppress(Exception):
-                async with metrics_lock:
-                    await engine.record_run_output(
-                        run_id,
-                        "Splitting request into parallel tasks for isolated Tester ∥ Exec…",
-                        role="status",
-                        agent="beyonder",
-                    )
+            await _append_beyonder_status(
+                run_id,
+                "Reading the repo and splitting this into parallel tasks…",
+            )
         else:
             await _set_worker(
                 run_id,
@@ -603,15 +612,11 @@ def build_sprint_graph(
             {"thread_id": plan_thread_id, "task_ids": [t.id for t in tasks]},
         )
         if is_fast_mode:
-            with contextlib.suppress(Exception):
-                t_labels = ", ".join(t.id for t in tasks)
-                async with metrics_lock:
-                    await engine.record_run_output(
-                        run_id,
-                        f"✓ Split into {len(tasks)} task(s) ({t_labels}) — launching Tester ∥ Exec…",
-                        role="status",
-                        agent="beyonder",
-                    )
+            t_labels = ", ".join(t.id for t in tasks)
+            await _append_beyonder_status(
+                run_id,
+                f"Split into {len(tasks)} task(s) ({t_labels}) — handing off to Tester & Exec.",
+            )
         return {
             "plan_thread_id": plan_thread_id,
             "plan_status": refreshed.status.value if refreshed else "awaiting_approval",
@@ -1401,6 +1406,11 @@ def build_sprint_graph(
                     task_id,
                     "Beyonder reviewing failure…",
                 )
+                await _append_beyonder_status(
+                    run_id,
+                    f"Checking why {task_id} failed verification…",
+                    task_id=task_id,
+                )
                 code_review_prompt = build_code_review_prompt(
                     run_id=run_id,
                     task_id=task_id,
@@ -1471,6 +1481,11 @@ def build_sprint_graph(
                         )
                         if verdict == "fixed":
                             fix_msg = hint or "Applied out-of-scope fix directly in task worktree."
+                            await _append_beyonder_status(
+                                run_id,
+                                f"Fixed the out-of-scope issue on {task_id} directly — re-running checks.",
+                                task_id=task_id,
+                            )
                             await _update_task_status(
                                 run_id,
                                 task_id,
@@ -1497,6 +1512,11 @@ def build_sprint_graph(
                             )
                         elif verdict == "planner":
                             planner_hint = hint or "Clarify contract/plan scope for failing verification."
+                            await _append_beyonder_status(
+                                run_id,
+                                f"Spotted a contract ambiguity on {task_id} — clarifying with Planner.",
+                                task_id=task_id,
+                            )
                             latest_for_plan = await store.get_run(run_id)
                             existing_plan_tid = str(
                                 ((latest_for_plan.baseline_metrics or {}).get("plan_thread_id"))
@@ -1578,6 +1598,11 @@ def build_sprint_graph(
                             )
                             rep_tid = str(rep_disp.thread_id or existing_tester_tid or "")
                             if rep_tid:
+                                await _append_beyonder_status(
+                                    run_id,
+                                    f"Looks like a holdout test mismatch on {task_id} — asking Tester to adjust.",
+                                    task_id=task_id,
+                                )
                                 await _set_worker(
                                     run_id,
                                     f"tester-repair:{task_id}",
@@ -1655,6 +1680,11 @@ def build_sprint_graph(
                                     max_recorded = int(verify.get("max_retries") or max_retries)
                         elif verdict != "planner" and hint:
                             code_review_hint = hint
+                            await _append_beyonder_status(
+                                run_id,
+                                f"Found the root cause on {task_id} — sending fix guidance to Exec.",
+                                task_id=task_id,
+                            )
                             await _update_task_status(
                                 run_id,
                                 task_id,
@@ -2271,7 +2301,10 @@ def build_sprint_graph(
                             task_id=primary_tid,
                         )
                         if before_slop.triggered and not await _is_aborted(run_id):
-                            await _append_exec_status("Beyonder reviewing code quality…")
+                            await _append_beyonder_status(
+                                run_id,
+                                "Reviewing the merged diff for cleanup and anti-slop…",
+                            )
                             if primary_task is not None:
                                 await _update_task_status(
                                     run_id,
@@ -2520,8 +2553,9 @@ def build_sprint_graph(
                                                 _snapshot_green
                                             )
                                             if slop_attempt < max_slop_passes and not await _is_aborted(run_id):
-                                                await _append_exec_status(
-                                                    f"Beyonder re-reviewing refactored code (pass {slop_attempt}/{max_slop_passes})…"
+                                                await _append_beyonder_status(
+                                                    run_id,
+                                                    f"Re-checking the refactored diff (pass {slop_attempt}/{max_slop_passes})…",
                                                 )
                                                 prev_rerev_id = ""
                                                 if code_review_thread_id:

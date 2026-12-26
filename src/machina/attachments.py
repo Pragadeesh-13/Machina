@@ -195,8 +195,12 @@ def save_clipboard_image(data: bytes, dest_dir: Path, *, ext: str = ".png") -> P
     return target
 
 
+_ClipboardRunner = Callable[..., subprocess.CompletedProcess[bytes]]
+_WhichFunc = Callable[[str], str | None]
+
+
 def _run_clipboard_cmd(
-    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    runner: _ClipboardRunner,
     args: list[str],
     timeout: float,
 ) -> subprocess.CompletedProcess[bytes] | None:
@@ -204,6 +208,19 @@ def _run_clipboard_cmd(
         return runner(args, capture_output=True, check=False, timeout=timeout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def _run_powershell(
+    ps: str,
+    script: str,
+    run: _ClipboardRunner,
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes] | None:
+    return _run_clipboard_cmd(
+        run,
+        [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+        timeout,
+    )
 
 
 def _save_stdout_image(
@@ -245,10 +262,7 @@ def _parse_file_drop_paths(stdout: bytes) -> list[Path]:
 
 
 def _read_windows_clipboard_images(
-    dest_dir: Path,
-    run: Callable[..., subprocess.CompletedProcess[bytes]],
-    locate: Callable[[str], str | None],
-    timeout: float,
+    dest_dir: Path, run: _ClipboardRunner, locate: _WhichFunc, timeout: float
 ) -> list[Path]:
     ps = locate("powershell") or locate("pwsh")
     if not ps:
@@ -258,11 +272,7 @@ def _read_windows_clipboard_images(
         "$files = [System.Windows.Forms.Clipboard]::GetFileDropList(); "
         'if ($files) { $files -join "`n" }'
     )
-    drop_res = _run_clipboard_cmd(
-        run,
-        [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", drop_script],
-        timeout,
-    )
+    drop_res = _run_powershell(ps, drop_script, run, timeout)
     if drop_res is not None and drop_res.returncode == 0 and drop_res.stdout:
         dropped = _parse_file_drop_paths(drop_res.stdout)
         if dropped:
@@ -280,19 +290,11 @@ def _read_windows_clipboard_images(
         "$out.Write($bytes, 0, $bytes.Length); "
         "$ms.Dispose(); $img.Dispose() }"
     )
-    img_res = _run_clipboard_cmd(
-        run,
-        [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", img_script],
-        timeout,
-    )
-    return _save_stdout_image(img_res, dest_dir, ext=".png")
+    return _save_stdout_image(_run_powershell(ps, img_script, run, timeout), dest_dir, ext=".png")
 
 
 def _read_osascript_image(
-    osascript: str,
-    dest_dir: Path,
-    run: Callable[..., subprocess.CompletedProcess[bytes]],
-    timeout: float,
+    osascript: str, dest_dir: Path, run: _ClipboardRunner, timeout: float
 ) -> list[Path]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         for clip_class, ext in (("PNGf", ".png"), ("TIFF", ".tiff")):
@@ -319,10 +321,7 @@ def _read_osascript_image(
 
 
 def _read_macos_clipboard_images(
-    dest_dir: Path,
-    run: Callable[..., subprocess.CompletedProcess[bytes]],
-    locate: Callable[[str], str | None],
-    timeout: float,
+    dest_dir: Path, run: _ClipboardRunner, locate: _WhichFunc, timeout: float
 ) -> list[Path]:
     pngpaste = locate("pngpaste")
     if pngpaste:
@@ -338,10 +337,7 @@ def _read_macos_clipboard_images(
 
 
 def _read_posix_clipboard_images(
-    dest_dir: Path,
-    run: Callable[..., subprocess.CompletedProcess[bytes]],
-    locate: Callable[[str], str | None],
-    timeout: float,
+    dest_dir: Path, run: _ClipboardRunner, locate: _WhichFunc, timeout: float
 ) -> list[Path]:
     wl_paste = locate("wl-paste")
     if wl_paste:
@@ -351,12 +347,8 @@ def _read_posix_clipboard_images(
     xclip = locate("xclip")
     if not xclip:
         return []
-    res = _run_clipboard_cmd(
-        run,
-        [xclip, "-selection", "clipboard", "-t", "image/png", "-o"],
-        timeout,
-    )
-    return _save_stdout_image(res, dest_dir, ext=".png")
+    cmd = [xclip, "-selection", "clipboard", "-t", "image/png", "-o"]
+    return _save_stdout_image(_run_clipboard_cmd(run, cmd, timeout), dest_dir, ext=".png")
 
 
 def read_clipboard_image_paths(

@@ -161,6 +161,67 @@ def _record_via_command(
     return None, f"Demo command succeeded but did not produce {out_path.name}."
 
 
+def _build_playwright_recording_script() -> str:
+    """Return the inline Python script run inside the Playwright subprocess."""
+    return (
+        "import pathlib, sys\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "url, out_dir, overlay_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "overlay_js = pathlib.Path(overlay_path).read_text(encoding='utf-8')\n"
+        "def _ease(t):\n"
+        "    return 4*t*t*t if t < 0.5 else 1 - ((-2*t + 2)**3) / 2\n"
+        "with sync_playwright() as p:\n"
+        "    browser = p.chromium.launch()\n"
+        "    ctx = browser.new_context(record_video_dir=out_dir, viewport={'width': 1280, 'height': 720})\n"
+        "    ctx.add_init_script(overlay_js)\n"
+        "    page = ctx.new_page()\n"
+        "    page.goto(url, wait_until='networkidle', timeout=30000)\n"
+        "    sx, sy, ex, ey = 240.0, 220.0, 640.0, 360.0\n"
+        "    steps = 18\n"
+        "    for i in range(1, steps + 1):\n"
+        "        f = _ease(i / steps)\n"
+        "        page.mouse.move(sx + (ex - sx) * f, sy + (ey - sy) * f)\n"
+        "        page.wait_for_timeout(16)\n"
+        "    page.evaluate('window.__machinaDemo && window.__machinaDemo.zoomTo(640, 360, 1.25, 550)')\n"
+        "    page.wait_for_timeout(750)\n"
+        "    page.evaluate('window.__machinaDemo && window.__machinaDemo.zoomOut(550)')\n"
+        "    page.wait_for_timeout(650)\n"
+        "    ctx.close()\n"
+        "    browser.close()\n"
+    )
+
+
+def _transcode_webm_to_mp4(src_video: Path, out_path: Path) -> Path:
+    """Transcode a recorded WebM file to H.264 MP4 when ffmpeg is available, else copy WebM."""
+    ffmpeg_bin = _find_tool("ffmpeg")
+    if ffmpeg_bin and out_path.suffix.lower() == ".mp4":
+        ff = subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(src_video), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if ff.returncode == 0 and out_path.exists():
+            return out_path
+    webm_out = out_path.with_suffix(".webm")
+    shutil.copy2(src_video, webm_out)
+    return webm_out
+
+
+def _stop_server_process(server_proc: subprocess.Popen[str] | None) -> None:
+    """Terminate a spawned demo server process cleanly, escalating to kill on timeout."""
+    if server_proc is None:
+        return
+    server_proc.terminate()
+    try:
+        server_proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        server_proc.kill()
+
+
 def _record_via_playwright(
     *,
     worktree_path: Path,
@@ -182,21 +243,12 @@ def _record_via_playwright(
             time.sleep(2.0)
 
         with tempfile.TemporaryDirectory(prefix="machina-pw-") as tmp_dir:
-            script = (
-                "import sys, time\n"
-                "from playwright.sync_api import sync_playwright\n"
-                "url, out_dir = sys.argv[1], sys.argv[2]\n"
-                "with sync_playwright() as p:\n"
-                "    browser = p.chromium.launch()\n"
-                "    ctx = browser.new_context(record_video_dir=out_dir, viewport={'width': 1280, 'height': 720})\n"
-                "    page = ctx.new_page()\n"
-                "    page.goto(url, wait_until='networkidle', timeout=30000)\n"
-                "    time.sleep(3)\n"
-                "    ctx.close()\n"
-                "    browser.close()\n"
-            )
+            from machina.demo_effects import build_cinematic_overlay_script
+
+            overlay_file = Path(tmp_dir) / "machina_overlay.js"
+            overlay_file.write_text(build_cinematic_overlay_script(), encoding="utf-8")
             proc = subprocess.run(
-                [sys.executable, "-c", script, url, tmp_dir],
+                [sys.executable, "-c", _build_playwright_recording_script(), url, tmp_dir, str(overlay_file)],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
@@ -210,30 +262,9 @@ def _record_via_playwright(
             recordings = list(Path(tmp_dir).glob("*.webm"))
             if not recordings:
                 return None, "Playwright produced no video file."
-            src_video = recordings[0]
-            ffmpeg_bin = _find_tool("ffmpeg")
-            if ffmpeg_bin and out_path.suffix.lower() == ".mp4":
-                ff = subprocess.run(
-                    [ffmpeg_bin, "-y", "-i", str(src_video), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                if ff.returncode == 0 and out_path.exists():
-                    return out_path, ""
-            webm_out = out_path.with_suffix(".webm")
-            shutil.copy2(src_video, webm_out)
-            return webm_out, ""
+            return _transcode_webm_to_mp4(recordings[0], out_path), ""
     finally:
-        if server_proc is not None:
-            server_proc.terminate()
-            try:
-                server_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server_proc.kill()
+        _stop_server_process(server_proc)
 
 
 def _extract_story_checklist(plan_dir: Path) -> str:
@@ -311,27 +342,16 @@ def _extract_story_checklist(plan_dir: Path) -> str:
     return header + "\n".join(lines) + "\n\n"
 
 
-def _build_pr_video_thread_prompt(
+def _build_pr_video_stage_sections(
     *,
     run: RunRecord,
     stage: str,
     heading: str,
     worktree_path: Path,
-    repo_path: Path,
-    out_path: Path,
-) -> str:
-    plan_dir = repo_path / ".machina" / "runs" / run.id
-    policy = run.mode_policy
-    branch_name = run.integration_branch if stage == "after" else run.base_commit
-    can_fix = stage == "after"
-    story_checklist = _extract_story_checklist(plan_dir)
-    plan_docs = ", ".join(f"`{name}`" for name in policy.plan_doc_files)
-    diff_hint = (
-        f" and run `git diff --stat {run.base_commit}..HEAD` inside `{worktree_path}`"
-        if can_fix and run.base_commit
-        else ""
-    )
-
+    branch_name: str,
+    can_fix: bool,
+) -> tuple[str, str, str, str]:
+    """Return `(stage_intro, storyboard_rules, visual_outcome_gate, fix_phase)` for a stage."""
     if can_fix:
         stage_intro = (
             f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
@@ -378,46 +398,42 @@ def _build_pr_video_thread_prompt(
             f"`{worktree_path}` and confirm it is **100% empty** (no uncommitted bugfixes that "
             "worktree teardown would discard, and no stray `.py`/`.png`/`.webm` temp files).\n"
         )
-    else:
-        stage_intro = (
-            f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — needs "
-            f"a **baseline `{stage}` recording** ({heading}) on `{branch_name}` BEFORE the fix "
-            "so reviewers can clearly compare before vs after in the PR."
-        )
-        storyboard_rules = (
-            "   - **BASELINE REPRODUCTION STORYBOARD:** You must actually launch and USE the "
-            f"baseline code on `{branch_name}` to clearly reproduce the original bug or baseline "
-            "behavior in 3 beats: (a) initial state (~1s), (b) triggering user interaction, "
-            "(c) visible bug / baseline behavior held for ~2s so a human reviewer sees the issue "
-            "clearly. Do NOT record a passive static screen or a generic Machina tour.\n"
-        )
-        visual_outcome_gate = (
-            "   - **Gate 2 — Baseline clearly reproduced:** The frames clearly show the baseline "
-            f"bug/behavior on `{branch_name}` before the fix, with readable UI state.\n"
-        )
-        fix_phase = (
-            "4. **PHASE 4 — BASELINE INTEGRITY:** Do NOT modify any tracked source files for the "
-            "`before` recording — only re-record if the capture itself is broken/blank/static, "
-            f"and verify `git status --short` inside `{worktree_path}` is **100% clean** before replying.\n"
-        )
+        return stage_intro, storyboard_rules, visual_outcome_gate, fix_phase
 
+    stage_intro = (
+        f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — needs "
+        f"a **baseline `{stage}` recording** ({heading}) on `{branch_name}` BEFORE the fix "
+        "so reviewers can clearly compare before vs after in the PR."
+    )
+    storyboard_rules = (
+        "   - **BASELINE REPRODUCTION STORYBOARD:** You must actually launch and USE the "
+        f"baseline code on `{branch_name}` to clearly reproduce the original bug or baseline "
+        "behavior in 3 beats: (a) initial state (~1s), (b) triggering user interaction, "
+        "(c) visible bug / baseline behavior held for ~2s so a human reviewer sees the issue "
+        "clearly. Do NOT record a passive static screen or a generic Machina tour.\n"
+    )
+    visual_outcome_gate = (
+        "   - **Gate 2 — Baseline clearly reproduced:** The frames clearly show the baseline "
+        f"bug/behavior on `{branch_name}` before the fix, with readable UI state.\n"
+    )
+    fix_phase = (
+        "4. **PHASE 4 — BASELINE INTEGRITY:** Do NOT modify any tracked source files for the "
+        "`before` recording — only re-record if the capture itself is broken/blank/static, "
+        f"and verify `git status --short` inside `{worktree_path}` is **100% clean** before replying.\n"
+    )
+    return stage_intro, storyboard_rules, visual_outcome_gate, fix_phase
+
+
+def _build_pr_video_phase_instructions(
+    *,
+    worktree_path: Path,
+    out_path: Path,
+    storyboard_rules: str,
+    visual_outcome_gate: str,
+    fix_phase: str,
+) -> str:
+    """Return Phases 1–5 and the required reply template for the PR video thread prompt."""
     return (
-        "Continue in this same execution thread — do NOT spawn a separate/dedicated "
-        "video-recording subagent.\n\n"
-        f"{stage_intro}\n\n"
-        "Stream clear live progress updates to the Machina TUI at every step via "
-        f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
-        f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable):\n'
-        '- `"Launching feature for visual verification…"`\n'
-        '- `"Recording feature walkthrough…"`\n'
-        '- `"Inspecting recorded video for visual issues…"`\n'
-        '- (if an issue is found) `"Visual issue found — fixing & re-recording…"`\n'
-        '- ONLY after visual inspection passes with zero issues: `"✓ Visual verification & PR video ready"`\n\n'
-        f"The code is checked out in `{worktree_path}` at `{branch_name}`. "
-        f"Read the run context in `{plan_dir}` ({plan_docs}){diff_hint} so you verify the exact "
-        f"user-facing behavior. Ensure the app/CLI you launch runs the code from `{worktree_path}` "
-        f"(NOT `{repo_path}` — set `cwd`/`PYTHONPATH` explicitly).\n\n"
-        f"{story_checklist}"
         "Follow these mandatory phases — Machina also runs automated post-recording video & "
         "worktree checks and will reject blank, frozen/static, low-res, too-short, or dirty-worktree runs:\n\n"
         "1. **PHASE 1 — ASSERTION-BACKED PLAYWRIGHT CAPTURE (1280×720):**\n"
@@ -435,6 +451,13 @@ def _build_pr_video_thread_prompt(
         "render the real interactive command + stdout/exit-code walkthrough cleanly in a crisp "
         "styled `1280×720` Playwright browser terminal viewport.\n"
         f"{storyboard_rules}"
+        "   - **Cinematic Cursor, Click Ripple & Smooth Zoom:** Always import and use "
+        "`attach_cinematic_effects` + `CinematicPointer` from `machina.demo_effects` (if running "
+        "in an isolated target-repo venv where `machina` is not installed, embed the standalone "
+        "JS returned by `build_cinematic_overlay_script()` directly via `page.add_init_script(...)` "
+        "with no external CDN assets). Drive interactions with smooth eased cursor movement (no "
+        "instant teleports), a visible fading circle ripple on every click, and smooth "
+        "YouTube-style zoom-in on key actions followed by smooth zoom-out.\n"
         "   - **ZERO STARTUP DEAD AIR:** Wait until the live UI is fully mounted and rendered "
         "before starting capture (or trim leading black/blank/loading frames with `ffmpeg`) so "
         "frame 0 opens immediately on the live UI.\n"
@@ -460,7 +483,9 @@ def _build_pr_video_thread_prompt(
         "video (visible motion/state transitions occur).\n"
         f"{visual_outcome_gate}"
         "     - **Gate 3 — Visual & UX polish:** No clipped/overlapping text, misaligned icons or "
-        "padding, off-by-one click hitboxes, unreadable contrast, or broken/vanishing toasts.\n"
+        "padding, off-by-one click hitboxes, unreadable contrast, or broken/vanishing toasts. "
+        "Confirm the cinematic cursor, click ripple, and smooth zoom-in/zoom-out are clearly "
+        "visible and do not clip or obscure asserted UI text.\n"
         "     - **Gate 4 — Full coverage:** Every checklist item is visibly demonstrated — none skipped.\n\n"
         f"{fix_phase}\n"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
@@ -471,6 +496,61 @@ def _build_pr_video_thread_prompt(
         "your inspected before -> interaction -> after frames (vague 'looks good' is unacceptable).\n"
         "- **Fixes Applied:** None, OR root cause + commit SHA + unit tests run.\n"
         "- **Worktree Clean:** Confirmed `git status --short` is empty."
+    )
+
+
+def _build_pr_video_thread_prompt(
+    *,
+    run: RunRecord,
+    stage: str,
+    heading: str,
+    worktree_path: Path,
+    repo_path: Path,
+    out_path: Path,
+) -> str:
+    plan_dir = repo_path / ".machina" / "runs" / run.id
+    branch_name = run.integration_branch if stage == "after" else run.base_commit
+    can_fix = stage == "after"
+    story_checklist = _extract_story_checklist(plan_dir)
+    plan_docs = ", ".join(f"`{name}`" for name in run.mode_policy.plan_doc_files)
+    diff_hint = (
+        f" and run `git diff --stat {run.base_commit}..HEAD` inside `{worktree_path}`"
+        if can_fix and run.base_commit
+        else ""
+    )
+    stage_intro, storyboard_rules, visual_outcome_gate, fix_phase = _build_pr_video_stage_sections(
+        run=run,
+        stage=stage,
+        heading=heading,
+        worktree_path=worktree_path,
+        branch_name=branch_name,
+        can_fix=can_fix,
+    )
+    phases = _build_pr_video_phase_instructions(
+        worktree_path=worktree_path,
+        out_path=out_path,
+        storyboard_rules=storyboard_rules,
+        visual_outcome_gate=visual_outcome_gate,
+        fix_phase=fix_phase,
+    )
+    return (
+        "Continue in this same execution thread — do NOT spawn a separate/dedicated "
+        "video-recording subagent.\n\n"
+        f"{stage_intro}\n\n"
+        "Stream clear live progress updates to the Machina TUI at every step via "
+        f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
+        f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable):\n'
+        '- `"Launching feature for visual verification…"`\n'
+        '- `"Recording feature walkthrough…"`\n'
+        '- `"Inspecting recorded video for visual issues…"`\n'
+        '- (if an issue is found) `"Visual issue found — fixing & re-recording…"`\n'
+        '- ONLY after visual inspection passes with zero issues: `"✓ Visual verification & PR video ready"`\n\n'
+        f"The code is checked out in `{worktree_path}` at `{branch_name}`. "
+        f"Read the run context in `{plan_dir}` ({plan_docs}){diff_hint} so you verify the exact "
+        f"user-facing behavior. Ensure the app/CLI you launch runs the code from `{worktree_path}` "
+        f"(NOT `{repo_path}` — set `cwd`/`PYTHONPATH` explicitly).\n\n"
+        f"{story_checklist}"
+        f"{phases}"
     )
 
 
@@ -732,7 +812,9 @@ def _build_pr_video_retry_prompt(
         + "\n".join(issues)
         + "\n\nFix EVERY failure above right now:\n"
         f"1. Re-record with Playwright at `1280×720` showing real interactive before -> action -> "
-        f"after transitions (with Playwright assertions) and overwrite `{out_path}` with a valid "
+        f"after transitions (with Playwright assertions) and keep the cinematic cursor, fading "
+        f"click ripple, and smooth zoom-in/zoom-out effects active (`machina.demo_effects`), "
+        f"overwriting `{out_path}` with a valid "
         "H.264 `yuv420p` MP4 (>= 3s, visible UI motion, zero blank/frozen frames).\n"
         "2. Extract PNG frames into an external OS temp directory (NOT inside the worktree) and "
         "actually open and inspect them to confirm the exact intended outcome.\n"

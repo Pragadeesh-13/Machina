@@ -12,60 +12,62 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Pra
 
 **A local-first software factory control plane for AI coding agents.**
 
-Machina brings real software engineering discipline to LLM-driven development. Instead of letting a coding agent edit files unguided and grade its own work, Machina orchestrates the full delivery lifecycle—turning a plain-English request into a reviewed engineering plan, isolated Git workspaces, independent hidden acceptance tests, deterministic Docker verification, automated code-quality cleanup, and a merge-ready pull request.
+Machina brings real software engineering discipline to LLM-driven development. Instead of letting a coding agent edit files unguided and grade its own work, Machina orchestrates the full delivery lifecycle—turning a plain-English request into a reviewed engineering plan, isolated Git worktrees, independent hidden acceptance tests, deterministic `network=none` Docker verification, assertion-backed cinematic Playwright visual QA, automated **Beyonder** code-quality cleanup, and a merge-ready GitHub pull request.
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL">
   <img src="https://img.shields.io/badge/LangGraph-1C3C3C?logo=langchain&logoColor=white" alt="LangGraph">
-  <img src="https://img.shields.io/badge/FastMCP-8B5CF6" alt="FastMCP">
+  <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL">
   <img src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white" alt="Docker">
+  <img src="https://img.shields.io/badge/Playwright-2EAD33?logo=playwright&logoColor=white" alt="Playwright">
+  <img src="https://img.shields.io/badge/FastMCP-8B5CF6" alt="FastMCP">
+  <img src="https://img.shields.io/badge/Textual-TUI-a78bfa" alt="Textual TUI">
 </p>
 
 ## Why Machina
 
-AI coding agents write code fast, but left unguided they routinely miss edge cases, grade their own weak tests, duplicate logic across files, and leave behind bloated, hard-to-maintain functions. Machina solves this by separating **orchestration** (deterministic state machines in LangGraph and PostgreSQL) from **execution** (focused single-role AI agents running through your existing coding tools):
+AI coding agents write code fast, but left unguided they routinely miss edge cases, grade their own weak tests, duplicate logic across files, and ship broken UI changes. Machina separates **deterministic orchestration** (LangGraph + PostgreSQL) from **focused single-role AI execution** (running through your existing coding tools):
 
-- **Structured upfront planning** — every request is decomposed into user stories, Given/When/Then acceptance criteria, an explicit interface contract, and a dependency-ordered task graph before a single line of code is written.
-- **Human-in-the-loop review** — you inspect the plan in the terminal UI, approve it to start parallel execution, or reject it with feedback to iterate with the planner.
-- **No self-grading** — an independent Tester agent authors hidden acceptance tests stored outside each coding workspace and mounted read-only inside Docker. Coding agents can never see or game the grading suite.
-- **Parallel isolated execution** — independent tasks run concurrently in dedicated Git worktrees with bounded retries, clean failure diagnostics, and a read-only Neutral Arbiter when a task stalls on hidden tests.
-- **Automated anti-slop cleanup** — after a task passes all tests, a deterministic static quality gate checks for code clones, high complexity, deep nesting, dead helpers, and linter issues. When thresholds trip, a read-only reviewer guides one cleanup pass with automatic rollback if tests fail or quality does not improve.
-- **Zero-command setup & Fast Mode** — launching the TUI automatically configures the repository, starts PostgreSQL, initializes schemas, and selects a model. Fast Mode supports rapid bursts when you want to skip full planning and gates.
+- **Structured planning & live mid-planning steering** — requests decompose into user stories, Given/When/Then acceptance criteria, an interface contract, and a dependency DAG. You can steer the planner live mid-plan or send warm surgical delta revisions without starting over.
+- **Zero self-grading** — an independent Tester agent authors hidden acceptance holdout tests stored outside every coding worktree and mounted read-only inside `network=none` Docker containers. Coding agents can never read or game the grading suite.
+- **Continuous parallel DAG execution** — independent tasks run concurrently in isolated Git worktrees via a `FIRST_COMPLETED` worker pool (no wave barriers): the millisecond a dependency merges, newly unlocked downstream tasks dispatch immediately.
+- **Beyonder (Supreme Orchestrator, Triage & Anti-Slop Reviewer)** — understands every agent's exact permission boundaries. When a task stalls on hidden tests or a base-branch failure outside `allowed_files`, Beyonder diagnoses root cause, guides Exec or Tester—or steps in with elevated authority to fix it directly. After visual verification, Beyonder runs **2-pass** anti-slop cleanup in Normal Mode (**1-pass** in Fast Mode) with automatic rollback if tests fail or code quality does not improve.
+- **Assertion-backed cinematic Playwright PR demos** — before opening the PR, Exec launches the real app/TUI at `1280×720` with [`demo_effects.py`](src/machina/demo_effects.py) (visible cursor, click ripples, smooth zoom), asserts real before→after UI & persisted state transitions, inspects extracted PNG frames, fixes any visual bugs directly on the integration branch, and passes deterministic `ffprobe`/`ffmpeg` quality & worktree hygiene gates.
+- **Fast Mode & Read-Only Ask Mode** — **Fast Mode** skips Stories/ACs/DoR/DoD approval ceremony while keeping Beyonder task splitting, isolated top-level Tester ∥ parallel Exec threads, Docker holdouts, Playwright visual QA, and 1-pass anti-slop. **Ask Mode** (`Ask` chip or `/ask`) spawns a fresh read-only T3 Code thread for instant codebase Q&A with zero file edits or run ceremony.
 
-## Demo — End-to-End Run
+## Demo — Interactive TUI Walkthrough
 
-Real terminal UI footage from an end-to-end feature sprint—from plain-English request and plan review to parallel worktree execution, Docker verification, and final delivery summary.
+Real `1280×720` Playwright captures of the live Machina TUI using [`CinematicPointer`](src/machina/demo_effects.py) (smooth cursor glides, click ripples, and smooth zoom in/out).
 
-### 1. Request to live planning
+### 1. New Run, Modes & Read-Only Ask Mode
 
-![Entering a feature request in the Machina TUI and watching live planning](docs/assets/machina-run-request-planning.gif)
+![Machina New Run screen showing read-only Ask mode and Feature request entry](docs/assets/machina-run-request-planning.gif)
 
-*Create a new run, enter a feature request, and watch live planning begin.*
+*Toggle read-only `Ask` mode for zero-edit codebase Q&A, or pick `Feature` / `Bugfix` / `Optimize` and describe what to build.*
 
-### 2. Plan review and confirmation
+### 2. Stories, Acceptance Criteria & DoR/DoD Gates
 
-![Reviewing Stories & ACs, DoR & DoD, and Events before clicking Confirm](docs/assets/machina-run-plan-review.gif)
+![Inspecting verified Stories & ACs and Docker DoR & DoD gates in the Machina TUI](docs/assets/machina-run-plan-review.gif)
 
-*Inspect user stories, acceptance criteria, readiness checks, and event timeline before approving execution.*
+*Review Given/When/Then acceptance criteria with verified proofs alongside Definition of Ready and Docker Definition of Done checks.*
 
-### 3. Parallel execution and Docker verification
+### 3. Parallel Execution, Beyonder & PostgreSQL Audit Trail
 
-![Executor implementing T1, live AC proofs ticking, Docker verification, and merge](docs/assets/machina-run-executor-verification.gif)
+![Tester and Exec parallel orchestrators, Beyonder conversation, and Events timeline](docs/assets/machina-run-executor-verification.gif)
 
-*Isolated worktree implementation, live acceptance-criteria verification, read-only Docker holdouts, and merge.*
+*Watch isolated Tester and Exec worktrees run in parallel, follow live Beyonder + Exec status updates, and audit every event in PostgreSQL.*
 
-### 4. Completed delivery summary
+### 4. Integration Diff, Traceability Report & GitHub PR
 
-![Completed run, tab tour, and scrollable final Markdown summary](docs/assets/machina-run-complete-summary.gif)
+![Reviewing integration Diff, Markdown traceability Report, and shipped GitHub PR](docs/assets/machina-run-complete-summary.gif)
 
-*Completed sprint overview, tab walkthrough, and traceable delivery summary.*
+*Inspect the full integration diff, acceptance-criteria traceability report, and merged GitHub pull request directly inside the TUI.*
 
-### 5. Fast Mode burst
+### 5. Fast Mode (Beyonder Supreme Orchestrator)
 
-![Toggling Fast Mode and running a rapid burst that skips planning and gates](docs/assets/machina-fast-mode.gif)
+![Toggling Fast Mode ON for Beyonder fast task split with isolated Tester and Exec](docs/assets/machina-fast-mode.gif)
 
-*Toggle Fast Mode for rapid bursts when you want to skip full planning, approval, and Docker gates.*
+*Toggle `⚡ Fast` to skip upfront Agile ceremony while keeping Beyonder task splitting, isolated Tester ∥ Exec threads, Docker holdouts, and 1-pass anti-slop.*
 
 ## Benchmarks: Without Machina vs. With Machina
 
@@ -92,48 +94,52 @@ Detailed methodology and raw data are available in [`docs/t3-langgraph-benchmark
 
 ## Workflows
 
-### End-to-End Sprint Orchestration
+### End-to-End Sprint Orchestration (Normal &amp; Fast Mode)
 
 ```mermaid
 flowchart TD
-    Req["User Request (TUI or CLI)"] --> Plan["Planner Agent\nStories, Acceptance Criteria, Contract & Task Graph"]
-    Plan --> Approve{"Human Review Gate\n(Confirm / Revise / Reject)"}
-    Approve -->|Propose Changes| Plan
-    Approve -->|Reject| Abort["Run Aborted"]
-    Approve -->|Confirm| FanOut["Schedule Independent Task Wave\n(Bounded Parallelism)"]
-    FanOut --> Tester["Independent Tester Agent\nHidden Acceptance Holdouts"]
-    FanOut --> Exec1["Task 1 Worker\nIsolated Git Worktree"]
-    FanOut --> ExecN["Task N Worker\nIsolated Git Worktree"]
-    Tester --> Verify["Per-Task Docker Verification\n& Anti-Slop Quality Gate"]
+    Req["User Request (TUI or CLI)"] --> Mode{"RunModePolicy"}
+    Mode -->|Normal Mode| Plan["Planner Agent\nStories, ACs, Contract & Task DAG\n(+ Live Mid-Planning Steering)"]
+    Plan --> Approve{"Human Review Gate\n(Confirm / Delta Revise / Stop)"}
+    Approve -->|Delta Revision| Plan
+    Approve -->|Confirm| Pool["Continuous Parallel DAG Pool\n(FIRST_COMPLETED, Zero Wave Barriers)"]
+    Mode -->|Fast Mode| BeyonderSplit["Beyonder Supreme Orchestrator\nFast Task Split (No Approval Wait)"]
+    BeyonderSplit --> Pool
+    Pool --> Tester["Independent Tester Thread\nHidden Acceptance Holdouts"]
+    Pool --> Exec1["Task 1 Worker\nIsolated Git Worktree"]
+    Pool --> ExecN["Task N Worker\nIsolated Git Worktree"]
+    Tester --> Verify["Per-Task Docker DoD\nLint, Unit Tests & Read-Only Holdouts"]
     Exec1 --> Verify
     ExecN --> Verify
-    Verify --> Merge["Topological Merge Queue\n+ Full Integration Verification"]
-    Merge -->|Next Wave Unlocked| FanOut
-    Merge -->|All Tasks Merged| Deliver["Pull Request, Demo Capture\n& Traceability Report"]
+    Verify --> Merge["Topological Merge Queue\n(Immediately Unlocks Dependent Tasks)"]
+    Merge -->|Dependent Task Ready| Pool
+    Merge -->|All Tasks Merged| Demo["Playwright 1280x720 Visual QA\nAssertion-Backed Demo + Quality Gates"]
+    Demo --> Slop["Beyonder Anti-Slop Review\n(2-Pass Normal / 1-Pass Fast + Docker DoD)"]
+    Slop --> PR["GitHub Pull Request,\nDemo Video & Traceability Report"]
 ```
 
-### Per-Task Self-Healing &amp; Anti-Slop Pipeline
+### Self-Healing Triage, Visual QA &amp; Anti-Slop Pipeline
 
 ```mermaid
 flowchart LR
-    Exec["Coding Agent\n(Isolated Worktree + Stories + Contract)"] --> DoD["Docker Quality Gate\nLint, Unit Tests & Scoped Hidden Holdouts"]
-    DoD -->|Fail| HoldoutCheck{"Repeated\nHoldout Failure?"}
-    HoldoutCheck -->|Retry Available| Exec
-    HoldoutCheck -->|Stuck on Holdouts| Arbiter["Read-Only Neutral Arbiter\n(Contract vs. Code vs. Test)"]
-    Arbiter -->|Code Issue| Hint["Contract-Level Guidance\n(No Holdout Leakage)"] --> Exec
-    Arbiter -->|Faulty Holdout| Repair["Tester Repairs Holdout\n& Re-Verifies"] --> DoD
-    HoldoutCheck -->|Budget Exhausted| Esc["Human Escalation Pause\n(Grant Retries / Fix / Abort)"]
-    DoD -->|Pass| SlopGate{"Static Anti-Slop Gate\n(Clones, Complexity, Nesting, Lint)"}
-    SlopGate -->|Clean| Merge["Merge into Integration Branch"]
-    SlopGate -->|Issues Found| Snap["Snapshot Verified Commit"] --> Reviewer["Read-Only Slop Reviewer\n(Refactoring Checklist)"]
-    Reviewer --> Cleanup["Single Bounded Cleanup Pass"] --> Reverify{"Docker Re-Verification\nGreen & Slop Reduced?"}
-    Reverify -->|Yes| Merge
-    Reverify -->|No| Rollback["Automatic Rollback\nto Verified Snapshot"] --> Merge
+    Exec["Exec Agent\n(Isolated Worktree)"] --> DoD["Docker Quality Gate\n(network=none + Read-Only Holdouts)"]
+    DoD -->|Fail| Beyonder["Beyonder Failure Triage\n(Permission-Aware Root Cause)"]
+    Beyonder -->|Code Bug| Hint["Contract-Level Guidance\n(No Holdout Leakage)"] --> Exec
+    Beyonder -->|Faulty Holdout| Repair["Tester Repairs Holdout"] --> DoD
+    Beyonder -->|Outside Worker Scope| Elevated["Beyonder Elevated Fix\n& Re-Verify"] --> DoD
+    DoD -->|Pass| Merge["Merge to Integration Branch"]
+    Merge --> VisualQA["Playwright Visual Verification\n(Cursor, Ripples, Zoom + Assertions)"]
+    VisualQA -->|Visual Bug Found| FixLoop["Exec Fixes Root Cause\n& Re-Records on Branch"] --> VisualQA
+    VisualQA -->|ffprobe/ffmpeg Gates Pass| SlopGate{"Static Anti-Slop Gate\n& Beyonder Review"}
+    SlopGate -->|Clean| Deliver["Open / Update GitHub PR"]
+    SlopGate -->|Refactor Needed| Snap["Snapshot Verified Commit"] --> Cleanup["Bounded Cleanup Pass\n(Docker Re-Verification)"]
+    Cleanup -->|Green & Improved| Deliver
+    Cleanup -->|Regression| Rollback["Automatic Rollback\nto Verified Snapshot"] --> Deliver
 ```
 
 ## Quick Start
 
-**Requirements:** Git, Docker, and [T3 Code](https://t3.codes) (signed in to any model provider).
+**Requirements:** Git, Docker, and [T3 Code](https://t3.codes) (signed in to any model provider). The installer automatically bundles Playwright + Chromium and `textual-serve`.
 
 **Launch inside any Git repository:**
 
@@ -141,7 +147,7 @@ flowchart LR
 machina
 ```
 
-On first launch, Machina's **First-Time Setup Gate** automatically starts PostgreSQL, initializes database and checkpoint schemas, builds the offline Docker verification image, and walks you through connecting Machina's MCP server in T3 Code with live auto-detection. Once all checks turn green, Machina opens automatically—and skips the gate on every future launch.
+On first launch, Machina's **First-Time Setup Gate** automatically starts PostgreSQL, initializes database and checkpoint schemas, builds the offline Docker verification image, and connects Machina's MCP server in T3 Code with live auto-detection. Once all checks turn green, Machina opens automatically—and skips the gate on every future launch.
 
 ### Common Commands
 
@@ -150,7 +156,7 @@ machina                                                    # launch the interact
 machina tui [REPO_PATH]                                    # launch the TUI for a specific repository
 machina setup                                              # optional pre-warm (Postgres, schema, offline Docker image)
 machina orchestrate --repo . --type feature --spec "..."   # run a full deterministic sprint from the CLI
-machina orchestrate RUN_ID --resume approve                # resume a paused approval or escalation gate
+machina orchestrate RUN_ID --resume approve                # resume a paused approval gate
 machina status [RUN_ID]                                    # inspect runs and task progress
 machina doctor                                             # verify Git, Docker, PostgreSQL, T3 Code & sandbox health
 ```
@@ -159,25 +165,27 @@ machina doctor                                             # verify Git, Docker,
 
 | Layer | Responsibility |
 | :--- | :--- |
-| **Interface** | Interactive Textual TUI, Typer CLI, and local FastMCP server for external agent tools. |
-| **Orchestration** | Deterministic LangGraph state machines for full sprints, fast bursts, task lifecycles, and human approval/escalation pauses. |
-| **Verification Gates** | Docker-isolated linting, typechecking, unit tests, per-task scoped read-only holdouts, and AST-based static slop detection. |
-| **Isolation &amp; Execution** | Per-task Git worktrees, resource-capped Docker containers, and single-role T3 Code worker thread lifecycle management. |
-| **Persistence &amp; Delivery** | Crash-resumable PostgreSQL state and checkpoints, topological merge queue, demo capture, and acceptance-criteria traceability reports. |
+| **Interface** | Interactive Textual TUI (with Git Sync, Ask mode, Fast Mode, multi-line composer & image paste), Typer CLI, and local FastMCP server. |
+| **Orchestration** | Deterministic LangGraph state machines (`sprint_graph.py`), centralized `RunModePolicy`, continuous `FIRST_COMPLETED` DAG pool, and live mid-planning steering. |
+| **Verification Gates** | Docker-isolated (`network=none`) linting, unit tests, per-task scoped read-only holdouts, AST-based static slop detection, and `ffprobe`/`ffmpeg` video & worktree hygiene gates. |
+| **Visual QA &amp; Demos** | Assertion-backed `1280×720` Playwright walkthroughs via `textual-serve` with [`demo_effects.py`](src/machina/demo_effects.py) (eased cursor, click ripples, smooth zoom) and automatic bugfix re-recording. |
+| **Isolation &amp; Execution** | Per-task Git worktrees (with transient cache exclusion), resource-capped Docker containers, and single-role T3 Code threads (`Plan`, `Tester`, `Exec`, `Beyonder`). |
+| **Persistence &amp; Delivery** | Crash-resumable PostgreSQL state and checkpoints, topological merge queue with conflict rollback, GitHub PR creation, and acceptance-criteria traceability reports. |
 
 ## Core Engineering Principles
 
-1. **No self-grading** — hidden acceptance tests stay outside coding workspaces and mount read-only inside Docker.
-2. **Strict isolation** — every task builds in its own Git worktree and verifies inside a network-isolated, resource-capped container.
-3. **Crash-resumable execution** — PostgreSQL checkpoints preserve every sprint, wave, and approval state across restarts.
-4. **Bounded autonomy** — strict retry caps, timeouts, a one-shot Neutral Arbiter, and human escalation gates prevent infinite loops.
-5. **Zero-regression code hygiene** — post-green refactoring is accepted only when tests remain green and static slop measurably drops; otherwise Machina reverts automatically.
+1. **No self-grading** — hidden acceptance tests stay outside coding workspaces and mount read-only inside `network=none` Docker containers.
+2. **Strict isolation** — every task builds in its own Git worktree and verifies inside a resource-capped container; transient caches (`__pycache__`, `.pytest_cache`, `.machina`) are never committed.
+3. **Single source of truth** — Normal vs. Fast Mode orchestration and UI behavior live in one canonical `RunModePolicy` (`src/machina/models.py`).
+4. **Visual proof, not rubber stamps** — PR demos run real Playwright assertions on before→after UI and persisted state, verified by programmatic container, resolution, motion, and clean-worktree gates.
+5. **Zero-regression code hygiene** — post-green Beyonder refactoring is accepted only when Docker tests stay green and static slop measurably drops; otherwise Machina rolls back automatically.
 
 ## Documentation
 
 - [Vision &amp; Agile Lifecycle](system_artifacts/01-vision-and-lifecycle.md)
 - [Architecture &amp; State Model](system_artifacts/02-architecture-and-state.md)
 - [Interfaces &amp; Workflows](system_artifacts/03-interfaces-and-workflows.md)
+- [Design Findings &amp; Engineering Invariants](DESIGN_FINDINGS.md)
 - [Deterministic LangGraph Orchestration Guide](docs/t3-langgraph-orchestration.md)
 - [Benchmark Methodology &amp; Raw Data](docs/t3-langgraph-benchmark.md)
 - [Demo Asset Provenance](docs/assets/README.md)

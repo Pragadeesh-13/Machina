@@ -1,29 +1,23 @@
 # Demo GIFs
 
-Real terminal UI captures of the LangGraph-orchestrated Machina TUI (`1440×900`,
-15 fps, Catppuccin Mocha), resized to 960px wide and palette-optimized with FFmpeg
-(`fps=12`, two-pass `palettegen/paletteuse`); no mocked UI.
+Real `1280×720` Playwright captures of the live Machina Textual TUI served via `textual-serve`
+and driven with [`src/machina/demo_effects.py`](../../src/machina/demo_effects.py) (`CinematicPointer`
+cubic-eased cursor, click ripples, and smooth zoom in/out), resized to `1024px` wide and
+palette-optimized with FFmpeg (`fps=14`, two-pass `palettegen/paletteuse`) with zero startup
+dead air; no mocked UI.
 
-## Full-Sprint Demo GIFs (2026-12-25)
+## Interactive TUI Demo GIFs (2026-12-27)
 
-Extracted from a live two-task feature sprint (`run-0c45d6f7`, raw capture gitignored at
-`.machina/recordings/tui-demo-raw2.mp4`):
+Captured against live Machina runs in `D:\Machina` (including merged self-hosted PR `#47`,
+`Add read-only Ask mode`):
 
-| GIF | Stage | Clip | Speed |
-| :--- | :--- | :---: | :---: |
-| [`machina-run-request-planning.gif`](./machina-run-request-planning.gif) | Request → live Plan Orchestrator & task drafting | 0s → 80s | 5.0× |
-| [`machina-run-plan-review.gif`](./machina-run-plan-review.gif) | Stories & ACs, DoR & DoD, Events tour & Confirm | 94s → 118s | 1.6× |
-| [`machina-run-executor-verification.gif`](./machina-run-executor-verification.gif) | Parallel Tester + Exec worktrees, Docker verification, anti-slop & merge | 118s → 184s | 4.0× |
-| [`machina-run-complete-summary.gif`](./machina-run-complete-summary.gif) | Completed sprint overview, tab tour & Markdown report | 303s → 329s | 1.6× |
-
-## Fast Mode Demo GIF (2026-12-25)
-
-Extracted from a live Fast Mode burst (`run-ba1f11f0`, raw capture gitignored at
-`.machina/recordings/tui-fast-raw7.mp4`):
-
-| GIF | Stage | Clip | Speed |
-| :--- | :--- | :---: | :---: |
-| [`machina-fast-mode.gif`](./machina-fast-mode.gif) | Toggle Fast Mode → live Tester & Exec subagents → Events & completion | 0s–12s + 60s–104s | 2.0× / 4.5× / 1.6× |
+| GIF | Stage |
+| :--- | :--- |
+| [`machina-run-request-planning.gif`](./machina-run-request-planning.gif) | New Run screen → read-only `Ask` mode (`read-only · Esc to cancel`) → `Feature` request entry |
+| [`machina-run-plan-review.gif`](./machina-run-plan-review.gif) | Completed run → `Stories & ACs` (verified Given/When/Then proofs) & `DoR & DoD` Docker gates |
+| [`machina-run-executor-verification.gif`](./machina-run-executor-verification.gif) | Parallel Tester & Exec orchestrators, Task DAG, Beyonder/Exec conversation & PostgreSQL `Events` audit trail |
+| [`machina-run-complete-summary.gif`](./machina-run-complete-summary.gif) | Integration `Diff`, acceptance-criteria traceability `Report`, and shipped GitHub `PR` tab |
+| [`machina-fast-mode.gif`](./machina-fast-mode.gif) | Toggle `⚡ Fast` (`Fast Mode ON — planning disabled, 1 anti-slop pass.`) → Fast burst request entry |
 
 ## T3-driven LangGraph orchestration demo (2026-12-25)
 

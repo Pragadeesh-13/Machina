@@ -36,30 +36,38 @@ class GitSyncResult:
     status: GitSyncStatus
 
 
+def _format_syncing_label(status: GitSyncStatus | None) -> str:
+    """Render the in-progress label while a git sync is running."""
+    if status is not None and status.branch:
+        return f"{status.branch} ↻"
+    return "git ↻"
+
+
+def _format_ahead_behind(branch: str, ahead: int, behind: int) -> str:
+    """Render branch name with optional behind/ahead counters."""
+    if behind == 0 and ahead == 0:
+        return f"{branch} ✓"
+    parts = [branch]
+    if behind > 0:
+        parts.append(f"↓{behind}")
+    if ahead > 0:
+        parts.append(f"↑{ahead}")
+    return " ".join(parts)
+
+
 def format_git_sync_label(status: GitSyncStatus | None, *, syncing: bool = False) -> str:
     """Render a concise VS Code-style sidebar label for git sync state."""
     if syncing:
-        if status is not None and status.branch:
-            return f"{status.branch} ↻"
-        return "git ↻"
+        return _format_syncing_label(status)
     if status is None:
         return "git …"
     if not status.is_repo:
         return "git (no repo)"
     if status.branch == "HEAD":
         return "detached"
-    if status.error and not status.has_upstream:
-        return f"{status.branch} !"
     if not status.has_upstream:
-        return f"{status.branch} (no upstream)"
-    if status.behind == 0 and status.ahead == 0:
-        return f"{status.branch} ✓"
-    parts = [status.branch]
-    if status.behind > 0:
-        parts.append(f"↓{status.behind}")
-    if status.ahead > 0:
-        parts.append(f"↑{status.ahead}")
-    return " ".join(parts)
+        return f"{status.branch} !" if status.error else f"{status.branch} (no upstream)"
+    return _format_ahead_behind(status.branch, status.ahead, status.behind)
 
 
 def _summarize_git_error(raw: str, *, prefix: str) -> str:
@@ -71,6 +79,17 @@ def _summarize_git_error(raw: str, *, prefix: str) -> str:
     if len(summary) > _MAX_ERROR_CHARS:
         summary = summary[: _MAX_ERROR_CHARS - 1].rstrip() + "…"
     return f"{prefix}: {summary}"
+
+
+def _extract_git_error(
+    proc: subprocess.CompletedProcess[str] | None,
+    exc: str | None,
+    *,
+    prefix: str,
+) -> str:
+    """Build a summarized error message from a failed git subprocess or exception."""
+    raw_err = exc or ((proc.stderr or proc.stdout) if proc is not None else "")
+    return _summarize_git_error(raw_err, prefix=prefix)
 
 
 def _run_git(
@@ -99,14 +118,13 @@ def _run_git(
         return None, str(exc) or exc.__class__.__name__
 
 
-def get_git_sync_status(
+def _resolve_branch(
     repo_path: Path,
     *,
-    fetch: bool = True,
-    timeout: float = 10.0,
+    timeout: float,
     runner: GitRunner | None = None,
-) -> GitSyncStatus:
-    """Inspect the active branch and ahead/behind counts against its upstream."""
+) -> tuple[str | None, GitSyncStatus | None]:
+    """Resolve the current branch name, or return a terminal GitSyncStatus."""
     branch_proc, branch_err = _run_git(
         repo_path,
         ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -119,36 +137,68 @@ def get_git_sync_status(
             or ((branch_proc.stderr or branch_proc.stdout).strip() if branch_proc else "")
             or "Not a git repository"
         )
-        return GitSyncStatus(is_repo=False, branch="", error=err)
+        return None, GitSyncStatus(is_repo=False, branch="", error=err)
 
     branch = (branch_proc.stdout or "").strip()
     if not branch:
-        return GitSyncStatus(is_repo=False, branch="", error="Could not determine current branch")
-    if branch == "HEAD":
-        return GitSyncStatus(is_repo=True, branch="HEAD", has_upstream=False)
-
-    fetch_error: str | None = None
-    if fetch:
-        fetch_proc, fetch_exc = _run_git(
-            repo_path,
-            ["fetch", "--quiet"],
-            timeout=timeout,
-            runner=runner,
+        return None, GitSyncStatus(
+            is_repo=False, branch="", error="Could not determine current branch"
         )
-        if fetch_proc is None or fetch_proc.returncode != 0:
-            raw_fetch_err = fetch_exc or (
-                (fetch_proc.stderr or fetch_proc.stdout) if fetch_proc is not None else ""
-            )
-            fetch_error = _summarize_git_error(raw_fetch_err, prefix="Fetch failed")
+    if branch == "HEAD":
+        return None, GitSyncStatus(is_repo=True, branch="HEAD", has_upstream=False)
+    return branch, None
 
-    rev_proc, rev_err = _run_git(
+
+def _try_fetch(
+    repo_path: Path,
+    *,
+    timeout: float,
+    runner: GitRunner | None = None,
+) -> str | None:
+    """Run non-fatal `git fetch --quiet`, returning a summarized error on failure."""
+    fetch_proc, fetch_exc = _run_git(
+        repo_path,
+        ["fetch", "--quiet"],
+        timeout=timeout,
+        runner=runner,
+    )
+    if fetch_proc is None or fetch_proc.returncode != 0:
+        return _extract_git_error(fetch_proc, fetch_exc, prefix="Fetch failed")
+    return None
+
+
+def _parse_rev_list_counts(raw_counts: str) -> tuple[int, int] | str:
+    """Parse `git rev-list --left-right --count` output into `(ahead, behind)`."""
+    parts = raw_counts.split()
+    if len(parts) != 2:
+        return f"Unexpected rev-list output: {raw_counts!r}"
+    try:
+        return max(0, int(parts[0])), max(0, int(parts[1]))
+    except ValueError:
+        return f"Invalid rev-list counts: {raw_counts!r}"
+
+
+def get_git_sync_status(
+    repo_path: Path,
+    *,
+    fetch: bool = True,
+    timeout: float = 10.0,
+    runner: GitRunner | None = None,
+) -> GitSyncStatus:
+    """Inspect the active branch and ahead/behind counts against its upstream."""
+    branch, terminal_status = _resolve_branch(repo_path, timeout=timeout, runner=runner)
+    if terminal_status is not None or branch is None:
+        return terminal_status or GitSyncStatus(is_repo=False, branch="")
+
+    fetch_error = _try_fetch(repo_path, timeout=timeout, runner=runner) if fetch else None
+
+    rev_proc, _ = _run_git(
         repo_path,
         ["rev-list", "--left-right", "--count", "HEAD...@{u}"],
         timeout=timeout,
         runner=runner,
     )
     if rev_proc is None or rev_proc.returncode != 0:
-        _ = rev_err
         return GitSyncStatus(
             is_repo=True,
             branch=branch,
@@ -156,27 +206,16 @@ def get_git_sync_status(
             error=fetch_error,
         )
 
-    raw_counts = (rev_proc.stdout or "").strip()
-    parts = raw_counts.split()
-    if len(parts) != 2:
+    parsed = _parse_rev_list_counts((rev_proc.stdout or "").strip())
+    if isinstance(parsed, str):
         return GitSyncStatus(
             is_repo=True,
             branch=branch,
             has_upstream=False,
-            error=fetch_error or f"Unexpected rev-list output: {raw_counts!r}",
+            error=fetch_error or parsed,
         )
 
-    try:
-        ahead = max(0, int(parts[0]))
-        behind = max(0, int(parts[1]))
-    except ValueError:
-        return GitSyncStatus(
-            is_repo=True,
-            branch=branch,
-            has_upstream=False,
-            error=fetch_error or f"Invalid rev-list counts: {raw_counts!r}",
-        )
-
+    ahead, behind = parsed
     return GitSyncStatus(
         is_repo=True,
         branch=branch,
@@ -187,19 +226,8 @@ def get_git_sync_status(
     )
 
 
-def sync_git_branch(
-    repo_path: Path,
-    *,
-    timeout: float = 30.0,
-    runner: GitRunner | None = None,
-) -> GitSyncResult:
-    """Fetch, fast-forward pull when behind, push when ahead, and refresh status."""
-    status = get_git_sync_status(
-        repo_path,
-        fetch=True,
-        timeout=min(timeout, 15.0),
-        runner=runner,
-    )
+def _preflight_sync_guard(status: GitSyncStatus) -> GitSyncResult | None:
+    """Return an early GitSyncResult when no pull/push should be executed."""
     if not status.is_repo:
         return GitSyncResult(
             ok=False,
@@ -228,45 +256,108 @@ def sync_git_branch(
             message=f"{status.branch} is already up to date.",
             status=status,
         )
+    return None
+
+
+def _run_sync_step(
+    repo_path: Path,
+    args: list[str],
+    *,
+    action: GitSyncAction,
+    prefix: str,
+    timeout: float,
+    runner: GitRunner | None,
+    status: GitSyncStatus,
+) -> GitSyncResult | None:
+    """Run a pull or push step, returning a failure GitSyncResult on error."""
+    proc, exc = _run_git(repo_path, args, timeout=timeout, runner=runner)
+    if proc is None or proc.returncode != 0:
+        return GitSyncResult(
+            ok=False,
+            action=action,
+            message=_extract_git_error(proc, exc, prefix=prefix),
+            status=status,
+        )
+    return None
+
+
+def _sync_success_result(
+    status: GitSyncStatus,
+    refreshed: GitSyncStatus,
+    *,
+    did_pull: bool,
+    did_push: bool,
+) -> GitSyncResult:
+    """Build the success GitSyncResult describing what was pulled/pushed."""
+    if did_pull and did_push:
+        return GitSyncResult(
+            ok=True,
+            action="pull_and_push",
+            message=(
+                f"Pulled {status.behind} and pushed {status.ahead} commit(s) on {status.branch}."
+            ),
+            status=refreshed,
+        )
+    if did_pull:
+        return GitSyncResult(
+            ok=True,
+            action="pull",
+            message=f"Pulled {status.behind} commit(s) on {status.branch}.",
+            status=refreshed,
+        )
+    return GitSyncResult(
+        ok=True,
+        action="push",
+        message=f"Pushed {status.ahead} commit(s) on {status.branch}.",
+        status=refreshed,
+    )
+
+
+def sync_git_branch(
+    repo_path: Path,
+    *,
+    timeout: float = 30.0,
+    runner: GitRunner | None = None,
+) -> GitSyncResult:
+    """Fetch, fast-forward pull when behind, push when ahead, and refresh status."""
+    status = get_git_sync_status(
+        repo_path,
+        fetch=True,
+        timeout=min(timeout, 15.0),
+        runner=runner,
+    )
+    guard = _preflight_sync_guard(status)
+    if guard is not None:
+        return guard
 
     did_pull = status.behind > 0
     did_push = status.ahead > 0
 
     if did_pull:
-        pull_proc, pull_exc = _run_git(
+        pull_err = _run_sync_step(
             repo_path,
             ["pull", "--ff-only"],
+            action="pull",
+            prefix="Pull failed",
             timeout=timeout,
             runner=runner,
+            status=status,
         )
-        if pull_proc is None or pull_proc.returncode != 0:
-            raw_pull_err = pull_exc or (
-                (pull_proc.stderr or pull_proc.stdout) if pull_proc is not None else ""
-            )
-            return GitSyncResult(
-                ok=False,
-                action="pull",
-                message=_summarize_git_error(raw_pull_err, prefix="Pull failed"),
-                status=status,
-            )
+        if pull_err is not None:
+            return pull_err
 
     if did_push:
-        push_proc, push_exc = _run_git(
+        push_err = _run_sync_step(
             repo_path,
             ["push"],
+            action="push",
+            prefix="Push failed",
             timeout=timeout,
             runner=runner,
+            status=status,
         )
-        if push_proc is None or push_proc.returncode != 0:
-            raw_push_err = push_exc or (
-                (push_proc.stderr or push_proc.stdout) if push_proc is not None else ""
-            )
-            return GitSyncResult(
-                ok=False,
-                action="push",
-                message=_summarize_git_error(raw_push_err, prefix="Push failed"),
-                status=status,
-            )
+        if push_err is not None:
+            return push_err
 
     refreshed = get_git_sync_status(
         repo_path,
@@ -274,20 +365,4 @@ def sync_git_branch(
         timeout=min(timeout, 10.0),
         runner=runner,
     )
-
-    if did_pull and did_push:
-        action: GitSyncAction = "pull_and_push"
-        message = f"Pulled {status.behind} and pushed {status.ahead} commit(s) on {status.branch}."
-    elif did_pull:
-        action = "pull"
-        message = f"Pulled {status.behind} commit(s) on {status.branch}."
-    else:
-        action = "push"
-        message = f"Pushed {status.ahead} commit(s) on {status.branch}."
-
-    return GitSyncResult(
-        ok=True,
-        action=action,
-        message=message,
-        status=refreshed,
-    )
+    return _sync_success_result(status, refreshed, did_pull=did_pull, did_push=did_push)

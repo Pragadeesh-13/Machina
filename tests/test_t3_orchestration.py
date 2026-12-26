@@ -210,7 +210,15 @@ class ScriptedT3Runtime:
             assert task is not None and task.worktree_path
             attempt = self.exec_attempts.get(task_id, 0) + 1
             self.exec_attempts[task_id] = attempt
-            wt = Path(task.worktree_path)
+            wt_candidate = Path(repo_path) if repo_path else None
+            if (
+                wt_candidate is not None
+                and wt_candidate.exists()
+                and wt_candidate.resolve() != self.repo_path.resolve()
+            ):
+                wt = wt_candidate
+            else:
+                wt = Path(task.worktree_path)
             if self.on_exec is not None:
                 self.on_exec(task_id, wt, attempt)
             else:

@@ -16,7 +16,7 @@ from langgraph.types import Command
 
 from machina.config import holdouts_dir, load_config, run_dir
 from machina.db.store import MachinaStore
-from machina.gates.dag import DAGValidationError, validate_dag
+from machina.gates.dag import DAGValidationError, is_dag_complete, validate_dag
 from machina.gates.dod import evaluate_dod
 from machina.gates.dor import evaluate_dor
 from machina.graphs.run_graph import build_run_graph, run_thread_id
@@ -983,6 +983,7 @@ class MachinaEngine:
         task_id: str,
         *,
         run_integration_check: bool = True,
+        defer_finalize: bool = False,
     ) -> dict[str, Any]:
         """Merge a VERIFIED task into the integration branch, clean up worktree, and advance DAG."""
         async with self._merge_run_lock(run_id):
@@ -1085,13 +1086,15 @@ class MachinaEngine:
                 task_id=task_id,
             )
 
-            graph = self._run_graph()
-            config = {
-                "configurable": {
-                    "thread_id": run_thread_id(run_id, self._run_iteration(run))
+            refreshed_tasks_pre = await self.store.list_tasks(run_id)
+            if not (defer_finalize and is_dag_complete(refreshed_tasks_pre)):
+                graph = self._run_graph()
+                config = {
+                    "configurable": {
+                        "thread_id": run_thread_id(run_id, self._run_iteration(run))
+                    }
                 }
-            }
-            await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
+                await graph.ainvoke(Command(resume={"merged_task_id": task_id}), config=config)
 
             refreshed_run = await self.store.get_run(run_id)
             refreshed_tasks = await self.store.list_tasks(run_id)

@@ -52,3 +52,11 @@ Living log of key architectural, reliability, performance, and UX design finding
   - `build_code_review_prompt` explicitly documents the exact permissions of **Exec** (only `allowed_files`), **Tester** (only `holdouts_dir`), and **Planner** (read-only text clarifications during execution).
   - When a failure is beyond Exec, Tester, and Planner's permissions (e.g. a pre-existing broken test outside `allowed_files`), Code Review has elevated authority to step in, apply the minimal fix directly inside the task worktree, and return `verdict="fixed"`, which triggers immediate re-verification in `sprint_graph.py`.
 
+## 8. Post-Merge Pipeline Order (Visual Verification -> Beyonder Quality Review -> PR)
+- **Finding:** Running Beyonder's code quality / slop review per-task *before* Visual Verification + PR Video meant any visual bugfix Exec committed while recording the demo skipped Beyonder's review and full Docker DoD, and multi-task sprints risked polishing code before the full feature was visually verified.
+- **Invariant:** In `sprint_graph.py` `finalize_run_node`, after all tasks pass Docker DoD + holdouts and merge onto `integration_branch`:
+  1. **Visual Verification + PR Video** runs first (`record_run_demos` on `integration_branch`, allowing Exec to fix visual bugs directly).
+  2. **Beyonder 2-pass Code Quality / Slop Review + Docker DoD** runs next on the complete `integration_branch` diff (including any visual bugfixes), with Beyonder re-reviewing after Pass 1 (`LGTM` or Pass 2).
+  3. **Write Report & Open/Update PR** runs last, only after both Visual Verification and Beyonder's quality review pass.
+
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -18,7 +19,7 @@ from pydantic import BaseModel
 
 from machina.config import DemoConfig, MachinaConfig, demos_dir
 from machina.models import RunProfile, RunRecord
-from machina.sandbox.worktree import WorktreeManager, slugify_branch_name
+from machina.sandbox.worktree import WorktreeManager, is_transient_cache_path, slugify_branch_name
 
 
 class DemoArtifact(BaseModel):
@@ -61,6 +62,7 @@ def _find_tool(name: str) -> str | None:
     local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
     winget_globs = {
         "ffmpeg": ("Gyan.FFmpeg*", "ffmpeg.exe"),
+        "ffprobe": ("Gyan.FFmpeg*", "ffprobe.exe"),
     }
     if name in winget_globs:
         pattern, exe_name = winget_globs[name]
@@ -235,8 +237,14 @@ def _record_via_playwright(
 
 
 def _extract_story_checklist(plan_dir: Path) -> str:
-    """Read `stories.yaml` (or fall back to `tasks.yaml` / `intent.md` in Fast Mode) for a demo checklist."""
+    """Build a lossless demo verification checklist from `intent.md` + `stories.yaml` or `tasks.yaml`."""
     import yaml
+
+    intent_txt = ""
+    intent_file = plan_dir / "intent.md"
+    if intent_file.exists():
+        raw_intent = intent_file.read_text(encoding="utf-8", errors="replace").strip()
+        intent_txt = " ".join(raw_intent.split())
 
     lines: list[str] = []
     stories_file = plan_dir / "stories.yaml"
@@ -257,13 +265,19 @@ def _extract_story_checklist(plan_dir: Path) -> str:
                 lines.append(f"  {idx}. [{sid}] {title}")
                 acs = st.get("acceptance_criteria") or []
                 if isinstance(acs, list):
-                    for ac in acs[:3]:
+                    for ac in acs[:5]:
                         if isinstance(ac, dict):
                             ac_id = str(ac.get("id") or "").strip()
-                            then_txt = str(ac.get("then") or "").strip()
-                            if then_txt:
+                            when_txt = " ".join(str(ac.get("when") or "").split())
+                            then_txt = " ".join(str(ac.get("then") or "").split())
+                            if when_txt and then_txt:
                                 prefix = f"{ac_id}: " if ac_id else ""
-                                lines.append(f"     - {prefix}{then_txt[:140]}")
+                                lines.append(
+                                    f"     - {prefix}When {when_txt[:140]} -> Then {then_txt[:160]}"
+                                )
+                            elif then_txt:
+                                prefix = f"{ac_id}: " if ac_id else ""
+                                lines.append(f"     - {prefix}{then_txt[:180]}")
     if not lines:
         tasks_file = plan_dir / "tasks.yaml"
         if tasks_file.exists():
@@ -278,22 +292,23 @@ def _extract_story_checklist(plan_dir: Path) -> str:
                         continue
                     tid = str(tk.get("id") or f"T{idx}").strip()
                     title = str(tk.get("title") or "").strip()
+                    desc = " ".join(str(tk.get("description") or "").split())
                     if title:
                         lines.append(f"  {idx}. [{tid}] {title}")
-    if not lines:
-        intent_file = plan_dir / "intent.md"
-        if intent_file.exists():
-            intent_txt = intent_file.read_text(encoding="utf-8", errors="replace").strip()
-            if intent_txt:
-                lines.append(f"  1. {intent_txt[:220]}")
+                        if desc and desc.lower() != title.lower():
+                            lines.append(f"     - Detail: {desc[:220]}")
+    if not lines and intent_txt:
+        lines.append(f"  1. {intent_txt[:280]}")
     if not lines:
         return ""
-    return (
-        "MANDATORY FEATURE CHECKLIST — your video MUST visibly demonstrate EVERY item below "
+
+    header = (
+        "MANDATORY FEATURE CHECKLIST — your video MUST visibly demonstrate and assert EVERY item below "
         "(do NOT stop after showing just 1 feature):\n"
-        + "\n".join(lines)
-        + "\n\n"
     )
+    if intent_txt and not (len(lines) == 1 and lines[0].startswith("  1. " + intent_txt[:40])):
+        header += f"Original user request: {intent_txt[:320]}\n"
+    return header + "\n".join(lines) + "\n\n"
 
 
 def _build_pr_video_thread_prompt(
@@ -306,30 +321,90 @@ def _build_pr_video_thread_prompt(
     out_path: Path,
 ) -> str:
     plan_dir = repo_path / ".machina" / "runs" / run.id
+    policy = run.mode_policy
     branch_name = run.integration_branch if stage == "after" else run.base_commit
     can_fix = stage == "after"
     story_checklist = _extract_story_checklist(plan_dir)
-    fix_instructions = (
-        "4. **FIX ANY ISSUES YOU SEE & RE-RECORD:** If while running the feature OR while "
-        "visually inspecting the recorded video you spot ANY bug, crash, layout glitch, "
-        "missing icon/button, wrong behavior, missing story from the checklist, or broken recording:\n"
-        f'   - Immediately report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
-        'message="Visual issue found — fixing & re-recording…")`.\n'
-        f"   - Fix the root cause directly inside `{worktree_path}` (checked out on `{branch_name}`), "
-        "re-run the relevant unit tests to confirm green, commit your fix cleanly on that branch, "
-        "re-record the demo video, and visually re-inspect it until ZERO issues remain.\n"
-        if can_fix
-        else (
-            "4. Do NOT modify tracked source files for the baseline `before` recording — only "
-            "record the existing behavior cleanly and visually inspect the video.\n"
-        )
+    plan_docs = ", ".join(f"`{name}`" for name in policy.plan_doc_files)
+    diff_hint = (
+        f" and run `git diff --stat {run.base_commit}..HEAD` inside `{worktree_path}`"
+        if can_fix and run.base_commit
+        else ""
     )
+
+    if can_fix:
+        stage_intro = (
+            f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
+            f"merged all tasks. Before Machina prepares the PR, YOU must run a **live visual "
+            f"verification & demo recording** for the `{stage}` stage ({heading}) in this thread."
+        )
+        storyboard_rules = (
+            "   - **STRICT PER-STORY STORYBOARD & HARD PLAYWRIGHT ASSERTIONS:** For EVERY item in "
+            "the checklist above, you must actually launch and USE the implemented feature "
+            "end-to-end and demonstrate all 3 beats in sequence:\n"
+            "     (a) **Before state (~1s):** Show the starting UI/data clearly before acting.\n"
+            "     (b) **Real user interaction:** Hover, click the exact target control, type, or "
+            "switch views at readable human pace (never instant invisible teleports).\n"
+            "     (c) **Visible outcome (~2s hold) + MANDATORY ASSERTION:** Your Playwright script "
+            "MUST programmatically `assert` the **exact intended state transition** — both the "
+            "visible UI change (e.g., item count decremented, deleted row vanished, toast/banner "
+            "appeared, new state rendered) AND underlying persisted state where applicable "
+            "(DB/file/API). If an assertion fails, **NEVER weaken/remove the assertion and NEVER "
+            "fake the UI** — treat it as a REAL BUG in the feature code and fix it in Phase 4.\n"
+            "     NEVER stop after demonstrating only 1 feature or record a passive/static screen. "
+            "Do NOT record a generic Machina tour or fake demo unrelated to the feature.\n"
+        )
+        visual_outcome_gate = (
+            "   - **Gate 2 — Exact intended outcome (NO rubber-stamping):** Every checklist item "
+            "visibly transitioned from before-state to its **exact** intended after-state. "
+            "Do NOT pass the review just because 'something changed on screen' — e.g., if "
+            "clicking a `🗑`/delete button opened the item instead of deleting it, removing the "
+            "row, and decrementing the count, **that is a REAL BUG** that MUST be fixed in Phase 4!\n"
+        )
+        fix_phase = (
+            "4. **PHASE 4 — ROOT-CAUSE FIX, CLEAN COMMIT & RE-RECORD:** If ANY Playwright "
+            "assertion fails OR ANY inspected frame shows a bug, hitbox miss, crash, layout "
+            "glitch, clipping, missing icon/button, wrong behavior, missing checklist item, or "
+            "broken recording:\n"
+            f'   - Immediately report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
+            'message="Visual issue found — fixing & re-recording…")`.\n'
+            f"   - Fix the root cause directly inside `{worktree_path}` (checked out on "
+            f"`{branch_name}`), add or update a unit regression test for any real bug you caught, "
+            "run the relevant unit tests to confirm green, and **commit ONLY intentional "
+            "source/test files** on that branch.\n"
+            "   - Re-run your Playwright verification script, re-encode the MP4, and re-open and "
+            "inspect the new PNG frames until **ZERO issues remain**.\n"
+            f"   - **CLEAN WORKTREE CHECK:** Before replying, run `git status --short` inside "
+            f"`{worktree_path}` and confirm it is **100% empty** (no uncommitted bugfixes that "
+            "worktree teardown would discard, and no stray `.py`/`.png`/`.webm` temp files).\n"
+        )
+    else:
+        stage_intro = (
+            f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — needs "
+            f"a **baseline `{stage}` recording** ({heading}) on `{branch_name}` BEFORE the fix "
+            "so reviewers can clearly compare before vs after in the PR."
+        )
+        storyboard_rules = (
+            "   - **BASELINE REPRODUCTION STORYBOARD:** You must actually launch and USE the "
+            f"baseline code on `{branch_name}` to clearly reproduce the original bug or baseline "
+            "behavior in 3 beats: (a) initial state (~1s), (b) triggering user interaction, "
+            "(c) visible bug / baseline behavior held for ~2s so a human reviewer sees the issue "
+            "clearly. Do NOT record a passive static screen or a generic Machina tour.\n"
+        )
+        visual_outcome_gate = (
+            "   - **Gate 2 — Baseline clearly reproduced:** The frames clearly show the baseline "
+            f"bug/behavior on `{branch_name}` before the fix, with readable UI state.\n"
+        )
+        fix_phase = (
+            "4. **PHASE 4 — BASELINE INTEGRITY:** Do NOT modify any tracked source files for the "
+            "`before` recording — only re-record if the capture itself is broken/blank/static, "
+            f"and verify `git status --short` inside `{worktree_path}` is **100% clean** before replying.\n"
+        )
+
     return (
         "Continue in this same execution thread — do NOT spawn a separate/dedicated "
         "video-recording subagent.\n\n"
-        f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
-        f"merged all tasks. Before Machina prepares the PR, YOU must run a **live visual "
-        f"verification & demo recording** for the `{stage}` stage ({heading}) in this thread.\n\n"
+        f"{stage_intro}\n\n"
         "Stream clear live progress updates to the Machina TUI at every step via "
         f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
         f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable):\n'
@@ -339,52 +414,332 @@ def _build_pr_video_thread_prompt(
         '- (if an issue is found) `"Visual issue found — fixing & re-recording…"`\n'
         '- ONLY after visual inspection passes with zero issues: `"✓ Visual verification & PR video ready"`\n\n'
         f"The code is checked out in `{worktree_path}` at `{branch_name}`. "
-        f"Read the run plan in `{plan_dir}` (`contract.md`, `stories.yaml`, and "
-        f"`tasks.yaml`) to verify the exact behavior added or fixed. "
-        f"Make sure the app/CLI you launch actually runs the code from `{worktree_path}` "
-        f"(not `{repo_path}` — set cwd/PYTHONPATH as needed).\n\n"
+        f"Read the run context in `{plan_dir}` ({plan_docs}){diff_hint} so you verify the exact "
+        f"user-facing behavior. Ensure the app/CLI you launch runs the code from `{worktree_path}` "
+        f"(NOT `{repo_path}` — set `cwd`/`PYTHONPATH` explicitly).\n\n"
         f"{story_checklist}"
-        "Follow these mandatory rules:\n"
-        "1. **RECORD WITH PLAYWRIGHT AT 1280×720 & COVER EVERY FEATURE:** You must actually "
-        "launch and USE the implemented feature end-to-end — covering **every implemented "
-        "story/feature** in sequence — using **Playwright** (`viewport={'width': 1280, 'height': 720}`):\n"
-        "   - For web apps: start the real server and drive it interactively with Playwright "
-        "(`record_video_dir`, real clicks/typing/navigation).\n"
-        "   - For TUI / Textual apps: start the real app with `textual_serve.server.Server` "
-        "(serving the worktree's app on a local port) and drive it interactively with **Playwright** "
-        "(`1280×720`) so real mouse clicks, hovers, typing, scrolling, and toasts are captured crisply. "
-        "Do NOT use VHS or blind keystroke tapes.\n"
-        "   - **STRICT PER-STORY STORYBOARD:** For EVERY story/feature in the checklist above, "
-        "clearly demonstrate:\n"
-        "     (a) Initial / before state (~1s),\n"
-        "     (b) Real user interaction (typing, clicking buttons, hovering, switching tabs),\n"
-        "     (c) Visible result (toast, updated panel, state transition) held for ~2s so a human "
-        "reviewer can clearly read it.\n"
-        "     NEVER stop after demonstrating only 1 feature or record a passive static screen.\n"
-        "   - **ZERO STARTUP DEAD AIR:** Wait until the UI is fully mounted and rendered before "
-        "starting capture (or trim leading startup/loading frames with `ffmpeg`) so frame 0 opens "
-        "immediately on the live UI.\n"
-        "   - **NEVER record raw Python `repr()`, Rich `Segment(...)` / `RichVisual(...)` "
-        "dumps, pytest stdout logs, tracebacks, or static/blank screens.** Do NOT record a "
-        "generic Machina tour or a fake demo unrelated to the feature.\n"
-        f"2. **WRITE CLEAN MP4:** Convert Playwright's WebM to H.264/yuv420p MP4 (1280×720, "
-        f"10–40s depending on story count, no initial blank, black, or loading lead-in frames) at exactly: "
-        f"`{out_path}`.\n"
-        "3. **MANDATORY VISUAL SELF-REVIEW:** After writing the MP4, extract key frames "
-        "spanning **each demonstrated story** (e.g. via `ffmpeg` PNG snapshots at ~15%, 40%, "
-        "65%, 90%) or read the MP4 directly and **inspect what the video actually shows** to confirm:\n"
-        "   - Frame 0 opens immediately on the live rendered UI (zero loading/shell dead air, "
-        "zero raw `Segment(...)`, `repr()`, blank frames, or crashes).\n"
-        "   - **EVERY story in the checklist** visibly shows a real interaction AND its exact "
-        "intended outcome (do NOT rubber-stamp just because 'something changed on screen' — "
-        "e.g. if clicking a delete/trash button opened the item instead of deleting it and "
-        "decrementing the count, **that is a REAL BUG**: fix the root cause in code, commit, "
-        "and re-record until the intended outcome visibly succeeds in the frames!).\n"
-        f"{fix_instructions}"
+        "Follow these mandatory phases — Machina also runs automated post-recording video & "
+        "worktree checks and will reject blank, frozen/static, low-res, too-short, or dirty-worktree runs:\n\n"
+        "1. **PHASE 1 — ASSERTION-BACKED PLAYWRIGHT CAPTURE (1280×720):**\n"
+        "   - Always use **Playwright** (`viewport={'width': 1280, 'height': 720}`, "
+        "`record_video_dir=<external_temp_dir>`). **Do NOT use VHS** or blind keystroke tapes.\n"
+        "   - **Web apps:** Start the real server from `{worktree_path}` and drive it with "
+        "semantic Playwright locators (`get_by_role`, `get_by_text`, `get_by_test_id`).\n"
+        "   - **TUI / Textual apps:** Serve the worktree's real app on a free local port via "
+        "`textual_serve.server.Server`, open it in Playwright (`1280×720`), wait until the live "
+        "TUI is fully painted (never blank/connecting), and drive it with real mouse clicks, "
+        "hovers, typing, and scrolling. **NO blind guessed pixel clicks:** derive exact target "
+        "coordinates from the real rendered terminal grid/DOM bounding box (or verify the "
+        "rendered glyph/cell position first) and assert the real post-click terminal/UI state.\n"
+        "   - **Pure CLI / library (no UI):** Execute the real worktree CLI/API end-to-end and "
+        "render the real interactive command + stdout/exit-code walkthrough cleanly in a crisp "
+        "styled `1280×720` Playwright browser terminal viewport.\n"
+        f"{storyboard_rules}"
+        "   - **ZERO STARTUP DEAD AIR:** Wait until the live UI is fully mounted and rendered "
+        "before starting capture (or trim leading black/blank/loading frames with `ffmpeg`) so "
+        "frame 0 opens immediately on the live UI.\n"
+        "   - **FORBIDDEN CONTENT:** NEVER record raw Python `repr()`, Rich `Segment(...)` / "
+        "`RichVisual(...)` dumps, pytest stdout logs, tracebacks, or static/blank screens.\n\n"
+        "2. **PHASE 2 — CLEAN MP4 & EXTERNAL TEMP-DIR HYGIENE:**\n"
+        "   - Put ALL temporary Playwright scripts, raw `.webm` videos, and extracted `.png` "
+        "frames in an external OS temp directory (e.g. `tempfile.mkdtemp(prefix='machina-demo-')`), "
+        f"**NEVER inside `{worktree_path}`**.\n"
+        "   - Always stop any local server (`textual_serve` / dev server) cleanly in a `finally:` block.\n"
+        "   - Convert WebM to H.264 `yuv420p` `+faststart` MP4 (`1280×720`, >= 3s and <= 45s "
+        f"depending on checklist count, no initial blank, black, or loading lead-in frames) at "
+        f"exactly: `{out_path}`.\n\n"
+        "3. **PHASE 3 — MANDATORY VISUAL FRAME AUDIT (ACTUALLY VIEW THE PIXELS):**\n"
+        "   - Extract PNG frames into your external temp directory covering `t ≈ 0.2s` (frame 0 "
+        "check) PLUS **before, interaction/hover, and after frames for EVERY checklist item**.\n"
+        "   - **ACTUALLY OPEN AND VIEW EVERY EXTRACTED PNG FRAME** with your image/file reader "
+        "tool (or inspect the MP4 directly if your tool supports video). Never claim a video "
+        "passed without looking at the frames.\n"
+        "   - Verify ALL 4 gates:\n"
+        "     - **Gate 1 — Clean playback:** Frame 0 opens immediately on live rendered UI; zero "
+        "startup dead air, zero `Segment(...)`/`repr()` dumps, zero crashes, zero frozen/static "
+        "video (visible motion/state transitions occur).\n"
+        f"{visual_outcome_gate}"
+        "     - **Gate 3 — Visual & UX polish:** No clipped/overlapping text, misaligned icons or "
+        "padding, off-by-one click hitboxes, unreadable contrast, or broken/vanishing toasts.\n"
+        "     - **Gate 4 — Full coverage:** Every checklist item is visibly demonstrated — none skipped.\n\n"
+        f"{fix_phase}\n"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
         "single PR immediately after your visual verification finishes with zero issues.\n\n"
-        "Reply with the output path, a per-story checklist of what you visually verified in "
-        "the frames, and whether any visual issue was fixed."
+        "Reply using this exact structure:\n"
+        "- **Video:** `<path>` (`<WxH>`, `<duration>s`)\n"
+        "- **Visual Frame Audit (per checklist item):** Quote exact visible UI text/counts from "
+        "your inspected before -> interaction -> after frames (vague 'looks good' is unacceptable).\n"
+        "- **Fixes Applied:** None, OR root cause + commit SHA + unit tests run.\n"
+        "- **Worktree Clean:** Confirmed `git status --short` is empty."
+    )
+
+
+def _probe_video_metadata(video_path: Path, ffprobe: str) -> dict[str, Any] | None:
+    """Return video stream width/height/duration via `ffprobe`, or `None` if `ffprobe` is unusable."""
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(video_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return {"valid": False, "error": (proc.stderr or proc.stdout or "").strip()[:200]}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return {"valid": False, "error": "ffprobe returned non-JSON output"}
+    streams = data.get("streams") or []
+    v_stream = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+        None,
+    )
+    if v_stream is None:
+        return {"valid": False, "error": "no video stream found"}
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    raw_dur = v_stream.get("duration") or fmt.get("duration") or 0
+    try:
+        duration = float(raw_dur)
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        width = int(v_stream.get("width") or 0)
+        height = int(v_stream.get("height") or 0)
+    except (TypeError, ValueError):
+        width = height = 0
+    return {
+        "valid": True,
+        "width": width,
+        "height": height,
+        "duration": duration,
+    }
+
+
+def _frames_differ(frame_a: bytes, frame_b: bytes, width: int, height: int) -> bool:
+    """Return True when two low-res RGB frames show meaningful visible UI change."""
+    total = width * height
+    if total <= 0 or len(frame_a) < total * 3 or len(frame_b) < total * 3:
+        return False
+    changed = 0
+    for idx in range(0, total * 3, 3):
+        diff = (
+            abs(frame_a[idx] - frame_b[idx])
+            + abs(frame_a[idx + 1] - frame_b[idx + 1])
+            + abs(frame_a[idx + 2] - frame_b[idx + 2])
+        )
+        if diff > 40:
+            changed += 1
+    return changed >= max(10, int(total * 0.003))
+
+
+def _check_video_motion(video_path: Path, ffmpeg: str) -> tuple[bool, bool] | None:
+    """Sample frames across `video_path` and return `(has_content, has_motion)` or `None`."""
+    width, height = 96, 54
+    frame_bytes = width * height * 3
+    try:
+        proc = subprocess.Popen(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-i",
+                str(video_path),
+                "-vf",
+                f"fps=2,scale={width}:{height}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    has_content = False
+    has_motion = False
+    first_frame: bytes | None = None
+    prev_frame: bytes | None = None
+    frame_count = 0
+    try:
+        assert proc.stdout is not None
+        while frame_count < 120:
+            frame = proc.stdout.read(frame_bytes)
+            if len(frame) < frame_bytes:
+                break
+            frame_count += 1
+            if not has_content and _frame_has_content(frame, width, height):
+                has_content = True
+            if first_frame is None:
+                first_frame = frame
+            elif not has_motion and (
+                _frames_differ(prev_frame or first_frame, frame, width, height)
+                or _frames_differ(first_frame, frame, width, height)
+            ):
+                has_motion = True
+            prev_frame = frame
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        with suppress(Exception):
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+    if frame_count == 0:
+        return None
+    return has_content, has_motion
+
+
+def _validate_demo_video(video_path: Path) -> list[str]:
+    """Run deterministic programmatic quality gates on a recorded PR demo video.
+
+    Returns a list of failure descriptions (empty list means all checks passed).
+    """
+    if not video_path.exists():
+        return [f"Video file does not exist: {video_path.name}"]
+    try:
+        size = video_path.stat().st_size
+    except OSError as exc:
+        return [f"Could not stat video file: {exc}"]
+    if size <= 0:
+        return [f"Video file {video_path.name} is empty (0 bytes)."]
+    if not _looks_like_video_file(video_path):
+        return [
+            (
+                f"Output file {video_path.name} is not a valid MP4/WebM video container "
+                "(missing container header)."
+            )
+        ]
+
+    errors: list[str] = []
+    ffprobe = _find_tool("ffprobe")
+    if ffprobe:
+        meta = _probe_video_metadata(video_path, ffprobe)
+        if meta is not None:
+            if not meta.get("valid"):
+                detail = str(meta.get("error") or "unreadable stream")
+                errors.append(f"Invalid or corrupt video file ({detail}).")
+                return errors
+            width = int(meta.get("width") or 0)
+            height = int(meta.get("height") or 0)
+            duration = float(meta.get("duration") or 0.0)
+            if width < 640 or height < 360:
+                errors.append(
+                    f"Video resolution {width}x{height} is below minimum 640x360 (expected 1280x720)."
+                )
+            if duration < 1.5:
+                errors.append(
+                    f"Video duration {duration:.2f}s is too short (< 1.5s) to clearly show before, interaction, and outcome."
+                )
+
+    ffmpeg = _find_tool("ffmpeg")
+    if ffmpeg and _looks_like_video_file(video_path):
+        motion = _check_video_motion(video_path, ffmpeg)
+        if motion is not None:
+            has_content, has_motion = motion
+            if not has_content:
+                errors.append("Video contains only blank/uniform frames (no visible UI content).")
+            elif not has_motion:
+                errors.append(
+                    "Video is completely static/frozen (no visible interaction or UI change detected across frames)."
+                )
+    return errors
+
+
+def _check_worktree_hygiene(worktree_path: Path, stage: str) -> list[str]:
+    """Ensure Exec left no uncommitted fixes or stray temp files in the demo worktree."""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=worktree_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    tracked_dirty: list[str] = []
+    untracked: list[str] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        if len(raw_line) < 4:
+            continue
+        code = raw_line[:2]
+        rel = raw_line[3:].strip()
+        if is_transient_cache_path(rel):
+            continue
+        if code == "??":
+            untracked.append(rel)
+        else:
+            tracked_dirty.append(rel)
+    errors: list[str] = []
+    if tracked_dirty:
+        sample = ", ".join(tracked_dirty[:5])
+        if stage == "after":
+            errors.append(
+                f"Worktree has uncommitted tracked edits ({sample}) — commit your fix on the "
+                "integration branch or revert them before finishing so teardown does not discard them."
+            )
+        else:
+            errors.append(
+                f"Baseline 'before' worktree has modified tracked files ({sample}) — revert them "
+                "so the baseline stays clean."
+            )
+    if untracked:
+        sample = ", ".join(untracked[:5])
+        errors.append(
+            f"Worktree has leftover untracked temp files ({sample}) — move demo scripts/PNGs/WebMs "
+            "to an external OS temp directory and clean the worktree."
+        )
+    return errors
+
+
+def _build_pr_video_retry_prompt(
+    *,
+    run: RunRecord,
+    stage: str,
+    worktree_path: Path,
+    out_path: Path,
+    video_errors: list[str],
+    hygiene_errors: list[str],
+) -> str:
+    issues = [f"- {msg}" for msg in [*video_errors, *hygiene_errors]]
+    return (
+        f"Machina's automated PR video quality gate rejected your `{stage}` recording for "
+        f"`{run.id}` with the following concrete failures:\n"
+        + "\n".join(issues)
+        + "\n\nFix EVERY failure above right now:\n"
+        f"1. Re-record with Playwright at `1280×720` showing real interactive before -> action -> "
+        f"after transitions (with Playwright assertions) and overwrite `{out_path}` with a valid "
+        "H.264 `yuv420p` MP4 (>= 3s, visible UI motion, zero blank/frozen frames).\n"
+        "2. Extract PNG frames into an external OS temp directory (NOT inside the worktree) and "
+        "actually open and inspect them to confirm the exact intended outcome.\n"
+        f"3. Ensure `git status --short` inside `{worktree_path}` is 100% clean (commit any "
+        "intentional bugfix on the branch and remove any untracked temp scripts/PNGs/WebMs).\n"
+        f'4. Report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
+        'message="✓ Visual verification & PR video ready")` once fixed.'
     )
 
 
@@ -393,6 +748,12 @@ def _default_t3_dispatch(**kwargs: Any) -> Any:
     from machina.workers.planner import dispatch_t3_prompt
 
     return dispatch_t3_prompt(**kwargs)
+
+
+def _default_t3_snapshot(thread_id: str) -> Any:
+    from machina.t3_runtime import show_t3_thread_snapshot
+
+    return show_t3_thread_snapshot(thread_id)
 
 
 def _record_via_exec_thread(
@@ -408,6 +769,7 @@ def _record_via_exec_thread(
     model: str,
     exec_thread_id: str,
     dispatch_fn: Any = None,
+    snapshot_fn: Any = None,
 ) -> tuple[Path | None, str]:
     """Ask the existing executor thread to actually use the feature and record the PR video."""
     if dispatch_fn is None and _find_tool("ffmpeg") is None:
@@ -423,77 +785,143 @@ def _record_via_exec_thread(
         out_path=out_path,
     )
     dispatcher = dispatch_fn or _default_t3_dispatch
+    snap_reader = snapshot_fn or (_default_t3_snapshot if dispatch_fn is None else None)
     title = f"[pr-video:{stage}] {(run.title or run.id)[:36]}"
-    try:
-        result = dispatcher(
-            repo_path=worktree_path,
-            title=title,
-            prompt_text=prompt,
-            existing_thread_id=exec_thread_id,
-            provider=provider,
-            model=model,
-            timeout=30,
-            which_fn=shutil.which,
-            run_fn=subprocess.run,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return None, f"PR video request to exec thread failed: {exc}"
 
-    thread_id = str(getattr(result, "thread_id", "") or exec_thread_id)
+    def _read_prev_run_id(tid: str) -> str:
+        if snap_reader is None or not tid:
+            return ""
+        with suppress(Exception):
+            snap = snap_reader(tid)
+            if snap is not None and getattr(snap, "latest_run_id", None):
+                return str(snap.latest_run_id)
+        return ""
+
     effective_timeout = max(1, int(demo_cfg.timeout_seconds))
     deadline = time.monotonic() + effective_timeout
-    last_thread_check = 0.0
-    last_seen_size = -1
-    stable_ticks = 0
-    saw_live_thread = False
-    while time.monotonic() < deadline:
-        now = time.monotonic()
-        if dispatch_fn is None and thread_id and (now - last_thread_check) >= 3.0:
-            last_thread_check = now
-            snap = None
-            with suppress(Exception):
-                from machina.t3_runtime import show_t3_thread_snapshot
+    current_prompt = prompt
+    target_thread_id = exec_thread_id
+    max_attempts = 2
 
-                snap = show_t3_thread_snapshot(thread_id)
-            if snap is not None:
-                saw_live_thread = True
-                if snap.is_terminal:
-                    if out_path.exists() and out_path.stat().st_size > 0:
-                        return out_path, ""
-                    return (
-                        None,
-                        f"Exec agent (thread {thread_id}) finished without producing {out_path.name}.",
+    for attempt in range(max_attempts):
+        previous_run_id = _read_prev_run_id(target_thread_id)
+        try:
+            result = dispatcher(
+                repo_path=worktree_path,
+                title=title if attempt == 0 else f"{title} (retry)",
+                prompt_text=current_prompt,
+                existing_thread_id=target_thread_id,
+                provider=provider,
+                model=model,
+                timeout=30,
+                which_fn=shutil.which,
+                run_fn=subprocess.run,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, f"PR video request to exec thread failed: {exc}"
+
+        thread_id = str(getattr(result, "thread_id", "") or target_thread_id)
+        target_thread_id = thread_id
+        if attempt > 0:
+            # On retry, give T3 a brief beat to pick up the new prompt before polling.
+            time.sleep(0.2 if snapshot_fn is not None else 1.0)
+
+        last_thread_check = 0.0
+        last_seen_size = -1
+        stable_ticks = 0
+        saw_live_thread = False
+        poll_interval = 0.05 if snapshot_fn is not None else 3.0
+        sleep_step = 0.02 if snapshot_fn is not None else 0.5
+        turn_finished = False
+
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if snap_reader is not None and thread_id and (now - last_thread_check) >= poll_interval:
+                last_thread_check = now
+                snap = None
+                with suppress(Exception):
+                    snap = snap_reader(thread_id)
+                if snap is not None:
+                    saw_live_thread = True
+                    stale_reused = bool(
+                        previous_run_id
+                        and not getattr(snap, "is_active", False)
+                        and getattr(snap, "latest_run_id", None) == previous_run_id
                     )
-        if out_path.exists():
-            try:
-                cur_size = out_path.stat().st_size
-            except OSError:
-                cur_size = 0
-            if cur_size > 0:
-                if dispatch_fn is not None:
-                    return out_path, ""
-                # Only fall back to file-size stability when no live T3 thread snapshot
-                # is available (e.g. mocked unit tests); for real T3 threads, wait for
-                # `snap.is_terminal` so Exec finishes visual inspection & any self-fix.
-                if not saw_live_thread:
-                    if cur_size == last_seen_size:
-                        stable_ticks += 1
-                    else:
-                        last_seen_size = cur_size
-                        stable_ticks = 0
-                    if stable_ticks >= 4:
-                        return out_path, ""
-        time.sleep(0.5)
-    if out_path.exists() and out_path.stat().st_size > 0:
-        return out_path, ""
-    detail = f" (thread {thread_id})" if thread_id else ""
-    return (
-        None,
-        (
-            f"Exec agent{detail} did not produce the PR video {out_path.name} within "
-            f"{effective_timeout}s."
-        ),
-    )
+                    if getattr(snap, "is_terminal", False) and not stale_reused:
+                        turn_finished = True
+                        break
+            if out_path.exists():
+                try:
+                    cur_size = out_path.stat().st_size
+                except OSError:
+                    cur_size = 0
+                if cur_size > 0:
+                    if dispatch_fn is not None and snapshot_fn is None:
+                        turn_finished = True
+                        break
+                    # Only fall back to file-size stability when no live T3 thread snapshot
+                    # is available (e.g. mocked unit tests); for real T3 threads, wait for
+                    # `snap.is_terminal` so Exec finishes visual inspection & any self-fix.
+                    if not saw_live_thread:
+                        if cur_size == last_seen_size:
+                            stable_ticks += 1
+                        else:
+                            last_seen_size = cur_size
+                            stable_ticks = 0
+                        if stable_ticks >= 4:
+                            turn_finished = True
+                            break
+            time.sleep(sleep_step)
+
+        if not out_path.exists() or out_path.stat().st_size <= 0:
+            if turn_finished:
+                return (
+                    None,
+                    f"Exec agent (thread {thread_id}) finished without producing {out_path.name}.",
+                )
+            detail = f" (thread {thread_id})" if thread_id else ""
+            return (
+                None,
+                (
+                    f"Exec agent{detail} did not produce the PR video {out_path.name} within "
+                    f"{effective_timeout}s."
+                ),
+            )
+
+        # Trim leading blank intro before running deterministic quality gates.
+        if _looks_like_video_file(out_path):
+            _trim_leading_blank(out_path)
+
+        # Validate recorded video quality and worktree hygiene.
+        run_video_gate = saw_live_thread or snapshot_fn is not None or _looks_like_video_file(out_path)
+        video_errors = _validate_demo_video(out_path) if run_video_gate else []
+        hygiene_errors = _check_worktree_hygiene(worktree_path, stage)
+        if not video_errors and not hygiene_errors:
+            return out_path, ""
+
+        can_retry = (
+            attempt + 1 < max_attempts
+            and time.monotonic() + 2.0 < deadline
+            and (saw_live_thread or snapshot_fn is not None)
+        )
+        if can_retry:
+            current_prompt = _build_pr_video_retry_prompt(
+                run=run,
+                stage=stage,
+                worktree_path=worktree_path,
+                out_path=out_path,
+                video_errors=video_errors,
+                hygiene_errors=hygiene_errors,
+            )
+            continue
+
+        all_errors = [*video_errors, *hygiene_errors]
+        if video_errors:
+            return None, f"PR video failed quality checks: {'; '.join(all_errors)}"
+        return out_path, f"Worktree hygiene warning: {'; '.join(hygiene_errors)}"
+
+    return None, f"PR video recording exhausted retries for {out_path.name}."
 
 
 def _looks_like_video_file(video_path: Path) -> bool:

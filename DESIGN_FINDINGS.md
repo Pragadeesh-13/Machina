@@ -81,7 +81,15 @@ Living log of key architectural, reliability, performance, and UX design finding
 
 ## 13. Centralize Mode Behavior in `RunModePolicy` (No Scattered `if is_fast` Checks)
 - **Finding:** Scattering ad-hoc `if mode == "fast"` checks across `engine.py`, `sprint_graph.py`, and `tui.py` caused drift (stale `_ensure_not_fast_mode` guards, `Plan Orchestrator` turns leaking into Fast Mode, Agile tabs remaining visible).
-- **Invariant:** `RunModePolicy` (`NORMAL_MODE_POLICY` / `FAST_MODE_POLICY`) + `get_run_mode_policy(run, fast_mode=...)` in `src/machina/models.py` is the single parent source of truth for `lead_agent`, `require_approval`, `show_agile_tabs`, `emit_plan_ready_msg`, `allow_live_plan_steer`, `max_slop_passes`, and `task_assign_verb`.
+- **Invariant:** `RunModePolicy` (`NORMAL_MODE_POLICY` / `FAST_MODE_POLICY`) + `get_run_mode_policy(run, fast_mode=...)` in `src/machina/models.py` is the single parent source of truth for `lead_agent`, `require_approval`, `show_agile_tabs`, `emit_plan_ready_msg`, `allow_live_plan_steer`, `max_slop_passes`, `task_assign_verb`, and `plan_doc_files`.
+
+## 14. Assertion-Backed PR Video Verification + Programmatic Video & Worktree Quality Gates
+- **Finding:** Exec's PR video prompt previously allowed blind coordinate clicks without programmatic assertions, rubber-stamped visual review whenever "something changed on screen" (missing an off-by-one hitbox bug where clicking `🗑` opened the run instead of deleting it), contradicted read-only baseline rules on `stage="before"`, referenced nonexistent `stories.yaml`/`contract.md` in Fast Mode, lacked `previous_run_id` tracking on reused Exec threads, and accepted any non-empty file without checking container validity, resolution, duration, motion, or dirty worktrees (where uncommitted bugfixes were silently discarded on `remove_worktree`).
+- **Invariant:**
+  - `_extract_story_checklist` preserves original `intent.md`, full `When -> Then` ACs (Normal Mode), and task descriptions (Fast Mode).
+  - `_build_pr_video_thread_prompt` is mode-aware (`run.mode_policy.plan_doc_files`) and stage-aware (`before` baseline vs `after` verification), mandating Playwright `assert` checks on before->after UI + persisted state, external OS temp dirs for scripts/PNGs/WebMs, opening and inspecting every extracted PNG frame, and a clean `git status --short` before exit.
+  - `_record_via_exec_thread` tracks `previous_run_id` to prevent stale-terminal races, runs deterministic `_validate_demo_video` (container header, `ffprobe` resolution >= `640x360`, duration >= `1.5s`, non-blank + real inter-frame motion) and `_check_worktree_hygiene` (uncommitted edits + untracked temp files, ignoring `is_transient_cache_path`), and triggers 1 automatic targeted retry when any gate fails.
+
 
 
 

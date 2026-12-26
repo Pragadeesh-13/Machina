@@ -232,6 +232,7 @@ class RunModePolicy:
     allow_live_plan_steer: bool
     max_slop_passes: int
     task_assign_verb: str
+    plan_doc_files: tuple[str, ...]
 
 
 NORMAL_MODE_POLICY = RunModePolicy(
@@ -245,6 +246,7 @@ NORMAL_MODE_POLICY = RunModePolicy(
     allow_live_plan_steer=True,
     max_slop_passes=2,
     task_assign_verb="Drafted task",
+    plan_doc_files=("contract.md", "stories.yaml", "tasks.yaml"),
 )
 
 FAST_MODE_POLICY = RunModePolicy(
@@ -258,6 +260,7 @@ FAST_MODE_POLICY = RunModePolicy(
     allow_live_plan_steer=False,
     max_slop_passes=1,
     task_assign_verb="Assigned",
+    plan_doc_files=("intent.md", "tasks.yaml"),
 )
 
 

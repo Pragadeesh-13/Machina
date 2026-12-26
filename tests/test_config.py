@@ -142,11 +142,13 @@ def test_run_mode_policy_single_source_of_truth(tmp_path: Path) -> None:
     assert NORMAL_MODE_POLICY.require_approval is True
     assert NORMAL_MODE_POLICY.show_agile_tabs is True
     assert NORMAL_MODE_POLICY.max_slop_passes == 2
+    assert NORMAL_MODE_POLICY.plan_doc_files == ("contract.md", "stories.yaml", "tasks.yaml")
 
     assert FAST_MODE_POLICY.lead_agent == "beyonder"
     assert FAST_MODE_POLICY.require_approval is False
     assert FAST_MODE_POLICY.show_agile_tabs is False
     assert FAST_MODE_POLICY.emit_plan_ready_msg is False
     assert FAST_MODE_POLICY.max_slop_passes == 1
+    assert FAST_MODE_POLICY.plan_doc_files == ("intent.md", "tasks.yaml")
 
 

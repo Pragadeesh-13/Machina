@@ -311,4 +311,249 @@ def test_pr_video_prompt_includes_multi_story_checklist_and_zero_dead_air(tmp_pa
     assert "Playwright" in prompt
     assert "STRICT PER-STORY STORYBOARD" in prompt
     assert "Do NOT use VHS" in prompt
+    assert "HARD PLAYWRIGHT ASSERTIONS" in prompt
+    assert "ACTUALLY OPEN AND VIEW EVERY EXTRACTED PNG FRAME" in prompt
+    assert "git status --short" in prompt
+    assert "When " in prompt or "AC-1: Clicking sync pulls commits" in prompt
+
+
+def test_pr_video_prompt_fast_mode_uses_intent_and_tasks_without_agile_files(tmp_path: Path) -> None:
+    """Fast Mode prompt uses intent.md + tasks.yaml descriptions and omits stories.yaml/contract.md."""
+    from machina.demos import _build_pr_video_thread_prompt
+
+    run_id = "run-fast-vid"
+    plan_dir = tmp_path / ".machina" / "runs" / run_id
+    plan_dir.mkdir(parents=True)
+    (plan_dir / "intent.md").write_text("Add trash icon near completed runs to delete them", encoding="utf-8")
+    (plan_dir / "tasks.yaml").write_text(
+        "tasks:\n"
+        "  - id: T1\n"
+        "    title: Sidebar delete icon\n"
+        "    description: Clicking the trash icon deletes the completed run and decrements count\n",
+        encoding="utf-8",
+    )
+    run = RunRecord(
+        id=run_id,
+        title="Delete completed runs",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="machina/delete-runs",
+        baseline_metrics={"mode": "fast"},
+    )
+    prompt = _build_pr_video_thread_prompt(
+        run=run,
+        stage="after",
+        heading="Feature Demo",
+        worktree_path=tmp_path,
+        repo_path=tmp_path,
+        out_path=tmp_path / "after.mp4",
+    )
+    assert "Original user request: Add trash icon near completed runs to delete them" in prompt
+    assert "[T1] Sidebar delete icon" in prompt
+    assert "Clicking the trash icon deletes the completed run" in prompt
+    assert "`intent.md`, `tasks.yaml`" in prompt
+    assert "`stories.yaml`" not in prompt
+    assert "`contract.md`" not in prompt
+
+
+def test_pr_video_prompt_before_stage_does_not_ask_to_fix_code(tmp_path: Path) -> None:
+    """Baseline 'before' recording reproduces the bug without contradicting read-only baseline rules."""
+    from machina.demos import _build_pr_video_thread_prompt
+
+    run = RunRecord(
+        id="run-bug-before",
+        title="Fix sidebar click",
+        repo_path=str(tmp_path),
+        profile=RunProfile.BUGFIX,
+        base_commit="base999",
+        integration_branch="fix/sidebar-click",
+    )
+    prompt = _build_pr_video_thread_prompt(
+        run=run,
+        stage="before",
+        heading="Before (Bug Reproduction)",
+        worktree_path=tmp_path,
+        repo_path=tmp_path,
+        out_path=tmp_path / "before.mp4",
+    )
+    assert "BASELINE REPRODUCTION STORYBOARD" in prompt
+    assert "Do NOT modify any tracked source files" in prompt
+    assert "PHASE 4 — ROOT-CAUSE FIX" not in prompt
+
+
+def test_check_worktree_hygiene_detects_dirty_and_untracked_files(tmp_path: Path) -> None:
+    from machina.demos import _check_worktree_hygiene
+
+    _init_repo(tmp_path)
+    assert _check_worktree_hygiene(tmp_path, "after") == []
+
+    # Untracked temp script should fail hygiene
+    (tmp_path / "record_demo.py").write_text("print('tmp')\n", encoding="utf-8")
+    errs = _check_worktree_hygiene(tmp_path, "after")
+    assert any("untracked temp files" in e and "record_demo.py" in e for e in errs)
+    (tmp_path / "record_demo.py").unlink()
+
+    # Uncommitted tracked edit should fail hygiene so teardown never loses a fix
+    (tmp_path / "app.py").write_text("STATE = 'edited'\n", encoding="utf-8")
+    errs = _check_worktree_hygiene(tmp_path, "after")
+    assert any("uncommitted tracked edits" in e and "app.py" in e for e in errs)
+
+
+def test_validate_demo_video_rejects_corrupt_static_short_and_lowres_and_accepts_good(
+    tmp_path: Path,
+) -> None:
+    from machina.demos import _find_tool, _validate_demo_video
+
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is required for real video validation tests")
+
+    # 1. Corrupt non-video file
+    corrupt = tmp_path / "corrupt.mp4"
+    corrupt.write_text("not a video", encoding="utf-8")
+    errs = _validate_demo_video(corrupt)
+    assert any("not a valid MP4/WebM" in e for e in errs)
+
+    # 2. Static frozen video (flat solid color -> blank)
+    blank = tmp_path / "blank.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x111111:s=1280x720:d=2.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(blank),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    errs = _validate_demo_video(blank)
+    assert any("blank/uniform" in e for e in errs)
+
+    # 3. Frozen non-blank video (smptebars with 0 motion across 2.5s)
+    frozen = tmp_path / "frozen.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "smptebars=size=1280x720:rate=10:duration=2.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(frozen),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    errs = _validate_demo_video(frozen)
+    assert any("static/frozen" in e for e in errs)
+
+    # 4. Too short + low-res
+    tiny = tmp_path / "tiny.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=0.6",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(tiny),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    errs = _validate_demo_video(tiny)
+    assert any("below minimum 640x360" in e for e in errs)
+    assert any("too short" in e for e in errs)
+
+    # 5. Valid 1280x720 animated video (>= 2s with real motion)
+    good = tmp_path / "good.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10:duration=2.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(good),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert _validate_demo_video(good) == []
+
+
+def test_record_via_exec_thread_retries_on_validation_failure_and_ignores_stale_run(
+    tmp_path: Path,
+) -> None:
+    from machina.demos import _find_tool, _record_via_exec_thread
+    from machina.t3_runtime import T3ThreadSnapshot
+
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is required for retry video test")
+
+    _init_repo(tmp_path)
+    out_path = tmp_path / ".machina" / "demos" / "after.mp4"
+    run = RunRecord(
+        id="run-retry1",
+        title="Retry test",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc",
+        integration_branch="machina/retry",
+    )
+    cfg = DemoConfig(enabled=True, mode="auto", upload_strategy="none", timeout_seconds=30)
+
+    prompts_seen: list[str] = []
+    # Attempt 1 writes a frozen/static video + leaves an untracked file; Attempt 2 fixes both.
+    def _fake_dispatch(**kwargs: object) -> object:
+        prompts_seen.append(str(kwargs["prompt_text"]))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if len(prompts_seen) == 1:
+            (tmp_path / "stray.png").write_bytes(b"png")
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "smptebars=size=1280x720:rate=10:duration=2.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            (tmp_path / "stray.png").unlink(missing_ok=True)
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10:duration=2.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+        return type("Res", (), {"thread_id": "thread-exec-9"})()
+
+    # First read returns previous terminal run ("run-old"), first poll still sees stale "run-old",
+    # then sees new completed "run-v1", then on retry sees "run-v1" stale and finally "run-v2".
+    snapshots = iter(
+        [
+            T3ThreadSnapshot(thread_id="thread-exec-9", status="completed", latest_run_id="run-old"),
+            T3ThreadSnapshot(thread_id="thread-exec-9", status="completed", latest_run_id="run-old"),
+            T3ThreadSnapshot(thread_id="thread-exec-9", status="completed", latest_run_id="run-v1"),
+            T3ThreadSnapshot(thread_id="thread-exec-9", status="completed", latest_run_id="run-v1"),
+            T3ThreadSnapshot(thread_id="thread-exec-9", status="completed", latest_run_id="run-v1"),
+            T3ThreadSnapshot(thread_id="thread-exec-9", status="completed", latest_run_id="run-v2"),
+        ]
+    )
+
+    recorded, err = _record_via_exec_thread(
+        worktree_path=tmp_path,
+        out_path=out_path,
+        stage="after",
+        heading="Feature Demo",
+        run=run,
+        repo_path=tmp_path,
+        demo_cfg=cfg,
+        provider="opencode",
+        model="test-model",
+        exec_thread_id="thread-exec-9",
+        dispatch_fn=_fake_dispatch,
+        snapshot_fn=lambda _tid: next(snapshots),
+    )
+    assert err == ""
+    assert recorded == out_path
+    assert len(prompts_seen) == 2
+    assert "static/frozen" in prompts_seen[1]
+    assert "stray.png" in prompts_seen[1]
+
 

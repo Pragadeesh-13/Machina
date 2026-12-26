@@ -441,7 +441,7 @@ _TRANSIENT_CACHE_SUFFIXES = (".pyc", ".pyo", ".pyd")
 _TRANSIENT_CACHE_FILES = frozenset({".coverage"})
 
 
-def _is_transient_cache_path(raw: str) -> bool:
+def is_transient_cache_path(raw: str) -> bool:
     """Return True for build/test cache artifacts that must never be committed by Machina."""
     clean = _strip_leading_rel_prefix(raw)
     if not clean:
@@ -452,6 +452,9 @@ def _is_transient_cache_path(raw: str) -> bool:
             return True
     name = parts[-1]
     return bool(name in _TRANSIENT_CACHE_FILES or name.endswith(_TRANSIENT_CACHE_SUFFIXES))
+
+
+_is_transient_cache_path = is_transient_cache_path
 
 
 def _strip_leading_rel_prefix(raw: str) -> str:

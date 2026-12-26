@@ -3624,6 +3624,30 @@ class MachinaTUI(App[None]):
             return "#a6e3a1"
         return "#fbbf24"
 
+    def _append_run_status_tail(
+        self,
+        txt: Text,
+        r: RunRecord,
+        *,
+        is_active: bool,
+        is_active_stage: bool,
+    ) -> None:
+        """Append the colored status text suffix for a non-completed sidebar run."""
+        txt.append(" · ", style="#52525b")
+        if is_active_stage:
+            txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
+            return
+        if r.status == RunStatus.AWAITING_APPROVAL:
+            txt.append(r.status.value, style="#c4b5fd")
+            return
+        if (r.baseline_metrics or {}).get("aborted_by_user"):
+            txt.append("aborted", style="#f38ba8")
+            return
+        if r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            txt.append(r.status.value, style="#f38ba8")
+            return
+        txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
+
     def _append_sidebar_run_status(
         self,
         txt: Text,
@@ -3651,33 +3675,45 @@ class MachinaTUI(App[None]):
             txt.append(" · ", style="#52525b")
             txt.append(f"● {short_act}", style=f"bold {act_color}")
         elif r.status != RunStatus.COMPLETED and not (is_fast and narrow_sb):
-            txt.append(" · ", style="#52525b")
-            if is_active_stage:
-                txt.append_text(self._shimmer_text(r.status.value, self._shimmer_frame))
-            elif r.status == RunStatus.AWAITING_APPROVAL:
-                txt.append(r.status.value, style="#c4b5fd")
-            elif (r.baseline_metrics or {}).get("aborted_by_user"):
-                txt.append("aborted", style="#f38ba8")
-            elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
-                txt.append(r.status.value, style="#f38ba8")
-            else:
-                txt.append(r.status.value, style=_BRAND_PURPLE if is_active else "#52525b")
+            self._append_run_status_tail(
+                txt,
+                r,
+                is_active=is_active,
+                is_active_stage=is_active_stage,
+            )
         txt.append("\n")
 
-    def _append_sidebar_run_row(
+    def _sidebar_run_glyph(
         self,
-        txt: Text,
         r: RunRecord,
         *,
-        active: RunRecord | None,
+        is_active: bool,
+        is_active_stage: bool,
+    ) -> tuple[str, str]:
+        """Return `(glyph_prefix, rich_style)` for a sidebar run row."""
+        ongoing_glyphs = ("✦", "✧", "⋆", "✧")
+        ongoing_glyph_styles = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
+        if r.status == RunStatus.AWAITING_APPROVAL:
+            return "◆ ", "#c4b5fd"
+        if is_active_stage:
+            idx = self._shimmer_frame % len(ongoing_glyphs)
+            return f"{ongoing_glyphs[idx]} ", ongoing_glyph_styles[idx]
+        if r.status == RunStatus.COMPLETED:
+            return "✓ ", "#a6e3a1"
+        if r.status in (RunStatus.FAILED, RunStatus.ABORTED):
+            return "✗ ", "#f38ba8"
+        if is_active:
+            return "▶ ", _BRAND_PURPLE
+        return "  ", "#52525b"
+
+    @staticmethod
+    def _format_sidebar_run_label(
+        r: RunRecord,
+        *,
+        is_fast: bool,
         sb_width: int,
-        ongoing_glyphs: tuple[str, ...],
-        ongoing_glyph_styles: tuple[str, ...],
-    ) -> None:
-        """Append a single sidebar run entry and record its clickable line span."""
-        start_line = txt.plain.count("\n")
-        is_active = (not self._new_run_page) and active is not None and r.id == active.id
-        is_fast = self._is_fast_run(r)
+    ) -> str:
+        """Compute the truncated display title for a sidebar run row."""
         title_pending = (
             r.status in (RunStatus.PLANNING, RunStatus.RUNNING)
             and not bool((r.baseline_metrics or {}).get("title_generated"))
@@ -3686,29 +3722,32 @@ class MachinaTUI(App[None]):
         label = "Generating title…" if title_pending else (r.title or r.id)
         prefix_cols = 4 if is_fast else 2
         max_len = max(18, sb_width - prefix_cols - 3)
-        short_label = (label[:max_len] + "…") if len(label) > max_len + 1 else label
+        return (label[:max_len] + "…") if len(label) > max_len + 1 else label
+
+    def _append_sidebar_run_row(
+        self,
+        txt: Text,
+        r: RunRecord,
+        *,
+        active: RunRecord | None,
+        sb_width: int,
+    ) -> None:
+        """Append a single sidebar run entry and record its clickable line span."""
+        start_line = txt.plain.count("\n")
+        is_active = (not self._new_run_page) and active is not None and r.id == active.id
+        is_fast = self._is_fast_run(r)
         is_active_stage = r.status in (
             RunStatus.RUNNING,
             RunStatus.INTEGRATING,
             RunStatus.DOR_PENDING,
         )
-        if r.status == RunStatus.AWAITING_APPROVAL:
-            txt.append("◆ ", style="#c4b5fd")
-        elif is_active_stage:
-            glyph = ongoing_glyphs[self._shimmer_frame % len(ongoing_glyphs)]
-            g_style = ongoing_glyph_styles[self._shimmer_frame % len(ongoing_glyph_styles)]
-            txt.append(f"{glyph} ", style=g_style)
-        elif r.status == RunStatus.COMPLETED:
-            txt.append("✓ ", style="#a6e3a1")
-        elif r.status in (RunStatus.FAILED, RunStatus.ABORTED):
-            txt.append("✗ ", style="#f38ba8")
-        elif is_active:
-            txt.append("▶ ", style=_BRAND_PURPLE)
-        else:
-            txt.append("  ", style="#52525b")
-
+        glyph, g_style = self._sidebar_run_glyph(
+            r, is_active=is_active, is_active_stage=is_active_stage
+        )
+        txt.append(glyph, style=g_style)
         if is_fast:
             txt.append("⚡ ", style="bold #fbbf24")
+        short_label = self._format_sidebar_run_label(r, is_fast=is_fast, sb_width=sb_width)
         txt.append(f"{short_label}\n", style="bold #f4f4f5" if is_active else "#a1a1aa")
         self._append_sidebar_run_status(
             txt,
@@ -3720,22 +3759,13 @@ class MachinaTUI(App[None]):
         )
         self._sidebar_run_lines.append((start_line, start_line + 1, r.id))
 
-    def _update_sidebar(self, *, force: bool = False) -> None:
-        render_key = self._sidebar_render_key()
-        if not force and render_key == self._last_sidebar_key:
-            return
-        self._last_sidebar_key = render_key
-
-        ongoing_glyphs = ("✦", "✧", "⋆", "✧")
-        ongoing_glyph_styles = ("#f4f4f5", "#c4b5fd", "#8b5cf6", "#a78bfa")
-        txt = Text(no_wrap=True, overflow="ellipsis")
+    def _append_sidebar_system_section(self, txt: Text) -> None:
+        """Append the SYSTEM health rows (Postgres, Start PG action, Docker, Git Sync)."""
         txt.append("SYSTEM\n", style="bold #a78bfa")
-        txt.append("● ", style="#a6e3a1" if self.pg_online else "#f38ba8")
+        pg_style = "#a6e3a1" if self.pg_online else "#f38ba8"
+        txt.append("● ", style=pg_style)
         txt.append("Postgres ", style="#e4e4e7")
-        txt.append(
-            "online\n" if self.pg_online else "offline\n",
-            style="#a6e3a1" if self.pg_online else "#f38ba8",
-        )
+        txt.append("online\n" if self.pg_online else "offline\n", style=pg_style)
 
         self._sidebar_start_pg_line = None
         if not self.pg_online:
@@ -3745,12 +3775,10 @@ class MachinaTUI(App[None]):
             else:
                 txt.append("  ▸ Start Postgres\n", style=f"bold {_BRAND_PURPLE}")
 
-        txt.append("● ", style="#a6e3a1" if self.docker_version else "#f38ba8")
+        docker_style = "#a6e3a1" if self.docker_version else "#f38ba8"
+        txt.append("● ", style=docker_style)
         txt.append("Docker ", style="#e4e4e7")
-        txt.append(
-            "online\n" if self.docker_version else "offline\n",
-            style="#a6e3a1" if self.docker_version else "#f38ba8",
-        )
+        txt.append("online\n" if self.docker_version else "offline\n", style=docker_style)
 
         self._sidebar_git_sync_line = txt.plain.count("\n")
         git_status = self._git_sync_status
@@ -3760,6 +3788,43 @@ class MachinaTUI(App[None]):
         txt.append("Git ", style="#e4e4e7")
         txt.append(f"{git_label}\n", style=git_style)
 
+    def _append_sidebar_run_group(
+        self,
+        txt: Text,
+        group_key: str,
+        heading: str,
+        items: list[RunRecord],
+        *,
+        active: RunRecord | None,
+        sb_width: int,
+        limit: int,
+        expanded: bool,
+    ) -> None:
+        """Append a collapsible run group (ONGOING or COMPLETED) to the sidebar."""
+        arrow = "▾" if expanded else "▸"
+        txt.append("\n")
+        header_line = txt.plain.count("\n")
+        if group_key == "ongoing":
+            self._sidebar_ongoing_header_line = header_line
+        else:
+            self._sidebar_completed_header_line = header_line
+        txt.append(f"{arrow} {heading} ({len(items)})\n", style="bold #a78bfa")
+        if not expanded:
+            return
+        if not items:
+            txt.append("  none\n", style="#52525b")
+            return
+        for r in items[:limit]:
+            self._append_sidebar_run_row(txt, r, active=active, sb_width=sb_width)
+
+    def _update_sidebar(self, *, force: bool = False) -> None:
+        render_key = self._sidebar_render_key()
+        if not force and render_key == self._last_sidebar_key:
+            return
+        self._last_sidebar_key = render_key
+
+        txt = Text(no_wrap=True, overflow="ellipsis")
+        self._append_sidebar_system_section(txt)
         ongoing, completed = self._partition_runs()
         active = self._active_run()
         self._sidebar_run_lines = []
@@ -3770,41 +3835,23 @@ class MachinaTUI(App[None]):
         except Exception:  # noqa: BLE001
             sb_width = 30
 
-        def _append_group(
-            group_key: str,
-            heading: str,
-            items: list[RunRecord],
-            limit: int,
-            expanded: bool,
-        ) -> None:
-            arrow = "▾" if expanded else "▸"
-            txt.append("\n")
-            header_line = txt.plain.count("\n")
-            if group_key == "ongoing":
-                self._sidebar_ongoing_header_line = header_line
-            else:
-                self._sidebar_completed_header_line = header_line
-            txt.append(f"{arrow} {heading} ({len(items)})\n", style="bold #a78bfa")
-            if not expanded:
-                return
-            if not items:
-                txt.append("  none\n", style="#52525b")
-                return
-            for r in items[:limit]:
-                self._append_sidebar_run_row(
-                    txt,
-                    r,
-                    active=active,
-                    sb_width=sb_width,
-                    ongoing_glyphs=ongoing_glyphs,
-                    ongoing_glyph_styles=ongoing_glyph_styles,
-                )
-
-        _append_group("ongoing", "ONGOING", ongoing, limit=6, expanded=self._ongoing_expanded)
-        _append_group(
+        self._append_sidebar_run_group(
+            txt,
+            "ongoing",
+            "ONGOING",
+            ongoing,
+            active=active,
+            sb_width=sb_width,
+            limit=6,
+            expanded=self._ongoing_expanded,
+        )
+        self._append_sidebar_run_group(
+            txt,
             "completed",
             "COMPLETED",
             completed,
+            active=active,
+            sb_width=sb_width,
             limit=6,
             expanded=self._completed_expanded,
         )
@@ -5282,6 +5329,32 @@ class MachinaTUI(App[None]):
             names.append(basename or raw_path)
         return body, names
 
+    @staticmethod
+    def _legacy_conversation_turns(metrics: dict[str, Any]) -> list[dict[str, Any]]:
+        """Synthesize a single assistant turn from legacy summary/files metrics."""
+        legacy_summary = str(metrics.get("summary") or "").strip()
+        legacy_files = metrics.get("files_changed")
+        has_files = isinstance(legacy_files, list) and bool(legacy_files)
+        if not legacy_summary and not has_files:
+            return []
+        return [
+            {
+                "role": "assistant",
+                "text": legacy_summary,
+                "files_changed": legacy_files if has_files else [],
+                "model": str(metrics.get("model") or ""),
+                "agent": "executor",
+            }
+        ]
+
+    @staticmethod
+    def _is_orchestrator_status_turn(turn: dict[str, Any]) -> bool:
+        """Return True if a status turn belongs to an internal orchestrator worker."""
+        if str(turn.get("role") or "").lower() != "status":
+            return False
+        m_worker = re.match(r"^\[([^\]]+)\]\s*(.*)$", str(turn.get("text") or "").strip())
+        return bool(m_worker and is_orchestrator_worker_label(m_worker.group(1)))
+
     def _load_visible_conversation_turns(self, active: RunRecord) -> list[dict[str, Any]]:
         """Load, fall back from legacy fields, cap, and filter conversation turns."""
         metrics = active.baseline_metrics or {}
@@ -5292,33 +5365,13 @@ class MachinaTUI(App[None]):
             else []
         )
         if not turns:
-            legacy_summary = str(metrics.get("summary") or "").strip()
-            legacy_files = metrics.get("files_changed")
-            if legacy_summary or (isinstance(legacy_files, list) and legacy_files):
-                turns = [
-                    {
-                        "role": "assistant",
-                        "text": legacy_summary,
-                        "files_changed": legacy_files if isinstance(legacy_files, list) else [],
-                        "model": str(metrics.get("model") or ""),
-                        "agent": "executor",
-                    }
-                ]
+            turns = self._legacy_conversation_turns(metrics)
         if not turns:
             return []
         turns = turns[: self._visible_turns_for(active)]
         if not self._is_fast_run(active):
             return turns
-        filtered: list[dict[str, Any]] = []
-        for turn in turns:
-            if str(turn.get("role") or "").lower() == "status":
-                m_worker = re.match(
-                    r"^\[([^\]]+)\]\s*(.*)$", str(turn.get("text") or "").strip()
-                )
-                if m_worker and is_orchestrator_worker_label(m_worker.group(1)):
-                    continue
-            filtered.append(turn)
-        return filtered
+        return [t for t in turns if not self._is_orchestrator_status_turn(t)]
 
     def _render_user_turn_blocks(self, text: str) -> list[RenderableType]:
         """Render a right-aligned user turn including any attached image filenames."""
@@ -5464,6 +5517,169 @@ class MachinaTUI(App[None]):
             else:
                 _append_lane("executor")
 
+    def _render_status_turn_blocks(
+        self,
+        *,
+        blocks: list[RenderableType],
+        section: str | None,
+        current_task_id: str | None,
+        agent_raw: str,
+        text: str,
+        task_id: str,
+        task_titles: dict[str, str],
+        task_status_by_id: dict[str, TaskStatus],
+        seen_status_lanes: set[str],
+        is_live_tail: bool,
+    ) -> tuple[str, str | None]:
+        """Append a status turn (header, task/worker sub-header, bullet) and return state."""
+        lane_headers = {
+            "planner": ("Plan Orchestrator", "bold #c4b5fd"),
+            "tester": ("Tester Orchestrator", "bold #22d3ee"),
+            "executor": ("Exec Orchestrator", "bold #a6e3a1"),
+        }
+        status_agent = agent_raw if agent_raw in ("planner", "tester") else "executor"
+        seen_status_lanes.add(status_agent)
+        if section != status_agent:
+            if len(blocks) > 1:
+                blocks.append(Text(""))
+            h_label, h_style = lane_headers[status_agent]
+            hdr = Text()
+            hdr.append("✦ ", style=h_style)
+            hdr.append(h_label, style=h_style)
+            blocks.append(hdr)
+            current_task_id = None
+
+        shown_text, planner_worker, next_task_id = self._append_status_subheader(
+            blocks=blocks,
+            status_agent=status_agent,
+            text=text,
+            task_id=task_id,
+            current_task_id=current_task_id,
+            task_titles=task_titles,
+        )
+        blocks.append(
+            self._render_status_turn_line(
+                status_agent=status_agent,
+                shown_text=shown_text,
+                task_id=task_id,
+                planner_worker=planner_worker,
+                task_state=task_status_by_id.get(task_id) if task_id else None,
+                is_live_tail=is_live_tail,
+            )
+        )
+        return status_agent, next_task_id
+
+    def _append_status_subheader(
+        self,
+        *,
+        blocks: list[RenderableType],
+        status_agent: str,
+        text: str,
+        task_id: str,
+        current_task_id: str | None,
+        task_titles: dict[str, str],
+    ) -> tuple[str, str, str | None]:
+        """Append a planner-worker or task sub-header if changed; return cleaned text."""
+        shown_text = text
+        planner_worker = ""
+        if status_agent == "planner":
+            m_worker = re.match(r"^\[([^\]]+)\]\s*(.*)$", shown_text)
+            if m_worker:
+                planner_worker = self._format_worker_label(m_worker.group(1))
+                shown_text = m_worker.group(2).strip() or shown_text
+            if planner_worker and planner_worker != current_task_id:
+                if current_task_id is not None:
+                    blocks.extend((Text(""), Rule(style="#27272a"), Text("")))
+                w_hdr = Text()
+                w_hdr.append("  ▸ ", style="#52525b")
+                w_hdr.append(planner_worker, style="bold #c4b5fd")
+                blocks.append(w_hdr)
+                current_task_id = planner_worker
+        elif task_id and task_id != current_task_id:
+            if current_task_id is not None:
+                blocks.extend((Text(""), Rule(style="#27272a"), Text("")))
+            task_line = Text()
+            task_line.append("  ▸ ", style="#52525b")
+            task_line.append(task_id, style="bold #c4b5fd")
+            task_title = task_titles.get(task_id, "")
+            if task_title:
+                task_line.append(f"  {task_title}", style="#e4e4e7")
+            blocks.append(task_line)
+            current_task_id = task_id
+        if task_id:
+            shown_text = (
+                re.sub(
+                    rf"^{re.escape(task_id)}\s*[—–\-:·]?\s*",
+                    "",
+                    shown_text,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                or shown_text
+            )
+        return shown_text, planner_worker, current_task_id
+
+    def _render_conversation_turn(
+        self,
+        *,
+        blocks: list[RenderableType],
+        turn: dict[str, Any],
+        section: str | None,
+        current_task_id: str | None,
+        task_titles: dict[str, str],
+        task_status_by_id: dict[str, TaskStatus],
+        seen_status_lanes: set[str],
+        is_live_tail: bool,
+    ) -> tuple[str | None, str | None]:
+        """Dispatch a single conversation turn to its role-specific renderer."""
+        role = str(turn.get("role") or "assistant").lower()
+        text = str(turn.get("text") or "").strip()
+        if role == "divider":
+            if blocks:
+                blocks.append(Text(""))
+            blocks.append(Rule(title=f" {text or 'New Round'} ", style="#22d3ee"))
+            return None, None
+        if role == "abort":
+            blocks.append(Text(""))
+            abort_txt = Text()
+            abort_txt.append("⏹ ", style="bold #f38ba8")
+            abort_txt.append(text or "User aborted run", style="bold #f38ba8")
+            blocks.append(abort_txt)
+            return None, None
+        if role == "user":
+            if blocks and (
+                not isinstance(blocks[-1], Text) or blocks[-1].plain.strip()
+            ):
+                blocks.append(Text(""))
+            blocks.extend(self._render_user_turn_blocks(text))
+            return None, None
+        task_id = str(turn.get("task_id") or "").strip()
+        agent_raw = str(turn.get("agent") or "").strip().lower()
+        if role == "status":
+            return self._render_status_turn_blocks(
+                blocks=blocks,
+                section=section,
+                current_task_id=current_task_id,
+                agent_raw=agent_raw,
+                text=text,
+                task_id=task_id,
+                task_titles=task_titles,
+                task_status_by_id=task_status_by_id,
+                seen_status_lanes=seen_status_lanes,
+                is_live_tail=is_live_tail,
+            )
+        model_lbl = str(turn.get("model") or "").strip()
+        next_section = self._render_assistant_turn_blocks(
+            blocks=blocks,
+            section=section,
+            is_planner=(agent_raw == "planner" or model_lbl.lower() == "planner"),
+            text=text,
+            model_lbl=model_lbl,
+            task_id=task_id,
+            files_changed=turn.get("files_changed"),
+        )
+        return next_section, current_task_id
+
     def _build_conversation_blocks(self, active: RunRecord) -> list[RenderableType]:
         """Render persistent multi-turn conversation: Planner review, then Executor milestones & summary.
 
@@ -5481,136 +5697,26 @@ class MachinaTUI(App[None]):
             not in (RunStatus.FAILED, RunStatus.ABORTED, RunStatus.AWAITING_APPROVAL)
             and not any(t.status == TaskStatus.ESCALATED for t in self.active_tasks)
         )
-        last_status_idx = -1
-        for i, turn in enumerate(turns):
-            if str(turn.get("role") or "").lower() == "status":
-                last_status_idx = i
-        task_titles = {
-            t.id: (t.title or "").strip() for t in self.active_tasks if t.id
-        }
+        last_status_idx = max(
+            (i for i, t in enumerate(turns) if str(t.get("role") or "").lower() == "status"),
+            default=-1,
+        )
+        task_titles = {t.id: (t.title or "").strip() for t in self.active_tasks if t.id}
         task_status_by_id = {t.id: t.status for t in self.active_tasks if t.id}
-        lane_headers = {
-            "planner": ("Plan Orchestrator", "bold #c4b5fd"),
-            "tester": ("Tester Orchestrator", "bold #22d3ee"),
-            "executor": ("Exec Orchestrator", "bold #a6e3a1"),
-        }
-
         section: str | None = None
         current_task_id: str | None = None
         seen_status_lanes: set[str] = set()
         for idx, turn in enumerate(turns):
-            role = str(turn.get("role") or "assistant").lower()
-            text = str(turn.get("text") or "").strip()
-            task_id = str(turn.get("task_id") or "").strip()
-            model_lbl = str(turn.get("model") or "").strip()
-            agent_raw = str(turn.get("agent") or "").strip().lower()
-            files_changed = turn.get("files_changed")
-
-            if role == "divider":
-                section = None
-                current_task_id = None
-                if blocks:
-                    blocks.append(Text(""))
-                blocks.append(Rule(title=f" {text or 'New Round'} ", style="#22d3ee"))
-                continue
-
-            if role == "abort":
-                section = None
-                current_task_id = None
-                blocks.append(Text(""))
-                abort_txt = Text()
-                abort_txt.append("⏹ ", style="bold #f38ba8")
-                abort_txt.append(text or "User aborted run", style="bold #f38ba8")
-                blocks.append(abort_txt)
-                continue
-
-            if role == "user":
-                section = None
-                current_task_id = None
-                if blocks and (
-                    not isinstance(blocks[-1], Text)
-                    or (isinstance(blocks[-1], Text) and blocks[-1].plain.strip())
-                ):
-                    blocks.append(Text(""))
-                blocks.extend(self._render_user_turn_blocks(text))
-                continue
-
-            if role == "status":
-                status_agent = (
-                    "planner"
-                    if agent_raw == "planner"
-                    else ("tester" if agent_raw == "tester" else "executor")
-                )
-                seen_status_lanes.add(status_agent)
-                if section != status_agent:
-                    if len(blocks) > 1:
-                        blocks.append(Text(""))
-                    h_label, h_style = lane_headers[status_agent]
-                    hdr = Text()
-                    hdr.append("✦ ", style=h_style)
-                    hdr.append(h_label, style=h_style)
-                    blocks.append(hdr)
-                    section = status_agent
-                    current_task_id = None
-                shown_text = text
-                planner_worker = ""
-                if status_agent == "planner":
-                    m_worker = re.match(r"^\[([^\]]+)\]\s*(.*)$", shown_text)
-                    if m_worker:
-                        planner_worker = self._format_worker_label(m_worker.group(1))
-                        shown_text = m_worker.group(2).strip() or shown_text
-                    if planner_worker and planner_worker != current_task_id:
-                        if current_task_id is not None:
-                            blocks.extend((Text(""), Rule(style="#27272a"), Text("")))
-                        w_hdr = Text()
-                        w_hdr.append("  ▸ ", style="#52525b")
-                        w_hdr.append(planner_worker, style="bold #c4b5fd")
-                        blocks.append(w_hdr)
-                        current_task_id = planner_worker
-                elif task_id and task_id != current_task_id:
-                    if current_task_id is not None:
-                        blocks.extend((Text(""), Rule(style="#27272a"), Text("")))
-                    task_line = Text()
-                    task_line.append("  ▸ ", style="#52525b")
-                    task_line.append(task_id, style="bold #c4b5fd")
-                    task_title = task_titles.get(task_id, "")
-                    if task_title:
-                        task_line.append(f"  {task_title}", style="#e4e4e7")
-                    blocks.append(task_line)
-                    current_task_id = task_id
-                if task_id:
-                    shown_text = (
-                        re.sub(
-                            rf"^{re.escape(task_id)}\s*[—–\-:·]?\s*",
-                            "",
-                            shown_text,
-                            count=1,
-                            flags=re.IGNORECASE,
-                        )
-                        or shown_text
-                    )
-                blocks.append(
-                    self._render_status_turn_line(
-                        status_agent=status_agent,
-                        shown_text=shown_text,
-                        task_id=task_id,
-                        planner_worker=planner_worker,
-                        task_state=task_status_by_id.get(task_id) if task_id else None,
-                        is_live_tail=run_live and idx == last_status_idx,
-                    )
-                )
-                continue
-
-            section = self._render_assistant_turn_blocks(
+            section, current_task_id = self._render_conversation_turn(
                 blocks=blocks,
+                turn=turn,
                 section=section,
-                is_planner=(agent_raw == "planner" or model_lbl.lower() == "planner"),
-                text=text,
-                model_lbl=model_lbl,
-                task_id=task_id,
-                files_changed=files_changed,
+                current_task_id=current_task_id,
+                task_titles=task_titles,
+                task_status_by_id=task_status_by_id,
+                seen_status_lanes=seen_status_lanes,
+                is_live_tail=run_live and idx == last_status_idx,
             )
-
         if run_live:
             self._append_live_placeholder_blocks(blocks, active, seen_status_lanes, section)
         return blocks
@@ -9898,6 +10004,32 @@ class MachinaTUI(App[None]):
         self._update_sidebar(force=True)
         self._render_live_board(force=True)
 
+    def _build_guided_run_record(
+        self,
+        *,
+        rid: str,
+        profile: RunProfile,
+        intent: str,
+        base_commit: str,
+        formatted_intent: str,
+    ) -> RunRecord:
+        """Build the initial planning RunRecord with formatted user turn metrics."""
+        first_line = intent.splitlines()[0].strip() if intent else ""
+        return RunRecord(
+            id=rid,
+            title=first_line[:60] or rid,
+            repo_path=str(self.repo_path),
+            profile=profile,
+            base_commit=base_commit,
+            integration_branch="pending",
+            status=RunStatus.PLANNING,
+            baseline_metrics=(
+                {"turns": [{"role": "user", "text": formatted_intent}]}
+                if formatted_intent
+                else {}
+            ),
+        )
+
     async def _start_guided_run(
         self,
         profile: RunProfile,
@@ -9914,32 +10046,21 @@ class MachinaTUI(App[None]):
         ):
             await self._start_llm_run(profile, intent)
             return
-
         if self._injected_store is None and not self.pg_online:
             self._warn_postgres_starting(intent)
             return
 
         self._show("")
         self._set_guided_profile(None)
-
         rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
-        first_line = intent.splitlines()[0].strip() if intent else ""
-        run_title = first_line[:60] or rid
         base_commit = await asyncio.to_thread(self._resolve_git_head, self.repo_path)
         formatted_intent = format_intent_with_attachments(intent, self._attached_images)
-        run_rec = RunRecord(
-            id=rid,
-            title=run_title,
-            repo_path=str(self.repo_path),
+        run_rec = self._build_guided_run_record(
+            rid=rid,
             profile=profile,
+            intent=intent,
             base_commit=base_commit,
-            integration_branch="pending",
-            status=RunStatus.PLANNING,
-            baseline_metrics=(
-                {"turns": [{"role": "user", "text": formatted_intent}]}
-                if formatted_intent
-                else {}
-            ),
+            formatted_intent=formatted_intent,
         )
         try:
             async def _create(s: MachinaStore) -> RunRecord:

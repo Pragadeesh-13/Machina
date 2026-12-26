@@ -961,9 +961,9 @@ async def test_tui_terminal_buttons_drive_langgraph_approve_and_reject(tmp_path:
             await app._refresh_state(force=True)
             await pilot.pause()
 
-            from textual.widgets import Input, Static
+            from textual.widgets import Static
 
-            prompt = app.query_one("#prompt-input", Input)
+            prompt = app.query_one("#prompt-input")
             prompt.value = ""
             handled_rej = await app._run_contextual_action("act-reject")
             assert handled_rej is True

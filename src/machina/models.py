@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -138,3 +139,64 @@ class EventRecord(BaseModel):
     event_type: str
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class RunModePolicy:
+    """Single source of truth for Normal vs Fast Mode orchestration and UI flags."""
+
+    is_fast: bool
+    lead_agent: Literal["planner", "beyonder"]
+    lead_worker_key: str
+    lead_orchestrator_state: str
+    require_approval: bool
+    show_agile_tabs: bool
+    emit_plan_ready_msg: bool
+    allow_live_plan_steer: bool
+    max_slop_passes: int
+    task_assign_verb: str
+
+
+NORMAL_MODE_POLICY = RunModePolicy(
+    is_fast=False,
+    lead_agent="planner",
+    lead_worker_key="planner",
+    lead_orchestrator_state="planning",
+    require_approval=True,
+    show_agile_tabs=True,
+    emit_plan_ready_msg=True,
+    allow_live_plan_steer=True,
+    max_slop_passes=2,
+    task_assign_verb="Drafted task",
+)
+
+FAST_MODE_POLICY = RunModePolicy(
+    is_fast=True,
+    lead_agent="beyonder",
+    lead_worker_key="beyonder",
+    lead_orchestrator_state="beyonder_split",
+    require_approval=False,
+    show_agile_tabs=False,
+    emit_plan_ready_msg=False,
+    allow_live_plan_steer=False,
+    max_slop_passes=1,
+    task_assign_verb="Assigned",
+)
+
+
+def get_run_mode_policy(
+    run: RunRecord | None = None,
+    *,
+    fast_mode: bool = False,
+) -> RunModePolicy:
+    """Resolve the canonical `RunModePolicy` for a run (single parent check)."""
+    if fast_mode:
+        return FAST_MODE_POLICY
+    if run is not None:
+        metrics = run.baseline_metrics or {}
+        if (
+            str(metrics.get("mode") or "").strip().lower() == "fast"
+            or run.integration_branch == "fast"
+        ):
+            return FAST_MODE_POLICY
+    return NORMAL_MODE_POLICY

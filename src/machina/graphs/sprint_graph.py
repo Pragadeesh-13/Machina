@@ -39,7 +39,14 @@ from machina.engine import MachinaEngine
 from machina.gates.dag import is_dag_complete
 from machina.gates.dod import evaluate_dod
 from machina.gates.slop import analyze_worktree_slop
-from machina.models import GateType, RunProfile, RunRecord, RunStatus, TaskStatus
+from machina.models import (
+    GateType,
+    RunProfile,
+    RunRecord,
+    RunStatus,
+    TaskStatus,
+    get_run_mode_policy,
+)
 from machina.reports import build_pr_title, open_github_pr, write_report
 from machina.sandbox.docker_runner import DockerRunner
 from machina.sandbox.worktree import MergeConflictError, WorktreeManager
@@ -419,10 +426,8 @@ def build_sprint_graph(
 
         tasks = await store.list_tasks(run_id)
         intent_text = str(state.get("intent") or "").strip()
-        is_fast_mode = bool(state.get("fast_mode")) or (
-            str((run.baseline_metrics or {}).get("mode") or "") == "fast"
-        )
-        if not is_fast_mode and (
+        policy = get_run_mode_policy(run, fast_mode=bool(state.get("fast_mode")))
+        if policy.require_approval and (
             run.status
             in (
                 RunStatus.AWAITING_APPROVAL,
@@ -437,7 +442,7 @@ def build_sprint_graph(
                 "profile": run.profile.value,
                 "plan_status": run.status.value,
             }
-        if is_fast_mode and tasks and not intent_text:
+        if not policy.require_approval and tasks and not intent_text:
             return {
                 "repo_path": str(repo_path),
                 "profile": run.profile.value,
@@ -455,10 +460,9 @@ def build_sprint_graph(
             }
 
         run_metrics = dict(run.baseline_metrics or {})
-        is_fast_mode = bool(state.get("fast_mode")) or str(run_metrics.get("mode") or "") == "fast"
         title_prefix = (
             f"[beyonder:fast-split] {(run.title or run_id)[:30]}"
-            if is_fast_mode
+            if policy.is_fast
             else f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
         )
         iteration = max(1, int(run_metrics.get("iteration") or 1))
@@ -479,7 +483,7 @@ def build_sprint_graph(
             with contextlib.suppress(Exception):
                 prev_ps = await rt.snapshot(existing_plan_tid)
                 prev_plan_run_id = str(getattr(prev_ps, "latest_run_id", "") or "")
-        if is_fast_mode:
+        if policy.is_fast:
             prompt = build_beyonder_fast_split_prompt(
                 run_id=run_id,
                 repo_path=str(repo_path),
@@ -525,17 +529,17 @@ def build_sprint_graph(
         if not plan_thread_id:
             return {"status": "failed", "error": "Planner dispatch returned no thread id."}
         await _set_metric(run_id, "plan_thread_id", plan_thread_id)
-        await _set_metric(run_id, "orchestrator_state", "beyonder_split" if is_fast_mode else "planning")
-        if is_fast_mode:
-            await _set_worker(
-                run_id,
-                "beyonder",
-                role="beyonder",
-                thread_id=plan_thread_id,
-                status="running",
-                provider=str(state.get("provider") or ""),
-                model=str(state.get("model") or ""),
-            )
+        await _set_metric(run_id, "orchestrator_state", policy.lead_orchestrator_state)
+        await _set_worker(
+            run_id,
+            policy.lead_worker_key,
+            role=policy.lead_agent,
+            thread_id=plan_thread_id,
+            status="running",
+            provider=str(state.get("provider") or ""),
+            model=str(state.get("model") or ""),
+        )
+        if policy.is_fast:
             await _event(
                 run_id,
                 "orchestrator_code_review_dispatched",
@@ -544,16 +548,6 @@ def build_sprint_graph(
             await _append_beyonder_status(
                 run_id,
                 "Reading the repo and splitting this into parallel tasks…",
-            )
-        else:
-            await _set_worker(
-                run_id,
-                "planner",
-                role="planner",
-                thread_id=plan_thread_id,
-                status="running",
-                provider=str(state.get("provider") or ""),
-                model=str(state.get("model") or ""),
             )
         await _event(
             run_id,
@@ -581,11 +575,7 @@ def build_sprint_graph(
             await _event(run_id, "orchestrator_plan_timeout", {"thread_id": plan_thread_id, "error": str(exc)})
             return {"status": "failed", "error": str(exc)}
 
-        await _set_worker(
-            run_id,
-            "beyonder" if is_fast_mode else "planner",
-            status=snapshot.status,
-        )
+        await _set_worker(run_id, policy.lead_worker_key, status=snapshot.status)
 
         refreshed = await store.get_run(run_id)
         tasks = await store.list_tasks(run_id)
@@ -611,7 +601,7 @@ def build_sprint_graph(
             "orchestrator_plan_completed",
             {"thread_id": plan_thread_id, "task_ids": [t.id for t in tasks]},
         )
-        if is_fast_mode:
+        if policy.is_fast:
             t_labels = ", ".join(t.id for t in tasks)
             await _append_beyonder_status(
                 run_id,
@@ -638,10 +628,10 @@ def build_sprint_graph(
         if not tasks:
             return {"status": "failed", "error": "Cannot execute a run with no tasks."}
 
-        is_fast_mode = bool(state.get("fast_mode")) or (
-            str((run.baseline_metrics or {}).get("mode") or "") == "fast"
+        policy = get_run_mode_policy(run, fast_mode=bool(state.get("fast_mode")))
+        user_approved = (
+            bool((run.baseline_metrics or {}).get("user_approved")) or not policy.require_approval
         )
-        user_approved = bool((run.baseline_metrics or {}).get("user_approved")) or is_fast_mode
         if not bool(state.get("auto_approve", False)) and not user_approved:
             decision = interrupt(
                 {
@@ -2441,10 +2431,9 @@ def build_sprint_graph(
                                     any_accepted = False
                                     last_reason = ""
 
-                                    is_fast_slop = bool(state.get("fast_mode")) or (
-                                        str((run.baseline_metrics or {}).get("mode") or "") == "fast"
-                                    )
-                                    max_slop_passes = 1 if is_fast_slop else 2
+                                    max_slop_passes = get_run_mode_policy(
+                                        run, fast_mode=bool(state.get("fast_mode"))
+                                    ).max_slop_passes
                                     for slop_attempt in range(1, max_slop_passes + 1):
                                         if await _is_aborted(run_id):
                                             break

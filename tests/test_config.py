@@ -107,3 +107,46 @@ def test_defaults_max_parallel_tasks_roundtrip(tmp_path: Path) -> None:
     save_config(tmp_path, cfg)
     assert load_config(tmp_path).defaults.max_parallel_tasks == 2
 
+
+def test_run_mode_policy_single_source_of_truth(tmp_path: Path) -> None:
+    from machina.models import (
+        FAST_MODE_POLICY,
+        NORMAL_MODE_POLICY,
+        RunProfile,
+        RunRecord,
+        get_run_mode_policy,
+    )
+
+    normal_run = RunRecord(
+        id="run-norm",
+        title="Normal",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc",
+        integration_branch="feat/normal",
+    )
+    fast_by_metric = normal_run.model_copy(
+        update={"id": "run-fast-m", "baseline_metrics": {"mode": "fast"}}
+    )
+    fast_by_branch = normal_run.model_copy(
+        update={"id": "run-fast-b", "integration_branch": "fast"}
+    )
+
+    assert get_run_mode_policy(normal_run) == NORMAL_MODE_POLICY
+    assert get_run_mode_policy(None) == NORMAL_MODE_POLICY
+    assert get_run_mode_policy(normal_run, fast_mode=True) == FAST_MODE_POLICY
+    assert get_run_mode_policy(fast_by_metric) == FAST_MODE_POLICY
+    assert get_run_mode_policy(fast_by_branch) == FAST_MODE_POLICY
+
+    assert NORMAL_MODE_POLICY.lead_agent == "planner"
+    assert NORMAL_MODE_POLICY.require_approval is True
+    assert NORMAL_MODE_POLICY.show_agile_tabs is True
+    assert NORMAL_MODE_POLICY.max_slop_passes == 2
+
+    assert FAST_MODE_POLICY.lead_agent == "beyonder"
+    assert FAST_MODE_POLICY.require_approval is False
+    assert FAST_MODE_POLICY.show_agile_tabs is False
+    assert FAST_MODE_POLICY.emit_plan_ready_msg is False
+    assert FAST_MODE_POLICY.max_slop_passes == 1
+
+

@@ -79,6 +79,11 @@ Living log of key architectural, reliability, performance, and UX design finding
 - **Finding 2 (Demo Quality):** VHS blind keystroke tapes produced low-res, passive recordings on mouse-driven TUIs.
 - **Invariant 2:** VHS (`vhs`/`ttyd`) is removed from Machina's config/demos/installers; `playwright` + `textual-serve` are bundled in `pyproject.toml` and `playwright install chromium` runs in `install.ps1`/`install.sh`. PR demo prompts enforce `1280×720` Playwright recording with a strict per-story storyboard (`initial state → real user interaction → visible result held ~2s`) and zero startup dead air.
 
+## 13. Centralize Mode Behavior in `RunModePolicy` (No Scattered `if is_fast` Checks)
+- **Finding:** Scattering ad-hoc `if mode == "fast"` checks across `engine.py`, `sprint_graph.py`, and `tui.py` caused drift (stale `_ensure_not_fast_mode` guards, `Plan Orchestrator` turns leaking into Fast Mode, Agile tabs remaining visible).
+- **Invariant:** `RunModePolicy` (`NORMAL_MODE_POLICY` / `FAST_MODE_POLICY`) + `get_run_mode_policy(run, fast_mode=...)` in `src/machina/models.py` is the single parent source of truth for `lead_agent`, `require_approval`, `show_agile_tabs`, `emit_plan_ready_msg`, `allow_live_plan_steer`, `max_slop_passes`, and `task_assign_verb`.
+
+
 
 
 

@@ -71,6 +71,7 @@ from machina.models import (
     Story,
     TaskRecord,
     TaskStatus,
+    get_run_mode_policy,
 )
 from machina.postgres_bootstrap import find_compose_dir, start_postgres_service
 from machina.repo_setup import ensure_repo_config, ensure_t3_selection
@@ -2698,9 +2699,9 @@ class MachinaTUI(App[None]):
             gates_tab = self.query_one("#tab-gates", Static)
             diff_tab = self.query_one("#tab-diff", Static)
             pr_tab = self.query_one("#tab-pr", Static)
-            hide_agile_tabs = active is not None and self._is_fast_run(active)
-            stories_tab.display = not hide_agile_tabs
-            gates_tab.display = not hide_agile_tabs
+            show_agile = get_run_mode_policy(active).show_agile_tabs
+            stories_tab.display = show_agile
+            gates_tab.display = show_agile
             verifying_active = (
                 active is not None
                 and not self._is_completed_run(active)
@@ -3415,7 +3416,7 @@ class MachinaTUI(App[None]):
 
     @staticmethod
     def _is_fast_run(run: RunRecord) -> bool:
-        return run.baseline_metrics.get("mode") == "fast" or run.integration_branch == "fast"
+        return get_run_mode_policy(run).is_fast
 
     @staticmethod
     def _is_recording_video(run: RunRecord) -> bool:
@@ -10435,7 +10436,7 @@ class MachinaTUI(App[None]):
                 prompt_widget.clear_pasted()
             if (
                 active_run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)
-                and not self._is_fast_run(active_run)
+                and get_run_mode_policy(active_run).allow_live_plan_steer
             ):
                 await self._steer_active_plan(active_run, raw)
             elif (

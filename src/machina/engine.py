@@ -30,6 +30,7 @@ from machina.models import (
     TaskRecord,
     TaskSpec,
     TaskStatus,
+    get_run_mode_policy,
 )
 from machina.sandbox.docker_runner import DockerRunner
 from machina.sandbox.worktree import WorktreeManager
@@ -128,21 +129,11 @@ class MachinaEngine:
 
     @staticmethod
     def _is_fast_run(run: RunRecord | None) -> bool:
-        if run is None:
-            return False
-        metrics = run.baseline_metrics or {}
-        return str(metrics.get("mode") or "").strip().lower() == "fast"
-
-    @classmethod
-    def _ensure_not_fast_mode(cls, run: RunRecord | None, run_id: str, action: str) -> None:
-        if cls._is_fast_run(run):
-            raise ValueError(
-                f"{action} is disabled for Fast Mode run {run_id} (mode='fast')."
-            )
+        return get_run_mode_policy(run).is_fast
 
     @classmethod
     def _ensure_execution_allowed(cls, run: RunRecord | None, run_id: str, action: str) -> None:
-        if run is None or cls._is_fast_run(run):
+        if run is None or not get_run_mode_policy(run).require_approval:
             return
         if run.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING, RunStatus.AWAITING_APPROVAL):
             raise ValueError(
@@ -344,11 +335,11 @@ class MachinaEngine:
             },
         )
 
-        is_fast_submit = self._is_fast_run(existing_run)
+        policy = get_run_mode_policy(existing_run)
         story_lbl = "story" if len(stories) == 1 else "stories"
         task_lbl = "task" if len(tasks) == 1 else "tasks"
 
-        if is_fast_submit:
+        if not policy.require_approval:
             await self.approve_run(rid, approved=True)
         else:
             await self.store.update_run_status(rid, RunStatus.AWAITING_APPROVAL)
@@ -362,7 +353,7 @@ class MachinaEngine:
             await self.store.update_run_title(rid, effective_title[:60])
 
         def _apply_plan_ready(upd_metrics: dict[str, Any]) -> None:
-            if not is_fast_submit:
+            if policy.emit_plan_ready_msg:
                 upd_metrics["plan_status"] = (
                     "Plan ready — review Stories & ACs / DoR & DoD and click Confirm"
                 )
@@ -385,7 +376,7 @@ class MachinaEngine:
                 upd_metrics.pop("pr_merged", None)
 
         await self._mutate_metrics(rid, _apply_plan_ready)
-        if not is_fast_submit:
+        if policy.emit_plan_ready_msg:
             await self.record_run_output(
                 rid,
                 (
@@ -394,15 +385,17 @@ class MachinaEngine:
                     "**Confirm** to start execution — or type any changes you want below."
                 ),
                 role="assistant",
-                model="planner",
-                agent="planner",
+                model=policy.lead_agent,
+                agent=policy.lead_agent,
             )
         return {
             "run_id": rid,
             "integration_branch": integration_branch,
             "base_commit": base_commit,
-            "status": (RunStatus.RUNNING if is_fast_submit else RunStatus.AWAITING_APPROVAL).value,
-            "awaiting_approval": not is_fast_submit,
+            "status": (
+                RunStatus.AWAITING_APPROVAL if policy.require_approval else RunStatus.RUNNING
+            ).value,
+            "awaiting_approval": policy.require_approval,
         }
 
     async def run_dor(self, run_id: str) -> dict[str, Any]:
@@ -898,18 +891,14 @@ class MachinaEngine:
         else:
             planned[existing_idx] = item
         metrics["planned_tasks"] = planned[-100:]
-        is_fast = self._is_fast_run(run)
-        default_msg = (
-            f"Assigned {clean_id}: {clean_title}"
-            if is_fast
-            else f"Drafted task {clean_id}: {clean_title}"
-        )
+        policy = get_run_mode_policy(run)
+        default_msg = f"{policy.task_assign_verb} {clean_id}: {clean_title}"
         status_text = " ".join(str(message or default_msg).splitlines()).strip()[:260]
         if status_text:
             metrics["status_message"] = status_text
             self._append_status_turn(
                 metrics,
-                agent="beyonder" if is_fast else "planner",
+                agent=policy.lead_agent,
                 task_id=None,
                 text=status_text,
             )

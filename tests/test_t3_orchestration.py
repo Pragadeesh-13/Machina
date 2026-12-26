@@ -1698,3 +1698,69 @@ async def test_fast_graph_continue_round_2_uses_iteration_thread_id(tmp_path: Pa
     assert run2 is not None and run2.status == RunStatus.COMPLETED
 
 
+@pytest.mark.asyncio
+async def test_code_review_steps_in_to_fix_out_of_scope_failure(tmp_path: Path) -> None:
+    """When a failure is beyond Exec/Tester/Planner permissions, Code Review fixes it directly (`verdict='fixed'`) and re-verifies."""
+    _init_repo(tmp_path)
+    store = InMemoryStore()
+    cp = MemorySaver()
+    engine = MachinaEngine(store, checkpointer=cp, docker_runner=_TaskAwareDockerRunner())  # type: ignore[arg-type]
+    run_id = "run-review-fixed"
+
+    class _CodeReviewFixRuntime(ScriptedT3Runtime):
+        async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
+            snap = await super().wait(thread_id, **kwargs)
+            if "code-review" in thread_id:
+                wt = tmp_path / ".machina" / "runs" / run_id / "worktrees" / "T1"
+                (wt / "app.py").write_text("def multiply(a, b):\n    return a * b\n", encoding="utf-8")
+                return T3ThreadSnapshot(
+                    thread_id=thread_id,
+                    status="completed",
+                    raw={
+                        "messages": [
+                            {
+                                "role": "assistant",
+                                "text": '{"verdict": "fixed", "hint": "Fixed out-of-scope mismatch directly in worktree."}',
+                            }
+                        ]
+                    },
+                )
+            return snap
+
+    def bad_impl(task_id: str, worktree: Path, attempt: int) -> None:
+        del attempt
+        if task_id == "T1":
+            (worktree / "app.py").write_text("def multiply(a, b):\n    return a + b\n", encoding="utf-8")
+        else:
+            (worktree / "util.py").write_text("def square(x):\n    return x * x\n", encoding="utf-8")
+
+    plan = _plan_kwargs(tmp_path, run_id, max_retries_t1=3)
+    await engine.submit_plan(**plan)
+    await engine.approve_run(run_id, approved=True)
+    await engine.submit_holdouts(
+        run_id,
+        {"test_t1.py": "assert True\n", "test_t2.py": "assert True\n"},
+    )
+    rt = _CodeReviewFixRuntime(engine, repo_path=tmp_path, run_id=run_id, on_exec=bad_impl)
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        auto_approve=True,
+        timeout_seconds=10,
+        poll_interval=0.01,
+    )
+    assert summary["status"] == "completed"
+    assert sorted(summary["merged_tasks"]) == ["T1", "T2"]
+    # Exec ran only ONCE for T1 because Code Review stepped in and fixed it directly!
+    t1_execs = [d for d in rt.dispatches if d["title"].startswith("[exec T1]")]
+    assert len(t1_execs) == 1
+    review_dispatches = [d for d in rt.dispatches if d["title"].startswith("[code-review T1]")]
+    assert review_dispatches
+    assert "Exact permissions of each Machina agent" in review_dispatches[0]["prompt"]
+    assert "verdict='fixed'" in review_dispatches[0]["prompt"]
+
+
+

@@ -102,6 +102,8 @@ def _normalize_review_verdict(raw_verdict: str) -> str:
         return "holdout"
     if v in ("planner", "plan"):
         return "planner"
+    if v in ("fixed", "self_fixed", "resolved"):
+        return "fixed"
     return "code"
 
 
@@ -1349,7 +1351,33 @@ def build_sprint_graph(
                             },
                             task_id=task_id,
                         )
-                        if verdict == "planner":
+                        if verdict == "fixed":
+                            fix_msg = hint or "Applied out-of-scope fix directly in task worktree."
+                            await _update_task_status(
+                                run_id,
+                                task_id,
+                                f"Code Review stepped in & fixed out-of-scope issue: {fix_msg[:130]}",
+                            )
+                            if verify_status == TaskStatus.ESCALATED.value or (
+                                max_recorded > 0 and attempts_recorded >= max_recorded
+                            ):
+                                await engine.resume_escalated_task(
+                                    run_id,
+                                    task_id,
+                                    action="grant_retries",
+                                    extra_retries=1,
+                                )
+                            verify = await engine.verify_task(run_id, task_id)
+                            if verify.get("passed"):
+                                break
+                            trace = str(verify.get("sanitized_trace") or "")
+                            verify_status = str(verify.get("status") or "")
+                            attempts_recorded = int(verify.get("attempts") or attempt)
+                            raw_max_rec = verify.get("max_retries")
+                            max_recorded = int(
+                                raw_max_rec if raw_max_rec is not None else max_retries
+                            )
+                        elif verdict == "planner":
                             planner_hint = hint or "Clarify contract/plan scope for failing verification."
                             latest_for_plan = await store.get_run(run_id)
                             existing_plan_tid = str(

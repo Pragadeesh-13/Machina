@@ -45,3 +45,10 @@ Living log of key architectural, reliability, performance, and UX design finding
   - Show `■` stop icon only during active execution (`PLANNING`, `DOR_PENDING`, `RUNNING`, `INTEGRATING`), never during `AWAITING_APPROVAL`.
   - Stop status shimmer whenever a task is `ESCALATED` or the run is `AWAITING_APPROVAL`.
   - Provide a draggable `#sidebar-resizer` handle (22–64 cols) and auto-launch Windows Docker Desktop from both `%LOCALAPPDATA%\Programs\DockerDesktop` and `Program Files`.
+
+## 7. Code Review Capability Awareness & Out-of-Scope Self-Fix Authority
+- **Finding:** When a pre-existing base-branch test outside `allowed_files` failed (`tests/test_t3_orchestration.py:966`), Code Review diagnosed the exact commit and root cause, but routed `verdict="planner"` because it wasn't told that Planner is read-only during execution and Exec is locked to `allowed_files`.
+- **Invariant:**
+  - `build_code_review_prompt` explicitly documents the exact permissions of **Exec** (only `allowed_files`), **Tester** (only `holdouts_dir`), and **Planner** (read-only text clarifications during execution).
+  - When a failure is beyond Exec, Tester, and Planner's permissions (e.g. a pre-existing broken test outside `allowed_files`), Code Review has elevated authority to step in, apply the minimal fix directly inside the task worktree, and return `verdict="fixed"`, which triggers immediate re-verification in `sprint_graph.py`.
+

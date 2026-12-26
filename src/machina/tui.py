@@ -3954,10 +3954,7 @@ class MachinaTUI(App[None]):
             return round(clamped)
         # Never go backwards while a run is actively progressing
         goal = max(prev, min(99.0, clamped))
-        if goal - prev <= 0.2:
-            nxt = goal
-        else:
-            nxt = min(goal, prev + max(0.4, (goal - prev) * 0.25))
+        nxt = goal if goal - prev <= 0.2 else min(goal, prev + max(0.4, (goal - prev) * 0.25))
         self._display_pct[rid] = nxt
         return min(99, max(0, round(nxt)))
 
@@ -5823,7 +5820,7 @@ class MachinaTUI(App[None]):
                         return "✓", "#a6e3a1", done_msg, False
                     active_pairs = [
                         (k, v.strip(), worker_seq.get(k, 0))
-                        for (k, v), is_done in zip(items, done_flags)
+                        for (k, v), is_done in zip(items, done_flags, strict=True)
                         if not is_done and v.strip()
                     ]
                     latest_worker = (

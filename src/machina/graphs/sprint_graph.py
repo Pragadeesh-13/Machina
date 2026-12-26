@@ -1836,25 +1836,111 @@ def build_sprint_graph(
                                     await store.record_gate_run(reverify_gate)
                                     reverify_passed = bool(reverify_gate.passed)
                                     reverify_trace = str(reverify_gate.sanitized_trace or "")[:600]
-                                keep_cleanup = (
-                                    reverify_passed
-                                    and after_slop.score < current_best_slop.score
+                                keep_cleanup = reverify_passed and (
+                                    after_slop.score < current_best_slop.score
+                                    or (
+                                        slop_attempt > 1
+                                        and any_accepted
+                                        and after_slop.score <= current_best_slop.score
+                                    )
                                 )
 
                             if keep_cleanup:
                                 any_accepted = True
                                 current_best_slop = after_slop
                                 current_best_sha = await asyncio.to_thread(_snapshot_green)
-                                if not after_slop.triggered:
-                                    break
-                                if slop_attempt < 2:
-                                    active_feedback = (
-                                        f"{reviewer_feedback}\n\n"
-                                        f"Attempt {slop_attempt} improved slop score "
-                                        f"({initial_slop.score} -> {after_slop.score}), "
-                                        "but remaining static slop findings must still be resolved:\n"
-                                        f"{after_slop.format_summary()}"
+                                if slop_attempt < 2 and not await _is_aborted(run_id):
+                                    # Ask Beyonder to re-review the refactored code after tests pass
+                                    # to decide if a 2nd polish pass is needed or if it is LGTM.
+                                    await _update_task_status(
+                                        run_id,
+                                        task_id,
+                                        f"Beyonder re-reviewing refactored code (pass {slop_attempt}/2)…",
                                     )
+                                    prev_rerev_id = ""
+                                    if code_review_thread_id:
+                                        with contextlib.suppress(Exception):
+                                            prev_rr = await rt.snapshot(code_review_thread_id)
+                                            prev_rerev_id = str(
+                                                getattr(prev_rr, "latest_run_id", "") or ""
+                                            )
+                                    rerev_prompt = (
+                                        f"Pass {slop_attempt}/2 refactoring for task `{task_id}` "
+                                        f"of run `{run_id}` PASSED all Docker DoD & holdout tests "
+                                        f"(slop score: {initial_slop.score} -> {after_slop.score}).\n\n"
+                                        f"Inspect the refactored files in `{worktree_path}` "
+                                        f"(allowed_files={allowed_list}).\n"
+                                        "If the code is now clean and ready to merge, reply with "
+                                        "ONLY `LGTM`.\n"
+                                        "Otherwise, reply with a concise bulleted list of the final "
+                                        "changes Exec should make in pass 2/2."
+                                    )
+                                    rerev_feedback = ""
+                                    try:
+                                        rerev_disp = await rt.dispatch(
+                                            repo_path=repo_path,
+                                            title=f"[beyonder {task_id}] {(run.title or run_id)[:32]}",
+                                            prompt_text=rerev_prompt,
+                                            existing_thread_id=code_review_thread_id or None,
+                                            provider=provider,
+                                            model=model,
+                                            thought_option_id=thought_option_id,
+                                            thought_level=thought_level,
+                                        )
+                                        rerev_tid = str(
+                                            rerev_disp.thread_id or code_review_thread_id or ""
+                                        )
+                                        if rerev_tid:
+                                            code_review_thread_id = rerev_tid
+                                            rerev_snap = await rt.wait(
+                                                rerev_tid,
+                                                timeout_seconds=timeout,
+                                                poll_interval=poll_interval,
+                                                abort_check=lambda: _is_aborted(run_id),
+                                                reason=f"Machina run aborted during Beyonder re-review for {task_id}",
+                                                previous_run_id=prev_rerev_id,
+                                            )
+                                            if rerev_snap.is_success:
+                                                rerev_feedback = _extract_last_assistant_text(
+                                                    getattr(rerev_snap, "raw", None)
+                                                ).strip()
+                                    except T3ThreadCancelled as exc:
+                                        return {
+                                            "status": "aborted",
+                                            "task_results": [
+                                                {
+                                                    "task_id": task_id,
+                                                    "status": "aborted",
+                                                    "attempts": attempt,
+                                                    "thread_ids": thread_ids,
+                                                    "error": str(exc),
+                                                }
+                                            ],
+                                        }
+                                    except Exception:  # noqa: BLE001
+                                        rerev_feedback = ""
+
+                                    rerev_low = rerev_feedback.lower().strip(" .!`*")
+                                    is_lgtm = (
+                                        not rerev_low
+                                        or rerev_low == "lgtm"
+                                        or rerev_low.startswith("lgtm")
+                                        or "no further changes" in rerev_low
+                                    )
+                                    if is_lgtm and not after_slop.triggered:
+                                        break
+                                    if is_lgtm and after_slop.triggered:
+                                        active_feedback = (
+                                            f"{reviewer_feedback}\n\n"
+                                            f"Attempt {slop_attempt} improved slop score "
+                                            f"({initial_slop.score} -> {after_slop.score}), "
+                                            "but remaining static slop findings must still be resolved:\n"
+                                            f"{after_slop.format_summary()}"
+                                        )
+                                    else:
+                                        active_feedback = rerev_feedback
+                                elif not after_slop.triggered:
+                                    break
                             else:
                                 await asyncio.to_thread(_revert_to, current_best_sha)
                                 last_reason = (

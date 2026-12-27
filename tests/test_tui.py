@@ -5635,3 +5635,361 @@ async def test_ask_conversation_strips_system_prompt_dedupes_user_and_streams_fu
         assert "Full detailed answer here." in rendered
 
 
+def _build_valid_rgb_png(width: int = 32, height: int = 18) -> bytes:
+    import struct
+    import zlib
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    raw_rows = b"".join(b"\x00" + (b"\x8b\x5c\xf6" * width) for _ in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw_rows))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _install_sixel_test_stubs(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Install minimal PIL + textual_image.widget.SixelImage stubs when absent on host."""
+    import struct
+    import sys
+    import types
+    from typing import Self
+
+    from rich.text import Text
+    from textual.widget import Widget
+
+    mounted_images: list[object] = []
+
+    class _StubImage:
+        def __init__(self, data: bytes) -> None:
+            if not data.startswith(b"\x89PNG\r\n\x1a\n") or b"IEND" not in data:
+                raise OSError("invalid PNG")
+            ihdr_idx = data.find(b"IHDR")
+            self.size = struct.unpack(">II", data[ihdr_idx + 4 : ihdr_idx + 12])
+
+        def load(self) -> None:
+            return None
+
+        def copy(self) -> Self:
+            return self
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _StubSixelImage(Widget):
+        def __init__(self, image: object) -> None:
+            super().__init__()
+            self._image = image
+            mounted_images.append(image)
+
+        @property
+        def image(self) -> object:
+            return self._image
+
+        @image.setter
+        def image(self, value: object) -> None:
+            self._image = value
+            mounted_images.append(value)
+
+        def render(self) -> Text:
+            return Text("")
+
+    try:
+        import PIL.Image  # noqa: F401
+        import textual_image.widget  # noqa: F401
+        has_real_deps = True
+    except ImportError:
+        has_real_deps = False
+    if has_real_deps:
+        # Avoid subclassing SixelImage (its __init_subclass__ requires Renderable).
+        import textual_image.widget as real_ti_widget
+
+        orig_sixel = real_ti_widget.SixelImage
+        orig_init = orig_sixel.__init__
+        orig_setattr = orig_sixel.__setattr__
+        in_init = False
+
+        def _counting_init(
+            self: object, image: object = None, *args: object, **kwargs: object
+        ) -> None:
+            nonlocal in_init
+            mounted_images.append(image)
+            in_init = True
+            try:
+                orig_init(self, image, *args, **kwargs)
+            finally:
+                in_init = False
+
+        def _counting_setattr(self: object, name: str, value: object) -> None:
+            if name == "image" and not in_init:
+                mounted_images.append(value)
+            orig_setattr(self, name, value)
+
+        monkeypatch.setattr(orig_sixel, "__init__", _counting_init)
+        monkeypatch.setattr(orig_sixel, "__setattr__", _counting_setattr)
+        return mounted_images
+
+    image_mod = types.ModuleType("PIL.Image")
+    image_mod.open = lambda buf: _StubImage(buf.read())  # type: ignore[attr-defined]
+    pil_mod = types.ModuleType("PIL")
+    pil_mod.Image = image_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PIL", pil_mod)
+    monkeypatch.setitem(sys.modules, "PIL.Image", image_mod)
+
+    ti_widget_mod = types.ModuleType("textual_image.widget")
+    ti_widget_mod.SixelImage = _StubSixelImage  # type: ignore[attr-defined]
+    ti_mod = types.ModuleType("textual_image")
+    ti_mod.widget = ti_widget_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "textual_image", ti_mod)
+    monkeypatch.setitem(sys.modules, "textual_image.widget", ti_widget_mod)
+    return mounted_images
+
+
+@pytest.mark.asyncio
+async def test_sixel_recording_row_renders_under_orchestrator_grid_and_preframe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4.1 & AC-4.2: Recording row + caption stay visible with orchestrator grid; preview hidden pre-frame."""
+    from rich.console import Console
+    from rich.text import Text
+
+    from machina.sixel_preview import SixelCapability
+
+    store = InMemoryStore()
+    run = await store.create_run(
+        RunRecord(
+            id="run-sixel-grid",
+            title="Orchestrator video",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="main",
+            status=RunStatus.RUNNING,
+            baseline_metrics={
+                "demo_recording": True,
+                "planning_workers": {"pr-video": "Recording: Login flow…"},
+            },
+        )
+    )
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        sixel_capability_checker=lambda: SixelCapability(
+            supported=True, reason="ok", terminal="Windows Terminal", backend="textual-image"
+        ),
+    )
+    monkeypatch.setattr(
+        app,
+        "_build_orchestrator_grid",
+        lambda _active, _avail_w: Text("ORCHESTRATOR_GRID_MOCK"),
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await app._poll_live()
+        await pilot.pause()
+
+        c = Console(width=120, record=True)
+        c.print(app.query_one("#live-board", Static).content)
+        board = c.export_text()
+        assert "ORCHESTRATOR_GRID_MOCK" in board
+        assert board.count("Recording video…") == 1
+        assert "Recording: Login flow…" in board
+        assert app.query_one("#live-video-preview").display is False
+        assert app.query_one("#live-board-tail").display is False
+
+
+@pytest.mark.asyncio
+async def test_sixel_unsupported_fails_loudly_without_halfblock_fallback(
+    tmp_path: Path,
+) -> None:
+    """AC-4.4: Unsupported Sixel renders loud #f38ba8 error and never falls back to half-blocks."""
+    from rich.console import Console
+
+    from machina.sixel_preview import SixelCapability
+
+    reason = "Sixel live preview requires Windows Terminal 1.22+; half-block fallback is disabled."
+    store = InMemoryStore()
+    run = await store.create_run(
+        RunRecord(
+            id="run-sixel-nosupp",
+            title="No sixel run",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="main",
+            status=RunStatus.RUNNING,
+            baseline_metrics={"demo_recording": True, "demo_status": "Launching demo…"},
+        )
+    )
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        sixel_capability_checker=lambda: SixelCapability(supported=False, reason=reason),
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await app._poll_live()
+        await pilot.pause()
+
+        c = Console(width=120, record=True)
+        c.print(app.query_one("#live-board", Static).content)
+        board = c.export_text()
+        assert "Recording video…" in board
+        assert "Launching demo…" in board
+        assert reason in " ".join(board.split())
+        assert "▀" not in board and "▄" not in board
+        assert app.query_one("#live-video-preview").display is False
+        assert app.query_one("#live-board-tail").display is False
+
+
+@pytest.mark.asyncio
+async def test_sixel_live_preview_lifecycle_shimmer_resize_tab_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4.3 & AC-4.5: mtime gating, render-key hygiene, shimmer stability, resize, tab switch, and end cleanup."""
+    import os
+
+    from machina.config import demos_dir
+    from machina.sixel_preview import LIVE_PREVIEW_FILENAME, SixelCapability
+
+    mounted_images = _install_sixel_test_stubs(monkeypatch)
+    store = InMemoryStore()
+    run = await store.create_run(
+        RunRecord(
+            id="run-sixel-live",
+            title="Live Sixel preview",
+            repo_path=str(tmp_path),
+            profile=RunProfile.FEATURE,
+            base_commit="abc1234",
+            integration_branch="main",
+            status=RunStatus.RUNNING,
+            baseline_metrics={
+                "demo_recording": True,
+                "planning_workers": {"pr-video": "Recording: Feature flow…"},
+            },
+        )
+    )
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        sixel_capability_checker=lambda: SixelCapability(
+            supported=True, reason="ok", terminal="Windows Terminal", backend="textual-image"
+        ),
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._new_run_page = False
+        app.active_run_id = run.id
+        await app._refresh_state(force=True)
+        await pilot.pause()
+
+        preview = app.query_one("#live-video-preview")
+        tail = app.query_one("#live-board-tail", Static)
+        assert preview.display is False
+
+        preview_dir = demos_dir(tmp_path, run.id)
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        preview_path = preview_dir / LIVE_PREVIEW_FILENAME
+        png_bytes = _build_valid_rgb_png(32, 18)
+        preview_path.write_bytes(png_bytes)
+
+        base_key = app._active_run_render_key(app._active_run())  # type: ignore[arg-type]
+        await app._poll_live()
+        await pilot.pause()
+        await pilot.pause()
+        assert preview.display is True
+        assert tail.display is True
+        assert len(mounted_images) == 1
+        board = app.query_one("#live-board", Static)
+        from machina.sixel_preview import compute_preview_box_size
+
+        valid_sizes = {
+            compute_preview_box_size(board.size.width),
+            compute_preview_box_size(board.size.width - 4),
+        }
+        assert (preview.size.width, preview.size.height) in valid_sizes
+        first_mtime = app._live_preview_mtime_ns
+        assert first_mtime is not None
+        # _active_run_render_key must NOT contain preview mtime_ns or raw bytes
+        after_key = app._active_run_render_key(app._active_run())  # type: ignore[arg-type]
+        assert after_key == base_key
+        assert str(first_mtime) not in str(after_key)
+
+        # Polling again with identical mtime_ns skips re-decode/re-render
+        await app._poll_live()
+        await pilot.pause()
+        assert len(mounted_images) == 1
+
+        # Shimmer tick never clears or refreshes unchanged preview widget
+        refresh_calls = 0
+        real_refresh = preview.refresh
+
+        def _counting_refresh(*args: object, **kwargs: object) -> object:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            return real_refresh(*args, **kwargs)
+
+        monkeypatch.setattr(preview, "refresh", _counting_refresh)
+        app._tick_shimmer()
+        await pilot.pause()
+        assert refresh_calls == 0
+
+        # New mtime_ns updates frame cleanly
+        newer_ns = first_mtime + 2_000_000
+        os.utime(preview_path, ns=(newer_ns, newer_ns))
+        await app._poll_live()
+        await pilot.pause()
+        assert len(mounted_images) == 2
+        assert app._live_preview_mtime_ns == newer_ns
+
+        # Resize recomputes 16:9 box dimensions cleanly to match new board width
+        old_size = preview.box_size
+        await pilot.resize_terminal(160, 44)
+        await pilot.pause()
+        await pilot.pause()
+        assert preview.box_size != old_size
+        resized_valid_sizes = {
+            compute_preview_box_size(board.size.width),
+            compute_preview_box_size(board.size.width - 4),
+        }
+        assert (preview.size.width, preview.size.height) in resized_valid_sizes
+
+        # Switching away from Overview clears and hides preview & tail
+        app.action_set_tab("events")
+        await pilot.pause()
+        assert preview.display is False
+        assert tail.display is False
+        assert app._live_preview_mtime_ns is None
+
+        # Return to overview, re-show preview, then end recording -> clears & hides
+        app.action_set_tab("overview")
+        await app._poll_live()
+        await pilot.pause()
+        assert preview.display is True
+
+        run.baseline_metrics = {"demo_recording": False, "demo_recorded": True}
+        run.status = RunStatus.COMPLETED
+        await store.create_run(run)
+        # Even _refresh_state(force=True) alone (without _poll_live) clears & hides preview.
+        await app._refresh_state(force=True)
+        await pilot.pause()
+        assert preview.display is False
+        assert tail.display is False
+        assert app._live_preview_mtime_ns is None

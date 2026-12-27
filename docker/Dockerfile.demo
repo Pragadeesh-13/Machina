@@ -8,6 +8,7 @@ ENV PIP_NO_CACHE_DIR=1 \
     COLORTERM=truecolor \
     FORCE_COLOR=1
 
+# ffmpeg emits scaled 16:9 PNG live_preview.png frames; pillow supports PNG validation.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git \
@@ -20,7 +21,7 @@ RUN apt-get update \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --upgrade pip \
-    && pip install playwright textual-serve pytest pytest-asyncio \
+    && pip install "pillow>=10.4.0" playwright textual-serve pytest pytest-asyncio \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 

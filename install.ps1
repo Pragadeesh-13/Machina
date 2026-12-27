@@ -41,15 +41,24 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to install Machina via uv tool."
 }
 
+# 4b. Verify strict native Sixel preview dependencies (no half-block fallback)
+$toolPy = Join-Path $env:APPDATA "uv\tools\machina\Scripts\python.exe"
+if (-not (Test-Path $toolPy)) {
+    $toolPy = Join-Path $env:LOCALAPPDATA "uv\tools\machina\Scripts\python.exe"
+}
+if (Test-Path $toolPy) {
+    Write-Host "Verifying Sixel preview dependencies (Pillow, textual-image)..." -ForegroundColor Cyan
+    & $toolPy -c "import PIL; from textual_image.widget import SixelImage"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Missing required Sixel dependency (Pillow / textual-image). Half-block fallback is disabled."
+    }
+}
+
 # 5. Install Playwright Chromium browser for PR demo video recording (best-effort)
 Write-Host "Installing Playwright Chromium browser..." -ForegroundColor Cyan
 $prevErrPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-    $toolPy = Join-Path $env:APPDATA "uv\tools\machina\Scripts\python.exe"
-    if (-not (Test-Path $toolPy)) {
-        $toolPy = Join-Path $env:LOCALAPPDATA "uv\tools\machina\Scripts\python.exe"
-    }
     if (Test-Path $toolPy) {
         & $toolPy -m playwright install chromium 2>$null | Out-Null
     }

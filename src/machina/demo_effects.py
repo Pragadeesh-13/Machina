@@ -532,6 +532,27 @@ def attach_cinematic_effects(
         zoom_duration_ms=zoom_duration_ms,
     )
     page.add_init_script(script)
+    # Expose textual-serve's closure-scoped xterm.js Terminal instance so TerminalDriver
+    # can read the exact character grid without pixel guessing.
+    if hasattr(page, "route"):
+        def _expose_textual_xterm(route: Any) -> None:
+            try:
+                resp = route.fetch()
+                body = resp.text()
+                if "this.terminal.open(" in body and "__machinaXterm" not in body:
+                    body = body.replace(
+                        "this.terminal.open(",
+                        "(window.__machinaXterm=this.terminal).open(",
+                        1,
+                    )
+                route.fulfill(response=resp, body=body)
+            except Exception:  # noqa: BLE001
+                route.continue_()
+
+        try:
+            page.route("**/textual.js*", _expose_textual_xterm)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Skipping textual.js route hook: %s", exc)
     try:
         page.evaluate(script)
     except Exception as exc:  # noqa: BLE001
@@ -699,6 +720,9 @@ class CinematicPointer:
 
 _READ_XTERM_SNAPSHOT_JS = """() => {
   function findXtermInstance() {
+    if (window.__machinaXterm && window.__machinaXterm.buffer && window.__machinaXterm.buffer.active) {
+      return window.__machinaXterm;
+    }
     if (window.term && window.term.buffer && window.term.buffer.active) {
       return window.term;
     }

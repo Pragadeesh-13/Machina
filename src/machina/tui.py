@@ -3933,7 +3933,7 @@ class MachinaTUI(App[None]):
         end_line = max(start_line, txt.plain.count("\n") - 1)
         self._sidebar_run_lines.append((start_line, end_line, r.id))
 
-    def _append_sidebar_system_section(self, txt: Text) -> None:
+    def _append_sidebar_system_section(self, txt: Text, *, sb_width: int = 34) -> None:
         """Append the SYSTEM health rows (Postgres, Start PG action, Docker, Git Sync)."""
         txt.append("SYSTEM\n", style="bold #a78bfa")
         pg_style = "#a6e3a1" if self.pg_online else "#f38ba8"
@@ -3957,6 +3957,8 @@ class MachinaTUI(App[None]):
         self._sidebar_git_sync_line = txt.plain.count("\n")
         git_status = self._git_sync_status
         git_label = format_git_sync_label(git_status, syncing=self._git_syncing)
+        max_git_cols = max(8, sb_width - 10)
+        git_label = _truncate_to_cells(git_label, max_git_cols)
         git_style = self._git_sync_style(git_status)
         txt.append("● ", style=git_style)
         txt.append("Git ", style="#e4e4e7")
@@ -3998,13 +4000,6 @@ class MachinaTUI(App[None]):
         self._last_sidebar_key = render_key
 
         txt = Text(no_wrap=True, overflow="ellipsis")
-        self._append_sidebar_system_section(txt)
-        ongoing, completed = self._partition_runs()
-        active = self._active_run()
-        self._sidebar_run_lines = []
-        self._sidebar_delete_lines = []
-        self._sidebar_ongoing_header_line = None
-        self._sidebar_completed_header_line = None
         try:
             sidebar = self.query_one("#sidebar")
             sidebar_content = self.query_one("#sidebar-content", Static)
@@ -4012,6 +4007,13 @@ class MachinaTUI(App[None]):
             sb_width = content_width if content_width > 0 else max(24, sidebar.size.width) - 5
         except Exception:  # noqa: BLE001
             sb_width = 25
+        self._append_sidebar_system_section(txt, sb_width=sb_width)
+        ongoing, completed = self._partition_runs()
+        active = self._active_run()
+        self._sidebar_run_lines = []
+        self._sidebar_delete_lines = []
+        self._sidebar_ongoing_header_line = None
+        self._sidebar_completed_header_line = None
 
         self._append_sidebar_run_group(
             txt,

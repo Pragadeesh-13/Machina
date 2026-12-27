@@ -3104,8 +3104,16 @@ class MachinaTUI(App[None]):
         preview.display = True
         if first_frame:
             self._render_live_board(force=True)
-            # Re-measure after layout settles in case a vertical scrollbar appears.
-            self.call_after_refresh(self._resize_live_video_preview)
+            # Re-measure after layout settles in case a vertical scrollbar appears,
+            # and scroll the full 16:9 Sixel preview box into view so it isn't clipped.
+            def _after_first_frame() -> None:
+                self._resize_live_video_preview()
+                with contextlib.suppress(Exception):
+                    self.query_one("#live-video-preview", _SixelLivePreview).scroll_visible(
+                        animate=False
+                    )
+
+            self.call_after_refresh(_after_first_frame)
 
     async def _poll_live(self) -> None:
         if self._setup_gate_active or not self.is_mounted:
@@ -12218,6 +12226,10 @@ def run_tui(repo_path: Path | None = None) -> None:
     """Launch the interactive Machina TUI."""
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    # Pre-import textual_image before Textual owns stdin so its one-time DA1 Sixel
+    # capability query completes cleanly and never leaks escape replies into `#prompt-box`.
+    with contextlib.suppress(Exception):
+        import textual_image.widget  # noqa: F401
     _install_windows_webdriver_esc_fix()
     _install_t3_terminal_mouse_fix()
     MachinaTUI(repo_path=repo_path).run()

@@ -44,6 +44,7 @@ class DefaultsConfig(BaseModel):
     t3_tester_thread_id: str | None = None
     t3_exec_thread_id: str | None = None
     t3_review_thread_id: str | None = None
+    t3_ask_thread_id: str | None = None
 
 
 class DemoConfig(BaseModel):

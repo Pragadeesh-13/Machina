@@ -83,6 +83,86 @@ def test_defaults_t3_plan_and_exec_threads_roundtrip(tmp_path: Path) -> None:
     assert partial.defaults.t3_exec_thread_id is None
 
 
+def test_defaults_t3_ask_thread_id_roundtrip(tmp_path: Path) -> None:
+    import yaml
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    cfg = detect_repo_config(tmp_path)
+    assert cfg.defaults.t3_ask_thread_id is None
+
+    cfg.defaults.max_retries = 2
+    cfg.defaults.max_parallel_tasks = 4
+    cfg.defaults.base_branch = "develop"
+    cfg.defaults.t3_provider = "antigravity"
+    cfg.defaults.t3_model = "gemini-4-neon"
+    cfg.defaults.t3_thought_level = "high"
+    cfg.defaults.t3_plan_thread_id = "plan-1"
+    cfg.defaults.t3_tester_thread_id = "tester-2"
+    cfg.defaults.t3_exec_thread_id = "exec-3"
+    cfg.defaults.t3_review_thread_id = "review-4"
+    cfg.defaults.t3_ask_thread_id = "ask-thread-42"
+
+    saved_path = save_config(tmp_path, cfg)
+    raw = yaml.safe_load(saved_path.read_text(encoding="utf-8"))
+    assert raw["defaults"]["t3_ask_thread_id"] == "ask-thread-42"
+
+    loaded = load_config(tmp_path)
+    assert loaded.defaults.t3_ask_thread_id == "ask-thread-42"
+    assert loaded.defaults.max_retries == 2
+    assert loaded.defaults.max_parallel_tasks == 4
+    assert loaded.defaults.base_branch == "develop"
+    assert loaded.defaults.t3_provider == "antigravity"
+    assert loaded.defaults.t3_model == "gemini-4-neon"
+    assert loaded.defaults.t3_thought_level == "high"
+    assert loaded.defaults.t3_plan_thread_id == "plan-1"
+    assert loaded.defaults.t3_tester_thread_id == "tester-2"
+    assert loaded.defaults.t3_exec_thread_id == "exec-3"
+    assert loaded.defaults.t3_review_thread_id == "review-4"
+
+    loaded.defaults.t3_ask_thread_id = None
+    save_config(tmp_path, loaded)
+
+    cleared_raw = yaml.safe_load(saved_path.read_text(encoding="utf-8"))
+    assert "t3_ask_thread_id" not in cleared_raw["defaults"]
+
+    cleared = load_config(tmp_path)
+    assert cleared.defaults.t3_ask_thread_id is None
+    assert cleared.defaults.t3_plan_thread_id == "plan-1"
+    assert cleared.defaults.t3_tester_thread_id == "tester-2"
+    assert cleared.defaults.t3_exec_thread_id == "exec-3"
+    assert cleared.defaults.t3_review_thread_id == "review-4"
+
+
+def test_defaults_t3_ask_thread_id_legacy_and_null_yaml(tmp_path: Path) -> None:
+    cfg_file = tmp_path / ".machina" / "config.yaml"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+
+    legacy_yaml = (
+        "version: 1\n"
+        "defaults:\n"
+        "  max_retries: 1\n"
+        "  max_parallel_tasks: 2\n"
+        "  base_branch: main\n"
+        "  t3_plan_thread_id: plan-legacy\n"
+        "  t3_tester_thread_id: tester-legacy\n"
+        "  t3_exec_thread_id: exec-legacy\n"
+        "  t3_review_thread_id: review-legacy\n"
+    )
+    cfg_file.write_text(legacy_yaml, encoding="utf-8")
+
+    loaded = load_config(tmp_path)
+    assert loaded.defaults.t3_ask_thread_id is None
+    assert loaded.defaults.t3_plan_thread_id == "plan-legacy"
+    assert loaded.defaults.t3_tester_thread_id == "tester-legacy"
+    assert loaded.defaults.t3_exec_thread_id == "exec-legacy"
+    assert loaded.defaults.t3_review_thread_id == "review-legacy"
+
+    cfg_file.write_text(legacy_yaml + "  t3_ask_thread_id: null\n", encoding="utf-8")
+    loaded_null = load_config(tmp_path)
+    assert loaded_null.defaults.t3_ask_thread_id is None
+    assert loaded_null.defaults.t3_plan_thread_id == "plan-legacy"
+
+
 def test_defaults_t3_thought_level_roundtrip(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
     cfg = detect_repo_config(tmp_path)

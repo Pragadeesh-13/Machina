@@ -1654,6 +1654,11 @@ def record_run_demos(
             err = ""
             try:
                 if recorder == "exec_thread":
+                    if config.demo.use_docker:
+                        from machina.sandbox.demo_sandbox import ensure_demo_image
+
+                        with suppress(Exception):
+                            ensure_demo_image(image=config.demo.docker_image)
                     recorded, err = _record_via_exec_thread(
                         worktree_path=wt_path,
                         out_path=out_path,

@@ -889,4 +889,333 @@ def test_record_run_demos_fails_loudly_when_docker_offline_no_host_fallback(
     assert "fallback is disabled" in artifacts[0].notes
 
 
+def test_live_preview_constants() -> None:
+    from machina.sandbox import demo_sandbox
+
+    assert demo_sandbox.LIVE_PREVIEW_FILENAME == "live_preview.png"
+    assert demo_sandbox.DEFAULT_PREVIEW_WIDTH == 800
+    assert demo_sandbox.DEFAULT_PREVIEW_HEIGHT == 450
+    assert demo_sandbox.DEFAULT_PREVIEW_FPS == 3
+
+
+def test_publish_preview_frame_atomic_boundaries_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+    import re as _re
+
+    from machina.sandbox import demo_sandbox
+
+    missing_src = tmp_path / "missing.png"
+    dst = tmp_path / "nested" / "live_preview.png"
+    assert demo_sandbox.publish_preview_frame_atomic(missing_src, dst) is False
+    assert not dst.exists()
+    assert not dst.parent.exists()
+
+    # 0-byte source does not create or overwrite dst
+    empty_src = tmp_path / "empty.png"
+    empty_src.write_bytes(b"")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(b"existing-frame")
+    assert demo_sandbox.publish_preview_frame_atomic(empty_src, dst) is False
+    assert dst.read_bytes() == b"existing-frame"
+    assert list(dst.parent.glob(".live_preview.*.tmp")) == []
+
+    # Valid non-empty frame creates missing parent dir and leaves zero .tmp files
+    nested_dst = tmp_path / "auto" / "dir" / "live_preview.png"
+    src = tmp_path / "frame.png"
+    payload = b"\x89PNG\r\n\x1a\nvalid-frame-bytes"
+    src.write_bytes(payload)
+
+    real_replace = _os.replace
+    seen_tmp_names: list[str] = []
+
+    def _spy_replace(a: str | Path, b: str | Path) -> None:
+        seen_tmp_names.append(Path(a).name)
+        assert Path(a).parent == nested_dst.parent
+        assert Path(a).read_bytes() == payload
+        real_replace(a, b)
+
+    monkeypatch.setattr(demo_sandbox.os, "replace", _spy_replace)
+    assert demo_sandbox.publish_preview_frame_atomic(src, nested_dst) is True
+    assert nested_dst.read_bytes() == payload
+    assert list(nested_dst.parent.glob(".live_preview.*.tmp")) == []
+    assert len(seen_tmp_names) == 1
+    assert _re.fullmatch(rf"\.live_preview\.{_os.getpid()}\.[0-9a-f]{{8}}\.tmp", seen_tmp_names[0])
+
+    # Transient PermissionError retries and succeeds
+    calls = {"n": 0}
+
+    def _flaky_replace(a: str | Path, b: str | Path) -> None:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError("locked by host reader")
+        real_replace(a, b)
+
+    monkeypatch.setattr(demo_sandbox.os, "replace", _flaky_replace)
+    payload2 = b"\x89PNG\r\n\x1a\nsecond-frame"
+    src.write_bytes(payload2)
+    assert (
+        demo_sandbox.publish_preview_frame_atomic(src, nested_dst, retries=3, retry_delay=0.0)
+        is True
+    )
+    assert calls["n"] == 3
+    assert nested_dst.read_bytes() == payload2
+    assert list(nested_dst.parent.glob(".live_preview.*.tmp")) == []
+
+    # Persistent OSError cleans up temp file, preserves previous dst, returns False
+    fail_calls = {"n": 0}
+
+    def _always_fail(a: str | Path, b: str | Path) -> None:
+        fail_calls["n"] += 1
+        raise OSError("persistent bind-mount error")
+
+    monkeypatch.setattr(demo_sandbox.os, "replace", _always_fail)
+    src.write_bytes(b"\x89PNG\r\n\x1a\nthird-frame")
+    assert (
+        demo_sandbox.publish_preview_frame_atomic(src, nested_dst, retries=3, retry_delay=0.0)
+        is False
+    )
+    assert fail_calls["n"] == 3
+    assert nested_dst.read_bytes() == payload2
+    assert list(nested_dst.parent.glob(".live_preview.*.tmp")) == []
+
+
+def test_cleanup_preview_files_boundaries_and_locked_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from machina.sandbox import demo_sandbox
+
+    # Missing dir -> 0 without raising
+    assert demo_sandbox.cleanup_preview_files(tmp_path / "does-not-exist") == 0
+
+    out_dir = tmp_path / "demo_out"
+    out_dir.mkdir()
+    assert demo_sandbox.cleanup_preview_files(out_dir) == 0
+
+    # Deletes live_preview.png + 2 .live_preview.*.tmp files, keeps after.mp4
+    mp4 = out_dir / "after.mp4"
+    mp4.write_bytes(b"mp4-data")
+    preview = out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME
+    preview.write_bytes(b"png-data")
+    tmp1 = out_dir / ".live_preview.101.aaaabbbb.tmp"
+    tmp2 = out_dir / ".live_preview.102.ccccdddd.tmp"
+    tmp1.write_bytes(b"t1")
+    tmp2.write_bytes(b"t2")
+
+    assert demo_sandbox.cleanup_preview_files(out_dir, retries=2, retry_delay=0.0) == 3
+    assert mp4.exists()
+    assert not preview.exists()
+    assert not tmp1.exists()
+    assert not tmp2.exists()
+
+    # One locked file skipped across retries; remaining files still deleted
+    preview.write_bytes(b"png-data")
+    locked = out_dir / ".live_preview.200.locked01.tmp"
+    locked.write_bytes(b"locked")
+    removable = out_dir / ".live_preview.201.delete01.tmp"
+    removable.write_bytes(b"ok")
+
+    real_unlink = Path.unlink
+    locked_attempts = {"n": 0}
+
+    def _mock_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == locked:
+            locked_attempts["n"] += 1
+            raise PermissionError("file locked")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _mock_unlink)
+    assert demo_sandbox.cleanup_preview_files(out_dir, retries=3, retry_delay=0.0) == 2
+    assert locked_attempts["n"] == 3
+    assert locked.exists()
+    assert not preview.exists()
+    assert not removable.exists()
+    assert mp4.exists()
+
+
+def test_xvfb_recorder_live_preview_lifecycle_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import time
+
+    from machina.sandbox import demo_sandbox
+
+    out_dir = tmp_path / "demo_out"
+    out_mp4 = out_dir / "after.mp4"
+    spawned: list[dict[str, object]] = []
+    staging_paths: list[Path] = []
+
+    class _FakeProc:
+        def __init__(self, argv: list[str], **kwargs: object) -> None:
+            self.argv = argv
+            self.kwargs = kwargs
+            self.stdin = io.BytesIO() if kwargs.get("stdin") == subprocess.PIPE else None
+            self.stdout = None
+            self.stderr = io.BytesIO() if kwargs.get("stderr") == subprocess.PIPE else None
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+            self.wait_timeouts: list[float | None] = []
+            self._rc: int | None = None
+            # For preview ffmpeg, emit a staging PNG right away so publisher thread publishes it.
+            if "-update" in argv:
+                st_path = Path(argv[-1])
+                staging_paths.append(st_path)
+                st_path.write_bytes(b"\x89PNG\r\n\x1a\nfake-preview")
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waited = True
+            self.wait_timeouts.append(timeout)
+            self._rc = 0
+            return 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def send_signal(self, sig: int) -> None:
+            pass
+
+        def kill(self) -> None:
+            self.killed = True
+            self._rc = -9
+
+    def _fake_popen(argv: list[str], **kwargs: object) -> _FakeProc:
+        proc = _FakeProc(argv, **kwargs)
+        spawned.append({"argv": argv, "kwargs": kwargs, "proc": proc})
+        return proc
+
+    monkeypatch.setattr(demo_sandbox.subprocess, "Popen", _fake_popen)
+
+    # Normal exit: publishes preview while active, cleans up everything in finally
+    with demo_sandbox.xvfb_recorder(out_mp4, display=":99") as target:
+        assert target == out_mp4
+        # Wait briefly for publisher thread to flush staging PNG into demo_out
+        deadline = time.monotonic() + 2.0
+        preview_file = out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME
+        while not preview_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert preview_file.exists()
+        assert preview_file.read_bytes() == b"\x89PNG\r\n\x1a\nfake-preview"
+        # Simulate a leftover temp file to verify cleanup
+        (out_dir / ".live_preview.999.leftover.tmp").write_bytes(b"stray")
+
+    assert len(spawned) == 2
+    primary_argv = list(spawned[0]["argv"])  # type: ignore[arg-type]
+    primary_kwargs = dict(spawned[0]["kwargs"])  # type: ignore[arg-type]
+    preview_argv = list(spawned[1]["argv"])  # type: ignore[arg-type]
+    preview_kwargs = dict(spawned[1]["kwargs"])  # type: ignore[arg-type]
+    primary_proc = spawned[0]["proc"]
+    preview_proc = spawned[1]["proc"]
+
+    # Primary MP4 encoding flags untouched
+    assert "libx264" in primary_argv
+    assert "veryfast" in primary_argv
+    assert "20" in primary_argv
+    assert "yuv420p" in primary_argv
+    assert "+faststart" in primary_argv
+    assert primary_kwargs["stdin"] == subprocess.PIPE
+
+    # Secondary preview tap uses DEVNULL stdin, lanczos 800x450 scale, local staging path
+    assert preview_kwargs["stdin"] == subprocess.DEVNULL
+    assert "scale=800:450:flags=lanczos" in preview_argv
+    assert "3" in preview_argv
+    assert "-update" in preview_argv
+    assert len(staging_paths) == 1
+    assert staging_paths[0].parent != out_dir
+    assert not staging_paths[0].exists()
+
+    assert preview_proc.terminated is True  # type: ignore[attr-defined]
+    assert preview_proc.waited is True  # type: ignore[attr-defined]
+    assert preview_proc.wait_timeouts == [3.0]  # type: ignore[attr-defined]
+    assert primary_proc.waited is True  # type: ignore[attr-defined]
+    assert not (out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME).exists()
+    assert list(out_dir.glob(".live_preview.*.tmp")) == []
+
+    # Exception mid-recording still cleans up preview and temp files
+    spawned.clear()
+    staging_paths.clear()
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        demo_sandbox.xvfb_recorder(out_mp4, display=":99"),
+    ):
+            deadline = time.monotonic() + 2.0
+            while not (out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME).exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise RuntimeError("boom")
+
+    assert len(spawned) == 2
+    assert not staging_paths[0].exists()
+    assert not (out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME).exists()
+    assert list(out_dir.glob(".live_preview.*.tmp")) == []
+
+
+def test_xvfb_recorder_disabled_and_spawn_failure_never_abort_mp4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from machina.sandbox import demo_sandbox
+
+    out_dir = tmp_path / "demo_out"
+    out_mp4 = out_dir / "after.mp4"
+    spawned: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stderr = io.BytesIO()
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def send_signal(self, sig: int) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    def _fake_popen(argv: list[str], **kwargs: object) -> _FakeProc:
+        spawned.append(argv)
+        return _FakeProc()
+
+    monkeypatch.setattr(demo_sandbox.subprocess, "Popen", _fake_popen)
+
+    # Disabled via live_preview=False or preview_fps <= 0 or zero dimensions
+    for kwargs in (
+        {"live_preview": False},
+        {"preview_fps": 0},
+        {"preview_width": 0},
+        {"preview_height": 0},
+    ):
+        spawned.clear()
+        with demo_sandbox.xvfb_recorder(out_mp4, display=":99", **kwargs):
+            pass
+        assert len(spawned) == 1
+        assert "libx264" in spawned[0]
+        assert not (out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME).exists()
+
+    # Preview spawn failure does not abort primary MP4 recording
+    spawned.clear()
+
+    def _fail_preview_popen(argv: list[str], **kwargs: object) -> _FakeProc:
+        spawned.append(argv)
+        if "-update" in argv:
+            raise OSError("preview ffmpeg failed")
+        return _FakeProc()
+
+    monkeypatch.setattr(demo_sandbox.subprocess, "Popen", _fail_preview_popen)
+    with demo_sandbox.xvfb_recorder(out_mp4, display=":99") as target:
+        assert target == out_mp4
+    assert len(spawned) == 2
+    assert not (out_dir / demo_sandbox.LIVE_PREVIEW_FILENAME).exists()
+
+
 

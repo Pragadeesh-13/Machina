@@ -1280,7 +1280,11 @@ class MachinaTUI(App[None]):
         ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/model", "Pick or set T3 Code model (/model [<provider> <model>|clear])", False),
-        ("/threads", "Manage reusable T3 threads (/threads [plan|exec|ask <id|new|clear>|clear])", False),
+        (
+            "/threads",
+            "Manage reusable T3 threads (/threads [plan|exec|ask <id|new|clear>|clear])",
+            False,
+        ),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
         ("/start-postgres", "Start Postgres via Docker Compose & init schema", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
@@ -1514,6 +1518,20 @@ class MachinaTUI(App[None]):
                 yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
                 yield Static("Close", id="tp-close", classes="action-btn -neutral")
 
+    def _compose_option_picker(
+        self,
+        prefix: str,
+        button_label: str,
+        header_label: str,
+        slot_count: int,
+    ) -> ComposeResult:
+        yield Static(button_label, id=f"{prefix}-picker-btn", classes="sb-chip")
+        with Vertical(id=f"{prefix}-picker-box"):
+            yield Static(header_label, id=f"{prefix}-picker-header")
+            with VerticalScroll(classes="picker-scroll"):
+                for idx in range(slot_count):
+                    yield Static("", id=f"{prefix}-opt-{idx}", classes="model-opt", markup=False)
+
     def _compose_sidebar(self) -> ComposeResult:
         with VerticalScroll(id="sidebar"):
             with Horizontal(id="sidebar-top-row"):
@@ -1522,24 +1540,15 @@ class MachinaTUI(App[None]):
             yield Static("", id="sidebar-content")
             yield Static("AGENT", classes="sb-section-title")
             with Vertical(id="settings-group"):
-                yield Static("Provider: pick…", id="provider-picker-btn", classes="sb-chip")
-                with Vertical(id="provider-picker-box"):
-                    yield Static("Select provider", id="provider-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_PROVIDER_SLOTS):
-                            yield Static("", id=f"provider-opt-{idx}", classes="model-opt", markup=False)
-                yield Static("Model: pick…", id="model-picker-btn", classes="sb-chip")
-                with Vertical(id="model-picker-box"):
-                    yield Static("Select model", id="model-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_MODEL_SLOTS):
-                            yield Static("", id=f"model-opt-{idx}", classes="model-opt", markup=False)
-                yield Static("Think: —", id="thought-picker-btn", classes="sb-chip")
-                with Vertical(id="thought-picker-box"):
-                    yield Static("Thinking mode", id="thought-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_THOUGHT_SLOTS):
-                            yield Static("", id=f"thought-opt-{idx}", classes="model-opt", markup=False)
+                yield from self._compose_option_picker(
+                    "provider", "Provider: pick…", "Select provider", _T3_PROVIDER_SLOTS
+                )
+                yield from self._compose_option_picker(
+                    "model", "Model: pick…", "Select model", _T3_MODEL_SLOTS
+                )
+                yield from self._compose_option_picker(
+                    "thought", "Think: —", "Thinking mode", _T3_THOUGHT_SLOTS
+                )
                 yield Static("Threads: new", id="threads-picker-btn", classes="sb-chip")
                 yield from self._compose_threads_picker()
                 yield Static("○ PR Video: OFF", id="demo-video-btn", classes="sb-chip")
@@ -4798,6 +4807,74 @@ class MachinaTUI(App[None]):
             self._baseline_metrics_render_key(active.baseline_metrics),
         )
 
+    def _collections_render_key(self) -> tuple[Any, ...]:
+        stories_key = tuple(
+            (
+                s.id,
+                s.title,
+                s.story_text,
+                tuple((ac.id, ac.given, ac.when, ac.then) for ac in s.acceptance_criteria),
+            )
+            for s in self.active_stories
+        )
+        tasks_key = tuple(
+            (
+                t.id,
+                t.title,
+                t.status.value,
+                t.attempts,
+                t.max_retries,
+                t.claimed_by,
+                t.model_name,
+                t.platform,
+                t.status_message,
+                t.started_at,
+                t.updated_at,
+            )
+            for t in self.active_tasks
+        )
+        gates_key = tuple(
+            (
+                g.id,
+                g.task_id,
+                g.gate_type.value,
+                g.passed,
+                g.duration_ms,
+                g.created_at,
+                g.sanitized_trace,
+                tuple(g.scope_warnings),
+                tuple(
+                    (c.name, c.command, c.exit_code, c.passed, c.stdout, c.stderr, c.duration_ms)
+                    for c in g.checks
+                ),
+            )
+            for g in self.active_gates
+        )
+        events_key = tuple(
+            (
+                getattr(ev, "id", None),
+                getattr(ev, "task_id", None),
+                getattr(ev, "event_type", None),
+                getattr(ev, "created_at", None),
+                json.dumps(getattr(ev, "payload", None) or {}, sort_keys=True, default=str),
+            )
+            for ev in self.active_events
+        )
+        return stories_key, tasks_key, gates_key, events_key
+
+    def _overview_shimmer_key(self, active: RunRecord) -> int | None:
+        easing_complete = (
+            active.status == RunStatus.COMPLETED
+            and self._display_pct.get(active.id, 100.0) < 100.0
+        )
+        if self.active_tab == "overview" and (
+            not self._is_completed_run(active) or easing_complete
+        ):
+            return self._shimmer_frame
+        if self.active_tab in ("stories", "gates") and not self._is_completed_run(active):
+            return self._shimmer_frame
+        return None
+
     def _board_render_key(self) -> tuple[Any, ...]:
         if self._pending_handoff is not None and self._pending_handoff_run_id is None:
             return ("handoff_new_run", self._pending_handoff[0].value, self._pending_handoff[1])
@@ -4818,44 +4895,7 @@ class MachinaTUI(App[None]):
         active = self._active_run()
         if active is None:
             return ("empty",)
-        stories_key = tuple(
-            (s.id, s.title, s.story_text, tuple((ac.id, ac.given, ac.when, ac.then) for ac in s.acceptance_criteria))
-            for s in self.active_stories
-        )
-        tasks_key = tuple(
-            (t.id, t.title, t.status.value, t.attempts, t.max_retries, t.claimed_by, t.model_name, t.platform, t.status_message, t.started_at, t.updated_at)
-            for t in self.active_tasks
-        )
-        gates_key = tuple(
-            (
-                g.id, g.task_id, g.gate_type.value, g.passed, g.duration_ms, g.created_at, g.sanitized_trace,
-                tuple(g.scope_warnings),
-                tuple((c.name, c.command, c.exit_code, c.passed, c.stdout, c.stderr, c.duration_ms) for c in g.checks),
-            )
-            for g in self.active_gates
-        )
-        events_key = tuple(
-            (
-                getattr(ev, "id", None),
-                getattr(ev, "task_id", None),
-                getattr(ev, "event_type", None),
-                getattr(ev, "created_at", None),
-                json.dumps(getattr(ev, "payload", None) or {}, sort_keys=True, default=str),
-            )
-            for ev in self.active_events
-        )
-        easing_complete = (
-            active.status == RunStatus.COMPLETED
-            and self._display_pct.get(active.id, 100.0) < 100.0
-        )
-        shimmer_key = (
-            self._shimmer_frame
-            if (
-                (self.active_tab == "overview" and (not self._is_completed_run(active) or easing_complete))
-                or (self.active_tab in ("stories", "gates") and not self._is_completed_run(active))
-            )
-            else None
-        )
+        stories_key, tasks_key, gates_key, events_key = self._collections_render_key()
         return (
             "board",
             self.active_tab,
@@ -4864,7 +4904,7 @@ class MachinaTUI(App[None]):
             tasks_key,
             gates_key,
             events_key,
-            shimmer_key,
+            self._overview_shimmer_key(active),
         )
 
     def _hide_tab_bar(self) -> None:
@@ -10738,38 +10778,54 @@ class MachinaTUI(App[None]):
             detail = ""
         return [
             self._build_ask_compact_row(
-                f"⚙ {item.tool_name or 'Tool'}", "#a78bfa", detail, "#d4d4d8", item, glyph, glyph_style
+                f"⚙ {item.tool_name or 'Tool'}",
+                "#a78bfa",
+                detail,
+                "#d4d4d8",
+                item,
+                glyph,
+                glyph_style,
             )
         ]
 
     def _render_ask_item_blocks(self, item: T3ActivityItem) -> list[RenderableType]:
         kind = item.kind
         glyph, glyph_style = self._ask_status_glyph(item.status)
+        detail_fallback = item.title or item.tool_name or item.text
         handlers: dict[str, Callable[[], list[RenderableType]]] = {
             "user": lambda: list(self._render_user_turn_blocks(item.text or item.title)),
             "thinking": lambda: self._render_ask_thinking_blocks(item, glyph, glyph_style),
             "read": lambda: [
                 self._build_ask_compact_row(
-                    "📖 Reading", "#22d3ee", item.title or item.tool_name or item.text, "#d4d4d8", item, glyph, glyph_style
+                    "📖 Reading", "#22d3ee", detail_fallback, "#d4d4d8", item, glyph, glyph_style
                 )
             ],
             "search": lambda: [
                 self._build_ask_compact_row(
-                    "🔎 Searching", "#60a5fa", item.title or item.tool_name or item.text, "#d4d4d8", item, glyph, glyph_style
+                    "🔎 Searching", "#60a5fa", detail_fallback, "#d4d4d8", item, glyph, glyph_style
                 )
             ],
             "command": lambda: self._render_ask_command_blocks(item, glyph, glyph_style),
             "tool": lambda: self._render_ask_tool_blocks(item, glyph, glyph_style),
-            "status": lambda: [Padding(Text(f"· {item.text or item.title}", style="#71717a"), (0, 2, 0, 2))],
+            "status": lambda: [
+                Padding(Text(f"· {item.text or item.title}", style="#71717a"), (0, 2, 0, 2))
+            ],
             "error": lambda: [
                 Padding(
-                    Text.assemble(("✗ ", "bold #f38ba8"), (item.text or item.title or "Error", "#f38ba8")),
+                    Text.assemble(
+                        ("✗ ", "bold #f38ba8"),
+                        (item.text or item.title or "Error", "#f38ba8"),
+                    ),
                     (0, 2, 0, 2),
                 )
             ],
             "assistant": lambda: [
                 Padding(Text("✦ Ask Assistant", style="bold #c4b5fd"), (0, 2, 0, 0)),
-                *([Padding(Markdown(body), (0, 8, 0, 2))] if (body := (item.text or item.title)) else []),
+                *(
+                    [Padding(Markdown(body), (0, 8, 0, 2))]
+                    if (body := (item.text or item.title))
+                    else []
+                ),
             ],
         }
         handler = handlers.get(kind)
@@ -10784,11 +10840,15 @@ class MachinaTUI(App[None]):
         for item in self._ask_activity_items:
             blocks.extend(self._render_ask_item_blocks(item))
             if item.truncated:
-                blocks.append(Padding(Text("… (truncated)", style="dim italic #71717a"), (0, 2, 0, 4)))
+                blocks.append(
+                    Padding(Text("… (truncated)", style="dim italic #71717a"), (0, 2, 0, 4))
+                )
         if self._is_ask_turn_active():
             blocks.append(
                 Padding(
-                    self._shimmer_text("Working", self._shimmer_frame, dots=True, palette="purple"),
+                    self._shimmer_text(
+                        "Working", self._shimmer_frame, dots=True, palette="purple"
+                    ),
                     (0, 2, 0, 0),
                 )
             )
@@ -11175,6 +11235,41 @@ class MachinaTUI(App[None]):
         msg.append(" above, then press Enter to start.", style="#a1a1aa")
         self._show(msg)
 
+    @staticmethod
+    def _is_slash_command_input(raw: str) -> bool:
+        first_token = raw.split()[0].lower()
+        return first_token.startswith("/") and (
+            first_token in _KNOWN_SLASH_COMMANDS
+            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
+        )
+
+    async def _handle_non_slash_prompt(
+        self, prompt_widget: Input | _PromptInput, raw: str
+    ) -> bool:
+        if is_probably_image_path(raw) and (
+            await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
+            or _looks_like_explicit_image_path(raw)
+        ):
+            self._clear_prompt_pasted(prompt_widget)
+            return True
+        if not self._new_run_page and self._ask_session_active:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_ask_thread(raw, force_new=False)
+            return True
+        if not self._new_run_page and (active_run := self._active_run()) is not None:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._route_active_run_prompt(active_run, raw)
+            return True
+        if self._ask_mode:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_ask_thread(raw)
+            return True
+        if self._selected_profile is not None:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_guided_run(self._selected_profile, raw)
+            return True
+        return False
+
     async def _handle_prompt_submitted(
         self, prompt_widget: Input | _PromptInput, display_value: str
     ) -> None:
@@ -11191,36 +11286,11 @@ class MachinaTUI(App[None]):
             self._clear_prompt_pasted(prompt_widget)
             await self._handle_empty_prompt_submit()
             return
-        first_token = raw.split()[0].lower()
-        is_slash_cmd = first_token.startswith("/") and (
-            first_token in _KNOWN_SLASH_COMMANDS
-            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
-        )
-        if is_slash_cmd:
+        if self._is_slash_command_input(raw):
             self._clear_prompt_pasted(prompt_widget)
             await self._handle_slash_command(raw)
             return
-        if is_probably_image_path(raw) and (
-            await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
-            or _looks_like_explicit_image_path(raw)
-        ):
-            self._clear_prompt_pasted(prompt_widget)
-            return
-        if not self._new_run_page and self._ask_session_active:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._start_ask_thread(raw, force_new=False)
-            return
-        if not self._new_run_page and (active_run := self._active_run()) is not None:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._route_active_run_prompt(active_run, raw)
-            return
-        if self._ask_mode:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._start_ask_thread(raw)
-            return
-        if self._selected_profile is not None:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._start_guided_run(self._selected_profile, raw)
+        if await self._handle_non_slash_prompt(prompt_widget, raw):
             return
         self._prompt_pick_profile(prompt_widget, display_value)
 
@@ -11396,7 +11466,9 @@ class MachinaTUI(App[None]):
         if sub not in ("plan", "exec", "ask"):
             self._show(
                 Text(
-                    "Usage: /threads  |  /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads ask <id|new|clear>  |  /threads clear",
+                    "Usage: /threads  |  /threads plan <id|new|clear>  |  "
+                    "/threads exec <id|new|clear>  |  /threads ask <id|new|clear>  |  "
+                    "/threads clear",
                     style="#f38ba8",
                 )
             )

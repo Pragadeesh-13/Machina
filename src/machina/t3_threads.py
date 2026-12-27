@@ -547,7 +547,11 @@ def _extract_tool_title_snippet(kind: str, raw_item: dict[str, Any]) -> str:
     if not keys:
         return ""
     args_dict = next(
-        (raw_item[key] for key in ("arguments", "input", "params") if isinstance(raw_item.get(key), dict)),
+        (
+            raw_item[key]
+            for key in ("arguments", "input", "params")
+            if isinstance(raw_item.get(key), dict)
+        ),
         None,
     )
     if not args_dict:
@@ -607,6 +611,24 @@ def _classify_activity_kind(
     return "status", False
 
 
+def _resolve_item_id(raw_item: dict[str, Any], position: int) -> str:
+    raw_id = raw_item.get("itemId")
+    if raw_id is None or not str(raw_id).strip():
+        raw_id = raw_item.get("id")
+    cleaned = str(raw_id).strip() if raw_id is not None else ""
+    return cleaned or f"pos-{position}"
+
+
+def _extract_item_meta(raw_item: dict[str, Any]) -> tuple[str, str, str, str, str, bool]:
+    raw_kind = _first_nonempty_str(raw_item, ("kind", "type")).lower()
+    raw_role = _first_nonempty_str(raw_item, ("role",)).lower()
+    tool_name = _first_nonempty_str(raw_item, _TOOL_NAME_KEYS)
+    status = _first_nonempty_str(raw_item, ("status",)).lower()
+    timestamp = _first_nonempty_str(raw_item, _TIMESTAMP_KEYS)
+    truncated = bool(raw_item.get("truncated") or raw_item.get("nextTextOffset"))
+    return raw_kind, raw_role, tool_name, status, timestamp, truncated
+
+
 def normalize_t3_activity_item(
     raw_item: dict[str, Any],
     *,
@@ -618,16 +640,8 @@ def normalize_t3_activity_item(
 
     parsed_pos = _coerce_int(raw_item.get("position"))
     position = parsed_pos if parsed_pos is not None else fallback_position
-    raw_id = raw_item.get("itemId") or raw_item.get("id")
-    item_id = (str(raw_id).strip() if raw_id is not None else "") or f"pos-{position}"
-
-    raw_kind = str(raw_item.get("kind") or raw_item.get("type") or "").strip().lower()
-    raw_role = str(raw_item.get("role") or "").strip().lower()
-    tool_name = _first_nonempty_str(raw_item, _TOOL_NAME_KEYS)
-    status = str(raw_item.get("status") or "").strip().lower()
-    timestamp = _first_nonempty_str(raw_item, _TIMESTAMP_KEYS)
-    truncated = bool(raw_item.get("truncated") or raw_item.get("nextTextOffset"))
-
+    item_id = _resolve_item_id(raw_item, position)
+    raw_kind, raw_role, tool_name, status, timestamp, truncated = _extract_item_meta(raw_item)
     kind, matched_explicit = _classify_activity_kind(raw_kind, raw_role, tool_name, status)
     text = _extract_item_text(raw_item)
     title = (
@@ -635,7 +649,6 @@ def normalize_t3_activity_item(
         or _extract_tool_title_snippet(kind, raw_item)
         or tool_name
     )
-
     if not matched_explicit and not (title or text or tool_name):
         return None
 
@@ -713,12 +726,18 @@ def parse_t3_activity_payload(
     )
 
     raw_entries = next(
-        (payload[key] for key in ("items", "activity", "events", "messages") if isinstance(payload.get(key), list)),
+        (
+            payload[key]
+            for key in ("items", "activity", "events", "messages")
+            if isinstance(payload.get(key), list)
+        ),
         [],
     )
     items = _parse_activity_items(raw_entries, after_position)
 
-    explicit_next = _coerce_int(_get_camel_or_snake(payload, payload, "nextPosition", "next_position"))
+    explicit_next = _coerce_int(
+        _get_camel_or_snake(payload, payload, "nextPosition", "next_position")
+    )
     next_position = (
         explicit_next
         if explicit_next is not None
@@ -824,6 +843,39 @@ def _revoke_read_token(
         )
 
 
+def _mcp_error_page(clean_id: str, clamped_after: int, error: str) -> T3ActivityPage:
+    return T3ActivityPage(
+        thread_id=clean_id,
+        next_position=clamped_after,
+        source="mcp",
+        error=error,
+    )
+
+
+def _is_mcp_tool_error(payload: dict[str, Any], res_obj: Any) -> bool:
+    if payload.get("error"):
+        return True
+    if not isinstance(res_obj, dict):
+        return False
+    meta = res_obj.get("_meta")
+    meta_err = isinstance(meta, dict) and bool(meta.get("website.effect/toolError"))
+    return bool(meta_err or res_obj.get("isError"))
+
+
+def _has_nonempty_mcp_text_content(res_obj: Any) -> bool:
+    if not isinstance(res_obj, dict):
+        return False
+    content = res_obj.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and isinstance(entry.get("text"), str)
+        and entry["text"].strip()
+        for entry in content
+    )
+
+
 def _parse_mcp_activity_response(
     clean_id: str,
     body: str,
@@ -832,52 +884,54 @@ def _parse_mcp_activity_response(
     """Return `(page, fallback_error)` from an MCP `t3_thread_read` response body."""
     payload = _parse_json_object(body)
     if not payload and (body or "").strip():
-        return (
-            T3ActivityPage(
-                thread_id=clean_id,
-                next_position=clamped_after,
-                source="mcp",
-                error="Malformed JSON in MCP response",
-            ),
-            None,
-        )
+        return _mcp_error_page(clean_id, clamped_after, "Malformed JSON in MCP response"), None
     res_obj = payload.get("result")
-    meta_err = (
-        isinstance(res_obj, dict)
-        and isinstance(res_obj.get("_meta"), dict)
-        and bool(res_obj["_meta"].get("website.effect/toolError"))
-    )
-    if payload.get("error") or meta_err or (isinstance(res_obj, dict) and res_obj.get("isError")):
+    if _is_mcp_tool_error(payload, res_obj):
         return None, "MCP t3_thread_read returned an error"
 
     parsed = _extract_tool_json(payload)
-    if not parsed and isinstance(res_obj, dict):
-        content = res_obj.get("content")
-        has_nonempty_text = isinstance(content, list) and any(
-            isinstance(entry, dict)
-            and isinstance(entry.get("text"), str)
-            and entry["text"].strip()
-            for entry in content
-        )
-        if has_nonempty_text:
-            return (
-                T3ActivityPage(
-                    thread_id=clean_id,
-                    next_position=clamped_after,
-                    source="mcp",
-                    error="Malformed JSON in MCP tool content",
-                ),
-                None,
-            )
-    return (
-        parse_t3_activity_payload(
-            clean_id,
-            parsed,
-            after_position=clamped_after,
-            source="mcp",
-        ),
-        None,
+    if not parsed and _has_nonempty_mcp_text_content(res_obj):
+        return _mcp_error_page(clean_id, clamped_after, "Malformed JSON in MCP tool content"), None
+    page = parse_t3_activity_payload(
+        clean_id, parsed, after_position=clamped_after, source="mcp"
     )
+    return page, None
+
+
+def _build_mcp_init_payload() -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "machina", "version": "1.0"},
+        },
+    }
+
+
+def _build_mcp_thread_read_payload(
+    clean_id: str,
+    clamped_after: int,
+    clamped_limit: int,
+    clamped_max_chars: int,
+) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "t3_thread_read",
+            "arguments": {
+                "threadId": clean_id,
+                "view": "activity",
+                "afterPosition": clamped_after,
+                "limit": clamped_limit,
+                "maxCharsPerItem": clamped_max_chars,
+            },
+        },
+    }
 
 
 def _mcp_call_thread_read(
@@ -892,26 +946,9 @@ def _mcp_call_thread_read(
     timeout: float,
     session_state: dict[str, str],
 ) -> tuple[T3ActivityPage | None, str | None]:
-    """Initialize MCP session and call `t3_thread_read`.
-
-    Records `mcp_session_id` in `session_state` immediately so caller `finally`
-    cleanup always runs even when `tools/call` raises.
-    """
+    """Initialize MCP session and call `t3_thread_read` with safe session tracking."""
     init_status, response_headers, _ = requester(
-        "POST",
-        mcp_url,
-        dict(base_headers),
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "machina", "version": "1.0"},
-            },
-        },
-        timeout=timeout,
+        "POST", mcp_url, dict(base_headers), _build_mcp_init_payload(), timeout=timeout
     )
     if init_status >= 400:
         return None, f"MCP initialize returned HTTP {init_status}"
@@ -929,26 +966,11 @@ def _mcp_call_thread_read(
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             timeout=timeout,
         )
+    read_payload = _build_mcp_thread_read_payload(
+        clean_id, clamped_after, clamped_limit, clamped_max_chars
+    )
     resp_status, _, body = requester(
-        "POST",
-        mcp_url,
-        dict(session_headers),
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "t3_thread_read",
-                "arguments": {
-                    "threadId": clean_id,
-                    "view": "activity",
-                    "afterPosition": clamped_after,
-                    "limit": clamped_limit,
-                    "maxCharsPerItem": clamped_max_chars,
-                },
-            },
-        },
-        timeout=timeout,
+        "POST", mcp_url, dict(session_headers), read_payload, timeout=timeout
     )
     if resp_status >= 400:
         return None, f"MCP t3_thread_read returned HTTP {resp_status}"

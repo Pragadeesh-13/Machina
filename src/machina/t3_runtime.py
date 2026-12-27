@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import shutil
 import subprocess
 import time
@@ -21,12 +20,16 @@ from pathlib import Path
 from typing import Any
 
 from machina.t3_threads import interrupt_t3_threads
-from machina.workers.planner import T3DispatchResult, dispatch_t3_prompt
+from machina.t3_transport import T3DispatchResult, dispatch_t3_prompt, run_t3_subprocess
+from machina.utils import parse_json_object
 
 _ACTIVE_THREAD_STATUSES = frozenset(
     {"preparing", "queued", "starting", "running", "waiting", "busy"}
 )
 _TERMINAL_THREAD_STATUSES = frozenset({"completed", "failed", "interrupted", "error"})
+_SNAPSHOT_DICT_KEYS = frozenset(
+    {"status", "active_run_id", "latest_run_id", "waiting_for_input", "error", "title", "raw"}
+)
 
 
 class T3WaitError(RuntimeError):
@@ -79,8 +82,6 @@ class T3ThreadSnapshot:
 
 
 def _maybe_await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return value
     return value
 
 
@@ -90,17 +91,24 @@ async def _resolve(value: Any) -> Any:
     return value
 
 
+def _extract_payload_error(payload: dict[str, Any], thread: dict[str, Any]) -> str | None:
+    raw_error = payload.get("error")
+    if isinstance(raw_error, dict):
+        text = str(raw_error.get("message") or raw_error.get("error") or "").strip()
+        if text:
+            return text
+    elif raw_error:
+        text = str(raw_error).strip()
+        if text:
+            return text
+    thread_err = thread.get("error")
+    return str(thread_err).strip() if thread_err else None
+
+
 def parse_thread_show_payload(thread_id: str, payload: dict[str, Any]) -> T3ThreadSnapshot:
     """Parse `t3 thread show --json` output into a normalized snapshot."""
-    thread = payload.get("thread")
-    if not isinstance(thread, dict):
-        thread = {}
-    raw_error = payload.get("error")
-    error_text = ""
-    if isinstance(raw_error, dict):
-        error_text = str(raw_error.get("message") or raw_error.get("error") or "").strip()
-    elif raw_error:
-        error_text = str(raw_error).strip()
+    raw_thread = payload.get("thread")
+    thread = raw_thread if isinstance(raw_thread, dict) else {}
     status = str(thread.get("status") or payload.get("status") or "").strip().lower()
     active = thread.get("activeRunId")
     latest = thread.get("latestRunId")
@@ -110,35 +118,41 @@ def parse_thread_show_payload(thread_id: str, payload: dict[str, Any]) -> T3Thre
         active_run_id=str(active).strip() if active else None,
         latest_run_id=str(latest).strip() if latest else None,
         waiting_for_input=bool(thread.get("waitingForInput")),
-        error=error_text or (str(thread.get("error")).strip() if thread.get("error") else None),
+        error=_extract_payload_error(payload, thread),
         title=str(thread.get("title") or ""),
         raw=payload,
     )
 
 
-def _json_object(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    if not text:
-        return {}
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except ValueError:
-        pass
-    for line in reversed(text.splitlines()):
-        candidate = line.strip()
-        if candidate.startswith("data:"):
-            candidate = candidate[5:].strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
+def _coerce_snapshot_result(thread_id: str, value: Any) -> T3ThreadSnapshot:
+    if isinstance(value, T3ThreadSnapshot):
+        return value
+    if isinstance(value, dict):
+        if "thread" in value or "messages" in value:
+            return parse_thread_show_payload(thread_id, value)
+        filtered = {k: v for k, v in value.items() if k in _SNAPSHOT_DICT_KEYS}
+        return T3ThreadSnapshot(thread_id=thread_id, **filtered)
+    raise TypeError(f"Unsupported snapshot result: {type(value).__name__}")
+
+
+def _coerce_dispatch_result(result: Any) -> T3DispatchResult:
+    if isinstance(result, T3DispatchResult):
+        return result
+    if isinstance(result, str):
+        return T3DispatchResult(thread_id=result)
+    if isinstance(result, dict):
+        return T3DispatchResult(
+            thread_id=str(result.get("thread_id") or result.get("threadId") or ""),
+            reused=bool(result.get("reused")),
+            fell_back=bool(result.get("fell_back")),
+        )
+    if hasattr(result, "thread_id"):
+        return T3DispatchResult(
+            thread_id=str(getattr(result, "thread_id", "") or ""),
+            reused=bool(getattr(result, "reused", False)),
+            fell_back=bool(getattr(result, "fell_back", False)),
+        )
+    raise TypeError(f"Unsupported dispatch result: {type(result).__name__}")
 
 
 class T3ThreadRuntime:
@@ -170,34 +184,16 @@ class T3ThreadRuntime:
 
     async def _read_snapshot(self, thread_id: str) -> T3ThreadSnapshot:
         if self.snapshot_fn is not None:
-            value = await _resolve(
-                _maybe_await(self.snapshot_fn(thread_id))
-            )
-            if isinstance(value, T3ThreadSnapshot):
-                return value
-            if isinstance(value, dict):
-                if "thread" in value or "messages" in value:
-                    return parse_thread_show_payload(thread_id, value)
-                return T3ThreadSnapshot(thread_id=thread_id, **{
-                    k: v for k, v in value.items() if k in {
-                        "status", "active_run_id", "latest_run_id",
-                        "waiting_for_input", "error", "title", "raw",
-                    }
-                })
-            raise TypeError(f"Unsupported snapshot result: {type(value).__name__}")
+            value = await _resolve(_maybe_await(self.snapshot_fn(thread_id)))
+            return _coerce_snapshot_result(thread_id, value)
 
         t3_bin = self.which_fn("t3")
         if not t3_bin:
             raise RuntimeError("`t3` CLI not found on PATH.")
         proc = await asyncio.to_thread(
+            run_t3_subprocess,
             self.run_fn,
             [t3_bin, "thread", "show", "--json", "--messages", "1", thread_id],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
             timeout=20,
         )
         if proc.returncode != 0:
@@ -205,7 +201,7 @@ class T3ThreadRuntime:
             raise RuntimeError(
                 f"t3 thread show failed for {thread_id} (exit {proc.returncode}): {detail[:300]}"
             )
-        return parse_thread_show_payload(thread_id, _json_object(proc.stdout or ""))
+        return parse_thread_show_payload(thread_id, parse_json_object(proc.stdout or ""))
 
     async def snapshot(self, thread_id: str) -> T3ThreadSnapshot:
         return await self._read_snapshot(thread_id)
@@ -244,24 +240,7 @@ class T3ThreadRuntime:
             )
         else:
             result = await _resolve(_maybe_await(self.dispatch_fn(**kwargs)))
-        if isinstance(result, T3DispatchResult):
-            parsed = result
-        elif isinstance(result, str):
-            parsed = T3DispatchResult(thread_id=result)
-        elif isinstance(result, dict):
-            parsed = T3DispatchResult(
-                thread_id=str(result.get("thread_id") or result.get("threadId") or ""),
-                reused=bool(result.get("reused")),
-                fell_back=bool(result.get("fell_back")),
-            )
-        elif hasattr(result, "thread_id"):
-            parsed = T3DispatchResult(
-                thread_id=str(getattr(result, "thread_id", "") or ""),
-                reused=bool(getattr(result, "reused", False)),
-                fell_back=bool(getattr(result, "fell_back", False)),
-            )
-        else:
-            raise TypeError(f"Unsupported dispatch result: {type(result).__name__}")
+        parsed = _coerce_dispatch_result(result)
         if parsed.thread_id:
             self._active_threads.add(parsed.thread_id)
         return parsed
@@ -294,6 +273,32 @@ class T3ThreadRuntime:
         if not ids:
             return {}
         return await self.interrupt(ids, reason=reason)
+
+    async def _raise_wait_timeout(
+        self,
+        thread_id: str,
+        *,
+        timeout_seconds: float,
+        interrupt_on_cancel: bool,
+        last: T3ThreadSnapshot | None,
+        last_error: str,
+    ) -> None:
+        if interrupt_on_cancel:
+            await self.interrupt(
+                [thread_id],
+                reason=f"Machina worker timed out after {timeout_seconds:.0f}s",
+            )
+        self._active_threads.discard(thread_id)
+        detail = last_error or (
+            f"status={last.status} waiting_for_input={last.waiting_for_input}"
+            if last is not None
+            else "no snapshot"
+        )
+        raise T3ThreadTimeout(
+            thread_id,
+            f"T3 thread {thread_id} did not complete within {timeout_seconds:.0f}s ({detail})",
+            last,
+        )
 
     async def wait(
         self,
@@ -338,32 +343,20 @@ class T3ThreadRuntime:
                     self._active_threads.discard(thread_id)
                     return snap
 
-            if abort_check is not None:
-                aborted = bool(await _resolve(_maybe_await(abort_check())))
-                if aborted:
-                    if interrupt_on_cancel:
-                        await self.interrupt([thread_id], reason=reason)
-                    self._active_threads.discard(thread_id)
-                    raise T3ThreadCancelled(thread_id, reason, last)
+            if abort_check is not None and bool(await _resolve(_maybe_await(abort_check()))):
+                if interrupt_on_cancel:
+                    await self.interrupt([thread_id], reason=reason)
+                self._active_threads.discard(thread_id)
+                raise T3ThreadCancelled(thread_id, reason, last)
 
             if deadline is not None and self.monotonic() >= deadline:
                 assert timeout_seconds is not None
-                if interrupt_on_cancel:
-                    await self.interrupt(
-                        [thread_id],
-                        reason=f"Machina worker timed out after {timeout_seconds:.0f}s",
-                    )
-                self._active_threads.discard(thread_id)
-                detail = last_error or (
-                    f"status={last.status} waiting_for_input={last.waiting_for_input}"
-                    if last is not None
-                    else "no snapshot"
-                )
-                raise T3ThreadTimeout(
+                await self._raise_wait_timeout(
                     thread_id,
-                    f"T3 thread {thread_id} did not complete within "
-                    f"{timeout_seconds:.0f}s ({detail})",
-                    last,
+                    timeout_seconds=timeout_seconds,
+                    interrupt_on_cancel=interrupt_on_cancel,
+                    last=last,
+                    last_error=last_error,
                 )
 
             await self.sleep_fn(max(0.02, float(poll_interval)))
@@ -378,24 +371,20 @@ def show_t3_thread_snapshot(
 ) -> T3ThreadSnapshot | None:
     """Synchronous helper to inspect one T3 thread via `t3 thread show --json`."""
     t3_bin = which_fn("t3")
-    if not t3_bin or not str(thread_id or "").strip():
+    clean_id = str(thread_id or "").strip()
+    if not t3_bin or not clean_id:
         return None
     try:
-        proc = run_fn(
-            [t3_bin, "thread", "show", "--json", "--messages", "1", str(thread_id).strip()],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
+        proc = run_t3_subprocess(
+            run_fn,
+            [t3_bin, "thread", "show", "--json", "--messages", "1", clean_id],
             timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
         return None
-    return parse_thread_show_payload(str(thread_id).strip(), _json_object(proc.stdout or ""))
+    return parse_thread_show_payload(clean_id, parse_json_object(proc.stdout or ""))
 
 
 async def wait_for_t3_thread(

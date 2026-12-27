@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
-import json
-import os
 import re
 import shutil
 import subprocess
-import urllib.request
 from collections.abc import Callable, Iterable
-from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
+
+from machina.t3_transport import (
+    MCPRequestFn,
+    issue_t3_auth_session,
+    mcp_base_headers,
+    mcp_close_session,
+    mcp_http_request,
+    mcp_initialize_session,
+    revoke_t3_auth_session,
+    run_t3_subprocess,
+    t3_origin,
+)
+from machina.utils import parse_json_object
 
 ACTIVITY_KINDS: frozenset[str] = frozenset(
     {
@@ -57,63 +65,7 @@ class T3ActivityPage:
 
 
 def _t3_origin() -> str:
-    env_origin = (os.environ.get("MACHINA_T3_ORIGIN") or "").strip()
-    if env_origin:
-        return env_origin.rstrip("/")
-    home = (
-        os.environ.get("T3CODE_HOME")
-        or os.environ.get("MACHINA_T3_HOME")
-        or ""
-    ).strip()
-    base = Path(home).expanduser() if home else Path.home() / ".t3"
-    try:
-        runtime = json.loads((base / "userdata" / "server-runtime.json").read_text())
-    except (OSError, ValueError):
-        return ""
-    return str(runtime.get("origin") or "").strip().rstrip("/")
-
-
-def _default_mcp_request(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    payload: dict[str, Any] | None,
-    *,
-    timeout: float = 5.0,
-) -> tuple[int, dict[str, str], str]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = response.read().decode("utf-8", errors="replace")
-        response_headers = {
-            str(key).lower(): str(value) for key, value in response.headers.items()
-        }
-        return int(getattr(response, "status", 200)), response_headers, body
-
-
-def _parse_json_object(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    if not text:
-        return {}
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except ValueError:
-        pass
-    for line in reversed(text.splitlines()):
-        candidate = line.strip()
-        if candidate.startswith("data:"):
-            candidate = candidate[5:].strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
+    return t3_origin()
 
 
 def _extract_tool_json(payload: dict[str, Any]) -> dict[str, Any]:
@@ -131,26 +83,20 @@ def _extract_tool_json(payload: dict[str, Any]) -> dict[str, Any]:
                 continue
             text = item.get("text")
             if isinstance(text, str) and text.strip():
-                parsed = _parse_json_object(text)
+                parsed = parse_json_object(text)
                 if parsed:
                     return parsed
     return {}
 
 
-def _discover_descendant_threads(
-    requester: Callable[..., tuple[int, dict[str, str], str]],
+def _list_active_t3_threads(
+    requester: MCPRequestFn,
     mcp_url: str,
     session_headers: dict[str, str],
-    root_ids: list[str],
     *,
     start_rpc_id: int,
     timeout: float,
-) -> tuple[list[tuple[str, str, str]], dict[str, str], int]:
-    """Find active child/subagent threads under `root_ids` (deepest descendants first).
-
-    Returns `(descendants, run_ids_by_thread, next_rpc_id)` where each descendant
-    entry is `(thread_id, task_id, latest_run_id)`.
-    """
+) -> tuple[list[dict[str, Any]], int]:
     rpc_id = start_rpc_id
     all_threads: list[dict[str, Any]] = []
     cursor: int | None = None
@@ -181,17 +127,21 @@ def _discover_descendant_threads(
         rpc_id += 1
         if status >= 400:
             break
-        parsed = _extract_tool_json(_parse_json_object(body))
+        parsed = _extract_tool_json(parse_json_object(body))
         threads = parsed.get("threads")
         if not isinstance(threads, list) or not threads:
             break
         all_threads.extend(t for t in threads if isinstance(t, dict))
         next_cursor = parsed.get("nextCursor")
-        if isinstance(next_cursor, int) and next_cursor > 0:
-            cursor = next_cursor
-        else:
+        if not (isinstance(next_cursor, int) and next_cursor > 0):
             break
+        cursor = next_cursor
+    return all_threads, rpc_id
 
+
+def _index_threads_by_parent(
+    all_threads: list[dict[str, Any]],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     children_by_parent: dict[str, list[dict[str, Any]]] = {}
     run_ids_by_thread: dict[str, str] = {}
     for thread in all_threads:
@@ -202,7 +152,14 @@ def _discover_descendant_threads(
             run_ids_by_thread[tid] = latest_run_id
         if parent_id and tid:
             children_by_parent.setdefault(parent_id, []).append(thread)
+    return children_by_parent, run_ids_by_thread
 
+
+def _collect_descendants(
+    all_threads: list[dict[str, Any]],
+    root_ids: list[str],
+) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
+    children_by_parent, run_ids_by_thread = _index_threads_by_parent(all_threads)
     seen: set[str] = set(root_ids)
     queue: list[str] = list(root_ids)
     descendants: list[tuple[str, str, str]] = []
@@ -213,18 +170,141 @@ def _discover_descendant_threads(
             if not cid or cid in seen:
                 continue
             seen.add(cid)
-            task_id = str(
-                child.get("taskId")
-                or child.get("delegatedTaskId")
-                or ""
-            ).strip()
+            task_id = str(child.get("taskId") or child.get("delegatedTaskId") or "").strip()
             latest_run_id = str(child.get("latestRunId") or "").strip()
             descendants.append((cid, task_id, latest_run_id))
             queue.append(cid)
 
-    # Stop deepest subagents before their parent subagents / top-level threads.
     descendants.reverse()
+    return descendants, run_ids_by_thread
+
+
+def _discover_descendant_threads(
+    requester: MCPRequestFn,
+    mcp_url: str,
+    session_headers: dict[str, str],
+    root_ids: list[str],
+    *,
+    start_rpc_id: int,
+    timeout: float,
+) -> tuple[list[tuple[str, str, str]], dict[str, str], int]:
+    """Find active child/subagent threads under `root_ids` (deepest descendants first)."""
+    all_threads, rpc_id = _list_active_t3_threads(
+        requester, mcp_url, session_headers, start_rpc_id=start_rpc_id, timeout=timeout
+    )
+    descendants, run_ids_by_thread = _collect_descendants(all_threads, root_ids)
     return descendants, run_ids_by_thread, rpc_id
+
+
+def _dedupe_thread_ids(thread_ids: Iterable[str]) -> list[str]:
+    ids: list[str] = []
+    for raw in thread_ids:
+        tid = str(raw or "").strip()
+        if tid and tid not in ids:
+            ids.append(tid)
+    return ids
+
+
+def _is_mcp_tool_error(payload: dict[str, Any], res_obj: Any) -> bool:
+    if payload.get("error"):
+        return True
+    if not isinstance(res_obj, dict):
+        return False
+    meta = res_obj.get("_meta")
+    meta_err = isinstance(meta, dict) and bool(meta.get("website.effect/toolError"))
+    return bool(meta_err or res_obj.get("isError"))
+
+
+def _call_mcp_tool_ok(
+    requester: MCPRequestFn,
+    mcp_url: str,
+    session_headers: dict[str, str],
+    rpc_counter: list[int],
+    name: str,
+    arguments: dict[str, Any],
+    timeout: float,
+) -> bool:
+    req_id = rpc_counter[0]
+    rpc_counter[0] += 1
+    try:
+        resp_status, _, body = requester(
+            "POST",
+            mcp_url,
+            dict(session_headers),
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            timeout=timeout,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    if resp_status >= 400:
+        return False
+    payload = parse_json_object(body)
+    return not _is_mcp_tool_error(payload, payload.get("result"))
+
+
+def _stop_one_thread(
+    call_tool: Callable[[str, dict[str, Any]], bool],
+    thread_id: str,
+    latest_run_id: str,
+    reason: str,
+) -> bool:
+    interrupt_args: dict[str, Any] = {"threadId": thread_id, "reason": reason, "stop": True}
+    if latest_run_id:
+        interrupt_args["runId"] = latest_run_id
+    if call_tool("t3_thread_interrupt", interrupt_args):
+        return True
+    if latest_run_id and call_tool(
+        "t3_thread_interrupt", {"threadId": thread_id, "reason": reason, "stop": True}
+    ):
+        return True
+    force_args: dict[str, Any] = {"threadId": thread_id}
+    if latest_run_id:
+        force_args["runId"] = latest_run_id
+    return call_tool("t3_thread_force_stop", force_args)
+
+
+def _interrupt_via_mcp_session(
+    requester: MCPRequestFn,
+    mcp_url: str,
+    base_headers: dict[str, str],
+    ids: list[str],
+    reason: str,
+    timeout: float,
+    result: dict[str, bool],
+    session_state: dict[str, str],
+) -> None:
+    init_status, mcp_session_id, session_headers = mcp_initialize_session(
+        requester, mcp_url, base_headers, timeout=timeout
+    )
+    if init_status >= 400:
+        return
+    session_state["mcp_session_id"] = mcp_session_id
+
+    descendants, run_ids_by_thread, rpc_id = _discover_descendant_threads(
+        requester, mcp_url, session_headers, ids, start_rpc_id=2, timeout=timeout
+    )
+    rpc_counter = [rpc_id]
+
+    def _call_tool(name: str, arguments: dict[str, Any]) -> bool:
+        return _call_mcp_tool_ok(
+            requester, mcp_url, session_headers, rpc_counter, name, arguments, timeout
+        )
+
+    for child_tid, task_id, latest_run_id in descendants:
+        stopped = bool(
+            task_id and _call_tool("task_cancel", {"taskId": task_id, "reason": reason})
+        )
+        if not stopped:
+            stopped = _stop_one_thread(_call_tool, child_tid, latest_run_id, reason)
+        result[child_tid] = stopped
+
+    for tid in ids:
+        result[tid] = _stop_one_thread(_call_tool, tid, run_ids_by_thread.get(tid, ""), reason)
 
 
 def interrupt_t3_threads(
@@ -234,14 +314,10 @@ def interrupt_t3_threads(
     timeout: float = 10.0,
     which_fn: Callable[[str], str | None] = shutil.which,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-    request_fn: Callable[..., tuple[int, dict[str, str], str]] | None = None,
+    request_fn: MCPRequestFn | None = None,
 ) -> dict[str, bool]:
     """Interrupt each T3 Code thread and any active child subagents immediately."""
-    ids: list[str] = []
-    for raw in thread_ids:
-        tid = str(raw or "").strip()
-        if tid and tid not in ids:
-            ids.append(tid)
+    ids = _dedupe_thread_ids(thread_ids)
     result: dict[str, bool] = {tid: False for tid in ids}
     if not ids:
         return result
@@ -251,183 +327,35 @@ def interrupt_t3_threads(
     if not origin or not t3_bin:
         return result
 
-    try:
-        issue = run_fn(
-            [
-                t3_bin,
-                "auth",
-                "session",
-                "issue",
-                "--json",
-                "--scope",
-                "orchestration:read",
-                "--scope",
-                "orchestration:operate",
-                "--ttl",
-                "1m",
-                "--subject",
-                "mcp-client",
-                "--label",
-                "machina-abort",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return result
-    if issue.returncode != 0:
-        return result
-    issue_data = _parse_json_object(issue.stdout or "")
-    token = str(issue_data.get("token") or "").strip()
-    issued_session_id = str(issue_data.get("sessionId") or "").strip()
-    if not token:
+    token, issued_session_id, err = issue_t3_auth_session(
+        t3_bin,
+        scopes=("orchestration:read", "orchestration:operate"),
+        label="machina-abort",
+        timeout=timeout,
+        run_fn=run_fn,
+    )
+    if err or not token:
         return result
 
-    requester = request_fn or _default_mcp_request
+    requester = request_fn or mcp_http_request
     mcp_url = f"{origin}/mcp"
-    base_headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "Authorization": f"Bearer {token}",
-    }
-    mcp_session_id = ""
+    base_headers = mcp_base_headers(token)
+    session_state = {"mcp_session_id": ""}
     try:
-        status, response_headers, _ = requester(
-            "POST",
-            mcp_url,
-            dict(base_headers),
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "machina", "version": "1.0"},
-                },
-            },
-            timeout=timeout,
+        _interrupt_via_mcp_session(
+            requester, mcp_url, base_headers, ids, reason, timeout, result, session_state
         )
-        if status >= 400:
-            return result
-        mcp_session_id = response_headers.get("mcp-session-id", "")
-        session_headers = dict(base_headers)
-        if mcp_session_id:
-            session_headers["mcp-session-id"] = mcp_session_id
-        with suppress(Exception):
-            requester(
-                "POST",
-                mcp_url,
-                dict(session_headers),
-                {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                timeout=timeout,
-            )
-
-        descendants, run_ids_by_thread, rpc_id = _discover_descendant_threads(
-            requester,
-            mcp_url,
-            session_headers,
-            ids,
-            start_rpc_id=2,
-            timeout=timeout,
-        )
-
-        def _call_tool(name: str, arguments: dict[str, Any]) -> bool:
-            nonlocal rpc_id
-            req_id = rpc_id
-            rpc_id += 1
-            try:
-                resp_status, _, body = requester(
-                    "POST",
-                    mcp_url,
-                    dict(session_headers),
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/call",
-                        "params": {"name": name, "arguments": arguments},
-                    },
-                    timeout=timeout,
-                )
-            except Exception:  # noqa: BLE001
-                return False
-            payload = _parse_json_object(body)
-            res_obj = payload.get("result")
-            meta_err = (
-                isinstance(res_obj, dict)
-                and isinstance(res_obj.get("_meta"), dict)
-                and bool(res_obj["_meta"].get("website.effect/toolError"))
-            )
-            is_error = bool(
-                resp_status >= 400
-                or payload.get("error")
-                or meta_err
-                or (isinstance(res_obj, dict) and res_obj.get("isError"))
-            )
-            return not is_error
-
-        def _stop_thread(thread_id: str, latest_run_id: str = "") -> bool:
-            interrupt_args: dict[str, Any] = {
-                "threadId": thread_id,
-                "reason": reason,
-                "stop": True,
-            }
-            if latest_run_id:
-                interrupt_args["runId"] = latest_run_id
-            stopped = _call_tool("t3_thread_interrupt", interrupt_args)
-            if not stopped and latest_run_id:
-                # Retry without runId in case latestRunId raced with a new turn.
-                stopped = _call_tool(
-                    "t3_thread_interrupt",
-                    {"threadId": thread_id, "reason": reason, "stop": True},
-                )
-            if not stopped and latest_run_id:
-                stopped = _call_tool(
-                    "t3_thread_force_stop",
-                    {"threadId": thread_id, "runId": latest_run_id},
-                )
-            elif not stopped:
-                stopped = _call_tool("t3_thread_force_stop", {"threadId": thread_id})
-            return stopped
-
-        # Stop active subagents/delegates first so they cannot wake the parent thread.
-        for child_tid, task_id, latest_run_id in descendants:
-            stopped = False
-            if task_id:
-                stopped = _call_tool(
-                    "task_cancel", {"taskId": task_id, "reason": reason}
-                )
-            if not stopped:
-                stopped = _stop_thread(child_tid, latest_run_id)
-            result[child_tid] = stopped
-
-        for tid in ids:
-            result[tid] = _stop_thread(tid, run_ids_by_thread.get(tid, ""))
     except Exception:  # noqa: BLE001, S110
         pass
     finally:
-        if mcp_session_id:
-            with suppress(Exception):
-                close_headers = dict(base_headers)
-                close_headers["mcp-session-id"] = mcp_session_id
-                requester("DELETE", mcp_url, close_headers, None, timeout=min(timeout, 3.0))
-        if issued_session_id:
-            with suppress(Exception):
-                run_fn(
-                    [t3_bin, "auth", "session", "revoke", issued_session_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=min(timeout, 3.0),
-                )
+        mcp_close_session(
+            requester,
+            mcp_url,
+            base_headers,
+            session_state["mcp_session_id"],
+            timeout=min(timeout, 3.0),
+        )
+        revoke_t3_auth_session(t3_bin, issued_session_id, timeout=min(timeout, 3.0), run_fn=run_fn)
     return result
 
 
@@ -783,75 +711,6 @@ def merge_t3_activity_items(
     return [pair[1] for pair in ordered]
 
 
-def _run_t3_cmd(
-    run_fn: Callable[..., subprocess.CompletedProcess[str]],
-    args: list[str],
-    timeout: float,
-) -> subprocess.CompletedProcess[str]:
-    return run_fn(
-        args,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=timeout,
-    )
-
-
-def _issue_read_token(
-    t3_bin: str,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]],
-    timeout: float,
-) -> tuple[str, str, str | None]:
-    issue = _run_t3_cmd(
-        run_fn,
-        [
-            t3_bin,
-            "auth",
-            "session",
-            "issue",
-            "--json",
-            "--scope",
-            "orchestration:read",
-            "--ttl",
-            "1m",
-            "--subject",
-            "mcp-client",
-            "--label",
-            "machina-ask-read",
-        ],
-        timeout,
-    )
-    if issue.returncode != 0:
-        err = (
-            (issue.stderr or issue.stdout or "").strip()
-            or f"t3 auth session issue exited with code {issue.returncode}"
-        )
-        return "", "", err
-    issue_data = _parse_json_object(issue.stdout or "")
-    token = str(issue_data.get("token") or "").strip()
-    session_id = str(issue_data.get("sessionId") or "").strip()
-    return token, session_id, None
-
-
-def _revoke_read_token(
-    t3_bin: str,
-    session_id: str,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]],
-    timeout: float,
-) -> None:
-    if not session_id:
-        return
-    with suppress(Exception):
-        _run_t3_cmd(
-            run_fn,
-            [t3_bin, "auth", "session", "revoke", session_id],
-            min(timeout, 3.0),
-        )
-
-
 def _mcp_error_page(clean_id: str, clamped_after: int, error: str) -> T3ActivityPage:
     return T3ActivityPage(
         thread_id=clean_id,
@@ -859,16 +718,6 @@ def _mcp_error_page(clean_id: str, clamped_after: int, error: str) -> T3Activity
         source="mcp",
         error=error,
     )
-
-
-def _is_mcp_tool_error(payload: dict[str, Any], res_obj: Any) -> bool:
-    if payload.get("error"):
-        return True
-    if not isinstance(res_obj, dict):
-        return False
-    meta = res_obj.get("_meta")
-    meta_err = isinstance(meta, dict) and bool(meta.get("website.effect/toolError"))
-    return bool(meta_err or res_obj.get("isError"))
 
 
 def _has_nonempty_mcp_text_content(res_obj: Any) -> bool:
@@ -891,7 +740,7 @@ def _parse_mcp_activity_response(
     clamped_after: int,
 ) -> tuple[T3ActivityPage | None, str | None]:
     """Return `(page, fallback_error)` from an MCP `t3_thread_read` response body."""
-    payload = _parse_json_object(body)
+    payload = parse_json_object(body)
     if not payload and (body or "").strip():
         return _mcp_error_page(clean_id, clamped_after, "Malformed JSON in MCP response"), None
     res_obj = payload.get("result")
@@ -905,19 +754,6 @@ def _parse_mcp_activity_response(
         clean_id, parsed, after_position=clamped_after, source="mcp"
     )
     return page, None
-
-
-def _build_mcp_init_payload() -> dict[str, Any]:
-    return {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "machina", "version": "1.0"},
-        },
-    }
 
 
 def _build_mcp_thread_read_payload(
@@ -944,7 +780,7 @@ def _build_mcp_thread_read_payload(
 
 
 def _mcp_call_thread_read(
-    requester: Callable[..., tuple[int, dict[str, str], str]],
+    requester: MCPRequestFn,
     mcp_url: str,
     base_headers: dict[str, str],
     *,
@@ -956,25 +792,13 @@ def _mcp_call_thread_read(
     session_state: dict[str, str],
 ) -> tuple[T3ActivityPage | None, str | None]:
     """Initialize MCP session and call `t3_thread_read` with safe session tracking."""
-    init_status, response_headers, _ = requester(
-        "POST", mcp_url, dict(base_headers), _build_mcp_init_payload(), timeout=timeout
+    init_status, mcp_session_id, session_headers = mcp_initialize_session(
+        requester, mcp_url, base_headers, timeout=timeout
     )
     if init_status >= 400:
         return None, f"MCP initialize returned HTTP {init_status}"
-
-    mcp_session_id = response_headers.get("mcp-session-id", "")
     session_state["mcp_session_id"] = mcp_session_id
-    session_headers = dict(base_headers)
-    if mcp_session_id:
-        session_headers["mcp-session-id"] = mcp_session_id
-    with suppress(Exception):
-        requester(
-            "POST",
-            mcp_url,
-            dict(session_headers),
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            timeout=timeout,
-        )
+
     read_payload = _build_mcp_thread_read_payload(
         clean_id, clamped_after, clamped_limit, clamped_max_chars
     )
@@ -996,22 +820,24 @@ def _read_t3_thread_activity_mcp(
     clamped_max_chars: int,
     timeout: float,
     run_fn: Callable[..., subprocess.CompletedProcess[str]],
-    request_fn: Callable[..., tuple[int, dict[str, str], str]] | None,
+    request_fn: MCPRequestFn | None,
 ) -> tuple[T3ActivityPage | None, str | None]:
     issued_session_id = ""
     session_state = {"mcp_session_id": ""}
-    requester = request_fn or _default_mcp_request
+    requester = request_fn or mcp_http_request
     mcp_url = f"{origin}/mcp"
     base_headers: dict[str, str] = {}
     try:
-        token, issued_session_id, err = _issue_read_token(t3_bin, run_fn, timeout)
+        token, issued_session_id, err = issue_t3_auth_session(
+            t3_bin,
+            scopes=("orchestration:read",),
+            label="machina-ask-read",
+            timeout=timeout,
+            run_fn=run_fn,
+        )
         if err or not token:
             return None, err
-        base_headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Authorization": f"Bearer {token}",
-        }
+        base_headers = mcp_base_headers(token)
         return _mcp_call_thread_read(
             requester,
             mcp_url,
@@ -1026,13 +852,16 @@ def _read_t3_thread_activity_mcp(
     except Exception as exc:  # noqa: BLE001
         return None, str(exc) or type(exc).__name__
     finally:
-        mcp_session_id = session_state["mcp_session_id"]
-        if mcp_session_id:
-            with suppress(Exception):
-                close_headers = dict(base_headers)
-                close_headers["mcp-session-id"] = mcp_session_id
-                requester("DELETE", mcp_url, close_headers, None, timeout=min(timeout, 3.0))
-        _revoke_read_token(t3_bin, issued_session_id, run_fn, timeout)
+        mcp_close_session(
+            requester,
+            mcp_url,
+            base_headers,
+            session_state["mcp_session_id"],
+            timeout=min(timeout, 3.0),
+        )
+        revoke_t3_auth_session(
+            t3_bin, issued_session_id, timeout=min(timeout, 3.0), run_fn=run_fn
+        )
 
 
 def _read_t3_thread_activity_cli(
@@ -1044,10 +873,10 @@ def _read_t3_thread_activity_cli(
     mcp_error: str | None,
 ) -> T3ActivityPage:
     try:
-        proc = _run_t3_cmd(
+        proc = run_t3_subprocess(
             run_fn,
             [t3_bin, "thread", "show", "--json", "--messages", "50", clean_id],
-            timeout,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return T3ActivityPage(
@@ -1070,7 +899,7 @@ def _read_t3_thread_activity_cli(
         )
 
     stdout_text = proc.stdout or ""
-    parsed_cli = _parse_json_object(stdout_text)
+    parsed_cli = parse_json_object(stdout_text)
     if not parsed_cli and stdout_text.strip():
         return T3ActivityPage(
             thread_id=clean_id,
@@ -1095,7 +924,7 @@ def read_t3_thread_activity(
     timeout: float = 10.0,
     which_fn: Callable[[str], str | None] = shutil.which,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-    request_fn: Callable[..., tuple[int, dict[str, str], str]] | None = None,
+    request_fn: MCPRequestFn | None = None,
 ) -> T3ActivityPage:
     """Read incremental activity for a T3 Code thread via MCP with CLI fallback."""
     clean_id = str(thread_id or "").strip()

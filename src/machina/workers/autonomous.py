@@ -14,7 +14,7 @@ from machina.engine import MachinaEngine
 from machina.graphs.state import TaskGraphState
 from machina.graphs.task_graph import build_task_graph, task_thread_id
 from machina.models import TaskStatus
-from machina.workers.planner import _strip_json_fences
+from machina.utils import strip_json_fences
 
 _CODER_SYSTEM_PROMPT = """You are Machina's Autonomous Coding Worker.
 You are implementing a single task inside an isolated git worktree.
@@ -89,7 +89,7 @@ class AutonomousWorker:
             temperature=0.1,
         )
         raw = response.choices[0].message.content or "{}"
-        payload = json.loads(_strip_json_fences(raw))
+        payload = json.loads(strip_json_fences(raw))
 
         for file_edit in payload.get("files", []):
             rel_path = file_edit["path"]
@@ -99,6 +99,43 @@ class AutonomousWorker:
                 raise ValueError(f"Autonomous worker attempted path traversal: {rel_path}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+
+
+async def _execute_autonomous_task(
+    engine: MachinaEngine,
+    t_graph: Any,
+    run: Any,
+    task: Any,
+    model: str,
+) -> tuple[bool, bool]:
+    """Run one READY task through the task graph; return `(completed, first_try)`."""
+    await engine.store.update_task(
+        run.id,
+        task.id,
+        claimed_by="autonomous",
+        model_name=model,
+        platform="autonomous",
+        status_message="Generating implementation in worktree...",
+    )
+    config = {"configurable": {"thread_id": task_thread_id(run.id, task.id)}}
+    await t_graph.ainvoke(
+        {
+            "run_id": run.id,
+            "task_id": task.id,
+            "repo_path": run.repo_path,
+            "profile": run.profile.value,
+            "integration_branch": run.integration_branch,
+            "mode": "autonomous",
+            "attempts": task.attempts,
+            "max_retries": task.max_retries,
+        },
+        config=config,
+    )
+    refreshed = await engine.store.get_task(run.id, task.id)
+    if refreshed and refreshed.status == TaskStatus.VERIFIED:
+        await engine.merge_task(run.id, task.id)
+        return True, refreshed.attempts == 1
+    return False, False
 
 
 async def run_autonomous_sprint(
@@ -130,39 +167,15 @@ async def run_autonomous_sprint(
         ready = [t for t in tasks if t.status == TaskStatus.READY]
         if not ready:
             break
-
         for task in ready:
-            await engine.store.update_task(
-                run_id,
-                task.id,
-                claimed_by="autonomous",
-                model_name=worker.model,
-                platform="autonomous",
-                status_message="Generating implementation in worktree...",
+            completed, first_try = await _execute_autonomous_task(
+                engine, t_graph, run, task, worker.model
             )
-            config = {"configurable": {"thread_id": task_thread_id(run_id, task.id)}}
-            await t_graph.ainvoke(
-                {
-                    "run_id": run.id,
-                    "task_id": task.id,
-                    "repo_path": run.repo_path,
-                    "profile": run.profile.value,
-                    "integration_branch": run.integration_branch,
-                    "mode": "autonomous",
-                    "attempts": task.attempts,
-                    "max_retries": task.max_retries,
-                },
-                config=config,
-            )
-            refreshed = await engine.store.get_task(run_id, task.id)
-            if refreshed and refreshed.status == TaskStatus.VERIFIED:
-                if refreshed.attempts == 1:
-                    first_try_passes += 1
-                await engine.merge_task(run_id, task.id)
+            if completed:
+                first_try_passes += int(first_try)
                 completed_tasks.append(task.id)
             else:
                 escalated_tasks.append(task.id)
-
         if escalated_tasks:
             break
 

@@ -30,6 +30,7 @@ from machina.models import (
     TaskSpec,
     TaskStatus,
 )
+from machina.utils import parse_docker_port_output
 
 DEFAULT_POSTGRES_PORT = 5439
 DEFAULT_POSTGRES_CONTAINER = "machina-postgres"
@@ -42,16 +43,7 @@ _DISCOVERED_PORT_TTL_SECONDS = 15.0
 
 def _parse_docker_port_output(stdout: str) -> int | None:
     """Extract the host TCP port from `docker port <container> 5432/tcp` output."""
-    for raw_line in (stdout or "").splitlines():
-        line = raw_line.strip()
-        if not line or ":" not in line:
-            continue
-        candidate = line.rsplit(":", 1)[-1].strip()
-        if candidate.isdigit():
-            port = int(candidate)
-            if 1 <= port <= 65535:
-                return port
-    return None
+    return parse_docker_port_output(stdout)
 
 
 def set_runtime_postgres_port(port: int) -> None:
@@ -457,6 +449,24 @@ class MachinaStore:
             rows = await cur.fetchall()
         return [self._row_to_task(r) for r in rows]
 
+    @staticmethod
+    def _build_task_update_parts(
+        status: TaskStatus | None,
+        field_values: dict[str, Any],
+    ) -> tuple[list[str], list[Any]]:
+        sets: list[str] = ["updated_at = NOW()"]
+        params: list[Any] = []
+        if status is not None:
+            sets.append("status = %s")
+            params.append(status.value)
+            if status == TaskStatus.IN_PROGRESS:
+                sets.append("started_at = COALESCE(started_at, NOW())")
+        for col, val in field_values.items():
+            if val is not None:
+                sets.append(f"{col} = %s")
+                params.append(val)
+        return sets, params
+
     async def update_task(
         self,
         run_id: str,
@@ -472,38 +482,19 @@ class MachinaStore:
         platform: str | None = None,
         status_message: str | None = None,
     ) -> TaskRecord | None:
-        sets: list[str] = ["updated_at = NOW()"]
-        params: list[Any] = []
-        if status is not None:
-            sets.append("status = %s")
-            params.append(status.value)
-            if status == TaskStatus.IN_PROGRESS:
-                sets.append("started_at = COALESCE(started_at, NOW())")
-        if branch_name is not None:
-            sets.append("branch_name = %s")
-            params.append(branch_name)
-        if worktree_path is not None:
-            sets.append("worktree_path = %s")
-            params.append(worktree_path)
-        if attempts is not None:
-            sets.append("attempts = %s")
-            params.append(attempts)
-        if max_retries is not None:
-            sets.append("max_retries = %s")
-            params.append(max_retries)
-        if claimed_by is not None:
-            sets.append("claimed_by = %s")
-            params.append(claimed_by)
-        if model_name is not None:
-            sets.append("model_name = %s")
-            params.append(model_name)
-        if platform is not None:
-            sets.append("platform = %s")
-            params.append(platform)
-        if status_message is not None:
-            sets.append("status_message = %s")
-            params.append(status_message)
-
+        sets, params = self._build_task_update_parts(
+            status,
+            {
+                "branch_name": branch_name,
+                "worktree_path": worktree_path,
+                "attempts": attempts,
+                "max_retries": max_retries,
+                "claimed_by": claimed_by,
+                "model_name": model_name,
+                "platform": platform,
+                "status_message": status_message,
+            },
+        )
         params.extend([run_id, task_id])
         sql = f"UPDATE tasks SET {', '.join(sets)} WHERE run_id = %s AND id = %s RETURNING *"
         async with self.pool.connection() as conn:

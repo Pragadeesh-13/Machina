@@ -5456,6 +5456,7 @@ async def test_ask_poll_guards_and_sidebar_new_run_exit(
         assert app.active_run_id == "run-sb-1"
         assert app.active_tab == "overview"
         assert app._ask_poll_timer is None
+        assert str(app.query_one("#command-log", Static).render()) == ""
 
         # Re-enter Ask session and exit via + New Run
         app._ask_session_active = True

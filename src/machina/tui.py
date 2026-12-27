@@ -3303,11 +3303,14 @@ class MachinaTUI(App[None]):
         if run_id is not None:
             self.screen.set_focus(None)
             if run_id != self.active_run_id or self._new_run_page or self._ask_session_active:
+                was_ask = self._ask_session_active
                 self._ask_session_active = False
                 self._stop_ask_polling()
                 self._new_run_page = False
                 if self.active_tab == "conversation":
                     self.active_tab = "overview"
+                if was_ask:
+                    self._show("")
                 self._sync_guided_bar()
                 self.active_run_id = run_id
                 await self._refresh_state(force=True)
@@ -11503,9 +11506,12 @@ class MachinaTUI(App[None]):
     async def _cmd_use(self, args: list[str]) -> None:
         target_id = args[0]
         if any(r.id == target_id for r in self.runs):
+            was_ask = self._ask_session_active
             self._ask_session_active = False
             self._stop_ask_polling()
             self._new_run_page = False
+            if was_ask:
+                self._show("")
             self.active_run_id = target_id
             self._sync_guided_bar()
             self.action_set_tab("overview")

@@ -1010,9 +1010,9 @@ def _review_demo_with_beyonder(
             return True, "", ""
 
         poll_interval = 0.05 if snapshot_fn is not None else 2.5
-        deadline = time.monotonic() + (5.0 if snapshot_fn is not None else 300.0)
+        deadline = time.monotonic() + 5.0 if snapshot_fn is not None else None
         last_text = ""
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             if abort_check is not None:
                 with suppress(Exception):
                     if abort_check():

@@ -154,7 +154,11 @@ def build_fast_graph(
         try:
             snap = await rt.wait(
                 tid,
-                timeout_seconds=float(state.get("timeout_seconds") or 600.0),
+                timeout_seconds=(
+                    float(state["timeout_seconds"])
+                    if state.get("timeout_seconds") is not None
+                    else None
+                ),
                 poll_interval=float(state.get("poll_interval") or 0.5),
                 abort_check=lambda: _is_aborted(run_id),
                 reason="Fast Mode burst aborted by user",

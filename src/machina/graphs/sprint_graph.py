@@ -156,7 +156,7 @@ class SprintGraphState(TypedDict, total=False):
     fast_mode: bool
     auto_approve: bool
     human_escalation: bool
-    timeout_seconds: float
+    timeout_seconds: float | None
     poll_interval: float
     max_parallel: int
     plan_status: str
@@ -395,10 +395,14 @@ def build_sprint_graph(
         run_id: str,
         task_id: str,
         *,
-        timeout_seconds: float,
+        timeout_seconds: float | None,
         poll_interval: float,
     ) -> bool:
-        deadline = asyncio.get_running_loop().time() + max(0.2, timeout_seconds)
+        deadline = (
+            asyncio.get_running_loop().time() + max(0.2, float(timeout_seconds))
+            if timeout_seconds is not None and float(timeout_seconds) > 0
+            else None
+        )
         while True:
             run = await store.get_run(run_id)
             if engine._is_run_aborted(run):
@@ -415,7 +419,7 @@ def build_sprint_graph(
             ):
                 # Tester finished without usable holdouts for this task.
                 return False
-            if asyncio.get_running_loop().time() >= deadline:
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 return False
             await _maybe_sleep(poll_interval)
 
@@ -611,7 +615,8 @@ def build_sprint_graph(
             {"thread_id": plan_thread_id, "provider": state.get("provider", ""), "model": state.get("model", "")},
         )
 
-        timeout = float(state.get("timeout_seconds") or 600.0)
+        raw_timeout = state.get("timeout_seconds")
+        timeout = float(raw_timeout) if raw_timeout is not None else None
         poll_interval = float(state.get("poll_interval") or 0.5)
         try:
             snapshot = await rt.wait(
@@ -862,7 +867,8 @@ def build_sprint_graph(
         tester_tid = str(state.get("tester_thread_id") or "")
         if not tester_tid:
             return {}
-        timeout = float(state.get("timeout_seconds") or 600.0)
+        raw_timeout = state.get("timeout_seconds")
+        timeout = float(raw_timeout) if raw_timeout is not None else None
         poll_interval = float(state.get("poll_interval") or 0.5)
         try:
             snapshot = await rt.wait(
@@ -1022,7 +1028,8 @@ def build_sprint_graph(
         model = str(args.get("model") or "")
         thought_option_id = str(args.get("thought_option_id") or "thought_level")
         thought_level = args.get("thought_level")
-        timeout = float(args.get("timeout_seconds") or 600.0)
+        raw_timeout = args.get("timeout_seconds")
+        timeout = float(raw_timeout) if raw_timeout is not None else None
         poll_interval = float(args.get("poll_interval") or 0.5)
 
         run = await store.get_run(run_id)
@@ -2226,7 +2233,7 @@ def build_sprint_graph(
             "model": state.get("model", ""),
             "thought_option_id": state.get("thought_option_id", "thought_level"),
             "thought_level": state.get("thought_level"),
-            "timeout_seconds": state.get("timeout_seconds", 600.0),
+            "timeout_seconds": state.get("timeout_seconds"),
             "poll_interval": state.get("poll_interval", 0.5),
         }
 
@@ -2602,7 +2609,8 @@ def build_sprint_graph(
                 model = str(state.get("model") or "")
                 thought_option_id = str(state.get("thought_option_id") or "thought_level")
                 thought_level = state.get("thought_level")
-                timeout = float(state.get("timeout_seconds") or 600.0)
+                raw_timeout = state.get("timeout_seconds")
+                timeout = float(raw_timeout) if raw_timeout is not None else None
                 poll_interval = float(state.get("poll_interval") or 0.5)
 
                 slop_wt = worktrees_dir(repo_path, run_id) / "_slop_final"

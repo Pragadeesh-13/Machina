@@ -526,9 +526,9 @@ def run_autonomous(
         typer.Option("--max-parallel", help="Max parallel T3 worker threads per wave (engine=t3)."),
     ] = None,
     timeout_seconds: Annotated[
-        float,
-        typer.Option("--timeout", help="Per-worker T3 thread timeout in seconds (engine=t3)."),
-    ] = 600.0,
+        float | None,
+        typer.Option("--timeout", help="Optional per-worker T3 thread timeout in seconds (default: unlimited)."),
+    ] = None,
     poll_interval: Annotated[
         float,
         typer.Option("--poll-interval", help="T3 thread status poll interval in seconds."),
@@ -629,9 +629,9 @@ def orchestrate(
         typer.Option("--max-parallel", help="Max parallel T3 worker threads per wave."),
     ] = None,
     timeout_seconds: Annotated[
-        float,
-        typer.Option("--timeout", help="Per-worker T3 thread timeout in seconds."),
-    ] = 600.0,
+        float | None,
+        typer.Option("--timeout", help="Optional per-worker T3 thread timeout in seconds (default: unlimited)."),
+    ] = None,
     poll_interval: Annotated[
         float,
         typer.Option("--poll-interval", help="T3 thread status poll interval in seconds."),

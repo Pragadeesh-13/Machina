@@ -100,7 +100,7 @@ async def run_t3_sprint(
     fast_mode: bool = False,
     auto_approve: bool = False,
     human_escalation: bool = False,
-    timeout_seconds: float = 600.0,
+    timeout_seconds: float | None = None,
     poll_interval: float = 0.5,
     max_parallel: int | None = None,
     event_callback: Any | None = None,
@@ -144,7 +144,7 @@ async def run_t3_sprint(
         "fast_mode": bool(fast_mode),
         "auto_approve": bool(auto_approve or fast_mode),
         "human_escalation": bool(human_escalation),
-        "timeout_seconds": float(timeout_seconds),
+        "timeout_seconds": float(timeout_seconds) if timeout_seconds is not None else None,
         "poll_interval": float(poll_interval),
         "max_parallel": max_parallel,
     }
@@ -167,7 +167,7 @@ async def resume_t3_sprint(
     resume_value: Any,
     *,
     runtime: T3ThreadRuntime | Any | None = None,
-    timeout_seconds: float = 600.0,
+    timeout_seconds: float | None = None,
     poll_interval: float = 0.5,
     event_callback: Any | None = None,
 ) -> dict[str, Any]:
@@ -262,7 +262,7 @@ async def run_t3_fast(
     model: str = "",
     thought_option_id: str = "thought_level",
     thought_level: str | None = None,
-    timeout_seconds: float = 600.0,
+    timeout_seconds: float | None = None,
     poll_interval: float = 0.5,
     event_callback: Any | None = None,
 ) -> dict[str, Any]:
@@ -297,7 +297,7 @@ async def run_t3_fast(
         "model": defaults["model"],
         "thought_option_id": thought_option_id,
         "thought_level": defaults["thought_level"],
-        "timeout_seconds": float(timeout_seconds),
+        "timeout_seconds": float(timeout_seconds) if timeout_seconds is not None else None,
         "poll_interval": float(poll_interval),
     }
     existing_run = await engine.store.get_run(run_id)

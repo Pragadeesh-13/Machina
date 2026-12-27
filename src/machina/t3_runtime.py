@@ -299,19 +299,24 @@ class T3ThreadRuntime:
         self,
         thread_id: str,
         *,
-        timeout_seconds: float = 600.0,
+        timeout_seconds: float | None = None,
         poll_interval: float = 1.0,
         abort_check: Callable[[], Any] | None = None,
         interrupt_on_cancel: bool = True,
         reason: str = "Machina orchestrator cancelled worker",
         previous_run_id: str = "",
     ) -> T3ThreadSnapshot:
-        """Poll a T3 thread until it settles, timing out or cancelling cleanly.
+        """Poll a T3 thread until it settles or is cancelled cleanly.
 
-        `previous_run_id` guards reused threads: an old terminal snapshot with the
-        same run id means T3 has not picked up the newly sent prompt yet.
+        By default (`timeout_seconds=None`), there is no artificial timer cutoff —
+        workers run until completion or user abort. `previous_run_id` guards reused
+        threads so an old terminal snapshot is not mistaken for the new turn.
         """
-        deadline = self.monotonic() + max(0.1, float(timeout_seconds))
+        deadline = (
+            self.monotonic() + max(0.1, float(timeout_seconds))
+            if timeout_seconds is not None and float(timeout_seconds) > 0
+            else None
+        )
         last: T3ThreadSnapshot | None = None
         last_error = ""
         while True:
@@ -341,7 +346,8 @@ class T3ThreadRuntime:
                     self._active_threads.discard(thread_id)
                     raise T3ThreadCancelled(thread_id, reason, last)
 
-            if self.monotonic() >= deadline:
+            if deadline is not None and self.monotonic() >= deadline:
+                assert timeout_seconds is not None
                 if interrupt_on_cancel:
                     await self.interrupt(
                         [thread_id],
@@ -395,7 +401,7 @@ def show_t3_thread_snapshot(
 async def wait_for_t3_thread(
     thread_id: str,
     *,
-    timeout_seconds: float = 600.0,
+    timeout_seconds: float | None = None,
     poll_interval: float = 1.0,
     runtime: T3ThreadRuntime | None = None,
     abort_check: Callable[[], Any] | None = None,

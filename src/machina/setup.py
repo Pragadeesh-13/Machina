@@ -24,6 +24,7 @@ from typing import Any
 from machina.config import DockerConfig
 from machina.db.store import get_database_url
 from machina.postgres_bootstrap import start_postgres_service
+from machina.sandbox.demo_sandbox import DEFAULT_DEMO_IMAGE, ensure_demo_image
 from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError, probe_postgres_ready
 
 DEFAULT_SANDBOX_IMAGE = "machina-dev:latest"
@@ -457,9 +458,34 @@ def check_docker_ready() -> StepResult:
         return StepResult("Docker", False, "failed", str(exc))
 
 
+def build_demo_sandbox_image(
+    *,
+    image: str = DEFAULT_DEMO_IMAGE,
+    rebuild: bool = False,
+    repo_root: Path | None = None,
+    on_progress: Any = None,
+) -> StepResult:
+    """Build the mandatory Docker Xvfb virtual-display demo image with live progress."""
+    if not rebuild and docker_image_exists(image):
+        return StepResult("Demo image", True, "skipped", f"{image} already present")
+    df = (repo_root / "docker" / "Dockerfile.demo") if repo_root is not None else None
+    if df is not None and not df.is_file():
+        df = None
+    ok = ensure_demo_image(image=image, dockerfile_path=df, on_progress=on_progress)
+    if ok:
+        return StepResult("Demo image", True, "ok", f"Built {image}")
+    return StepResult(
+        "Demo image",
+        False,
+        "failed",
+        f"Failed to build {image} — ensure Docker Desktop is online",
+    )
+
+
 def probe_setup_checks(
     *,
     sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
+    demo_image: str = DEFAULT_DEMO_IMAGE,
 ) -> list[StepResult]:
     """Fast non-mutating probe of all 5 required Machina setup prerequisites."""
     git_bin = shutil.which("git")
@@ -497,6 +523,18 @@ def probe_setup_checks(
         sandbox_image if img_ok else f"Building {sandbox_image}...",
     )
 
+    demo_img_ok = docker_res.ok and docker_image_exists(demo_image)
+    demo_img_res = StepResult(
+        "Demo image",
+        demo_img_ok,
+        "ok" if demo_img_ok else "warn",
+        demo_image if demo_img_ok else (
+            f"Waiting for Docker to build {demo_image}…"
+            if not docker_res.ok
+            else f"Building {demo_image}…"
+        ),
+    )
+
     t3_bin = find_t3_binary()
     mcp_ok, mcp_detail = is_t3_mcp_configured("machina")
     if not t3_bin:
@@ -511,4 +549,4 @@ def probe_setup_checks(
     else:
         t3_res = StepResult("T3 Code & MCP", True, "ok", mcp_detail)
 
-    return [git_res, docker_res, pg_res, img_res, t3_res]
+    return [git_res, docker_res, pg_res, img_res, demo_img_res, t3_res]

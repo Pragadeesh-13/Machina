@@ -436,15 +436,13 @@ def _build_pr_video_phase_instructions(
     return (
         "Follow these mandatory phases — Machina also runs automated post-recording video & "
         "worktree checks and will reject blank, frozen/static, low-res, too-short, or dirty-worktree runs:\n\n"
-        "1. **PHASE 1 — ISOLATED VIRTUAL DISPLAY & PRECISION CAPTURE (1280×720):**\n"
-        "   - **Isolated Docker Xvfb Sandbox (preferred when available):** Run your walkthrough "
-        "inside `machina.sandbox.demo_sandbox.DockerDemoSandbox` (`machina-demo:latest`, "
+        "1. **PHASE 1 — MANDATORY DOCKER XVFB SANDBOX & PRECISION CAPTURE (1280×720):**\n"
+        "   - **Isolated Docker Xvfb Sandbox (MANDATORY — NO host fallback):** Run your "
+        "walkthrough inside `machina.sandbox.demo_sandbox.DockerDemoSandbox` (`machina-demo:latest`, "
         "`Xvfb :99` at `1280×720` with its own isolated cursor, keyboard, full truecolor "
         "`TERM=xterm-256color`/`COLORTERM=truecolor`, and clean state) and record directly via "
         "`xvfb_recorder('/demo_out/after.mp4')` (`ffmpeg -f x11grab`) starting *after* the app "
-        "finishes mounting. If Docker is unavailable, run headless Playwright (`1280×720`, "
-        "`record_video_dir=<external_temp_dir>`) with `TERM=xterm-256color`, "
-        "`COLORTERM=truecolor`, `FORCE_COLOR=1` (and `NO_COLOR` unset). **Do NOT use VHS**.\n"
+        "finishes mounting. **Do NOT fall back to host Playwright if Docker is offline. Do NOT use VHS.**\n"
         "   - **Web apps:** Start the real server from `{worktree_path}` and drive it with "
         "semantic Playwright locators (`get_by_role`, `get_by_text`, `get_by_test_id`).\n"
         "   - **TUI / Textual apps:** Serve the worktree's real app on a free local port via "
@@ -827,12 +825,12 @@ def _build_pr_video_retry_prompt(
         f"recording for `{run.id}` with the following concrete failures:\n"
         + "\n".join(issues)
         + "\n\nFix EVERY failure above right now:\n"
-        f"1. Re-record the REAL app/feature at `1280×720` (prefer `DockerDemoSandbox` + "
-        f"`xvfb_recorder`, or Playwright + `TerminalDriver` with full color — NEVER a fake HTML "
-        f"showcase page) showing real interactive before -> action -> after transitions with "
-        f"assertions, smooth cursor, click ripples, and step captions (`machina.demo_effects`, "
-        f"no zoom), overwriting `{out_path}` with a valid H.264 `yuv420p` MP4 (>= 3s, visible "
-        "UI motion, zero blank/frozen frames).\n"
+        f"1. Re-record the REAL app/feature at `1280×720` inside `DockerDemoSandbox` + "
+        f"`xvfb_recorder` (using `TerminalDriver` for TUIs/CLIs — NEVER a fake HTML showcase "
+        f"page and NEVER falling back to host Playwright) showing real interactive before -> "
+        f"action -> after transitions with assertions, smooth cursor, click ripples, and step "
+        f"captions (`machina.demo_effects`, no zoom), overwriting `{out_path}` with a valid "
+        "H.264 `yuv420p` MP4 (>= 3s, visible UI motion, zero blank/frozen frames).\n"
         "2. Extract PNG frames into an external OS temp directory (NOT inside the worktree) and "
         "actually open and inspect them to confirm the exact intended outcome.\n"
         f"3. Ensure `git status --short` inside `{worktree_path}` is 100% clean (commit any "
@@ -1656,23 +1654,57 @@ def record_run_demos(
                 if recorder == "exec_thread":
                     if config.demo.use_docker:
                         from machina.sandbox.demo_sandbox import ensure_demo_image
+                        from machina.sandbox.docker_runner import (
+                            DockerRunner,
+                            DockerUnavailableError,
+                        )
 
-                        with suppress(Exception):
-                            ensure_demo_image(image=config.demo.docker_image)
-                    recorded, err = _record_via_exec_thread(
-                        worktree_path=wt_path,
-                        out_path=out_path,
-                        stage=stage,
-                        heading=heading,
-                        run=run,
-                        repo_path=repo_path,
-                        demo_cfg=config.demo,
-                        provider=provider,
-                        model=model,
-                        exec_thread_id=exec_thread_id,
-                        beyonder_thread_id=beyonder_thread_id,
-                        abort_check=abort_check,
-                    )
+                        try:
+                            DockerRunner(config.docker).ensure_available(force_refresh=True)
+                        except DockerUnavailableError:
+                            err = (
+                                "Docker is offline — start Docker Desktop and restart the run "
+                                "to record PR demo videos (host Playwright fallback is disabled)."
+                            )
+                            recorded = None
+                        else:
+                            if not ensure_demo_image(image=config.demo.docker_image):
+                                err = (
+                                    f"Mandatory Docker demo image `{config.demo.docker_image}` "
+                                    "failed to build — fix Docker and restart the run "
+                                    "(host Playwright fallback is disabled)."
+                                )
+                                recorded = None
+                            else:
+                                recorded, err = _record_via_exec_thread(
+                                    worktree_path=wt_path,
+                                    out_path=out_path,
+                                    stage=stage,
+                                    heading=heading,
+                                    run=run,
+                                    repo_path=repo_path,
+                                    demo_cfg=config.demo,
+                                    provider=provider,
+                                    model=model,
+                                    exec_thread_id=exec_thread_id,
+                                    beyonder_thread_id=beyonder_thread_id,
+                                    abort_check=abort_check,
+                                )
+                    else:
+                        recorded, err = _record_via_exec_thread(
+                            worktree_path=wt_path,
+                            out_path=out_path,
+                            stage=stage,
+                            heading=heading,
+                            run=run,
+                            repo_path=repo_path,
+                            demo_cfg=config.demo,
+                            provider=provider,
+                            model=model,
+                            exec_thread_id=exec_thread_id,
+                            beyonder_thread_id=beyonder_thread_id,
+                            abort_check=abort_check,
+                        )
                 elif recorder == "command":
                     recorded, err = _record_via_command(
                         worktree_path=wt_path,

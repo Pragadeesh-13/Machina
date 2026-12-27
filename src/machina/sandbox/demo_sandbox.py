@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import signal
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from machina.sandbox.docker_runner import DockerUnavailableError
@@ -19,6 +21,72 @@ DEFAULT_DISPLAY = ":99"
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 720
 DEFAULT_FPS = 24
+_ESTIMATED_DEMO_BUILD_SECONDS = 180.0
+
+
+@dataclass(frozen=True)
+class DockerBuildProgress:
+    """Snapshot of a live `docker build` with percentage and rolling ETA."""
+
+    image: str
+    percent: int
+    eta_seconds: int | None
+    stage: str
+    done: bool = False
+
+
+def format_eta(seconds: int | None) -> str:
+    """Format an ETA in seconds as a compact human string (e.g. `~1m 25s left`)."""
+    if seconds is None:
+        return "estimating ETA…"
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"~{sec}s left"
+    mins, rem = divmod(sec, 60)
+    return f"~{mins}m {rem:02d}s left"
+
+
+def format_build_progress_bar(progress: DockerBuildProgress, *, width: int = 18) -> str:
+    """Render a crisp text progress bar with percent, ETA, and current stage."""
+    pct = max(0, min(100, int(progress.percent)))
+    filled = round((pct / 100.0) * max(4, width))
+    bar = "█" * filled + "░" * (max(4, width) - filled)
+    if progress.done:
+        return f"[{bar}] 100% · ready"
+    eta_str = format_eta(progress.eta_seconds)
+    stage = f" · {progress.stage}" if progress.stage else ""
+    return f"[{bar}] {pct:>3d}% · {eta_str}{stage}"
+
+
+def _parse_build_progress_line(line: str, current_pct: int) -> tuple[int, str | None]:
+    """Infer `(percent, stage_label)` from a BuildKit `--progress=plain` output line."""
+    text = (line or "").strip()
+    if not text:
+        return current_pct, None
+    low = text.lower()
+    if "exporting layers" in low:
+        return max(current_pct, 82), "Exporting image layers…"
+    if "unpacking to" in low:
+        return max(current_pct, 92), "Unpacking image…"
+    if "naming to" in low:
+        return max(current_pct, 90), "Tagging image…"
+    if "chrome headless shell" in low or "chromium" in low:
+        m = re.search(r"(\d{1,3})%", text)
+        if m:
+            dl = min(100, int(m.group(1)))
+            return max(current_pct, 50 + int(dl * 0.28)), f"Downloading Chromium ({dl}%)…"
+        return max(current_pct, 52), "Downloading Playwright Chromium…"
+    if "pip install" in low or "collecting playwright" in low or "installing collected packages" in low:
+        return max(current_pct, 36), "Installing Playwright & textual-serve…"
+    if "apt-get" in low or "fetched " in low or "unpacking " in low:
+        return max(current_pct, 16), "Installing Xvfb, FFmpeg & fonts…"
+    if "load metadata" in low or "from docker.io" in low:
+        return max(current_pct, 6), "Pulling base Python image…"
+    m_pct = re.search(r"\|\s*(\d{1,3})%", text)
+    if m_pct and current_pct >= 45:
+        dl = min(100, int(m_pct.group(1)))
+        return max(current_pct, 50 + int(dl * 0.28)), f"Downloading browser assets ({dl}%)…"
+    return current_pct, None
 
 
 def find_demo_dockerfile(repo_path: Path | None = None) -> Path | None:
@@ -55,18 +123,36 @@ def ensure_demo_image(
     image: str = DEFAULT_DEMO_IMAGE,
     dockerfile_path: Path | None = None,
     timeout_seconds: int = 900,
+    on_progress: Callable[[DockerBuildProgress], None] | None = None,
 ) -> bool:
-    """Ensure the `machina-demo` Xvfb + Playwright + FFmpeg image exists, building if needed."""
+    """Ensure the `machina-demo` Xvfb + Playwright + FFmpeg image exists, building with live progress."""
     if demo_image_exists(image):
+        if on_progress is not None:
+            on_progress(DockerBuildProgress(image=image, percent=100, eta_seconds=0, stage="Ready", done=True))
         return True
     df = dockerfile_path or find_demo_dockerfile()
     if df is None or not df.is_file():
         return False
+
+    t0 = time.monotonic()
+    pct = 3
+    stage = "Starting Docker build…"
+    if on_progress is not None:
+        on_progress(
+            DockerBuildProgress(
+                image=image,
+                percent=pct,
+                eta_seconds=int(_ESTIMATED_DEMO_BUILD_SECONDS),
+                stage=stage,
+            )
+        )
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [
                 "docker",
                 "build",
+                "--progress=plain",
                 "-f",
                 str(df),
                 "-t",
@@ -74,16 +160,56 @@ def ensure_demo_image(
                 str(df.parent.parent),
             ],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_seconds,
-            check=False,
         )
-        return proc.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except (FileNotFoundError, OSError):
         return False
+
+    try:
+        assert proc.stdout is not None
+        last_emit = t0
+        for raw_line in proc.stdout:
+            now = time.monotonic()
+            elapsed = now - t0
+            if elapsed > timeout_seconds:
+                proc.kill()
+                proc.wait(timeout=5)
+                return False
+            new_pct, new_stage = _parse_build_progress_line(raw_line, pct)
+            # Smooth time-based creep so the bar stays alive between big BuildKit steps.
+            time_pct = min(94, int((elapsed / _ESTIMATED_DEMO_BUILD_SECONDS) * 90))
+            pct = max(pct, new_pct, time_pct)
+            if new_stage:
+                stage = new_stage
+            if on_progress is not None and (new_stage or (now - last_emit) >= 0.75):
+                last_emit = now
+                if pct >= 8:
+                    est_total = max(_ESTIMATED_DEMO_BUILD_SECONDS * 0.4, elapsed / (pct / 100.0))
+                    eta = max(1, int(est_total - elapsed))
+                else:
+                    eta = max(1, int(_ESTIMATED_DEMO_BUILD_SECONDS - elapsed))
+                on_progress(
+                    DockerBuildProgress(image=image, percent=pct, eta_seconds=eta, stage=stage)
+                )
+        rc = proc.wait(timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        with suppress(Exception):
+            proc.kill()
+        return False
+    finally:
+        with suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+
+    if rc == 0:
+        if on_progress is not None:
+            on_progress(DockerBuildProgress(image=image, percent=100, eta_seconds=0, stage="Ready", done=True))
+        return True
+    return False
 
 
 class DockerDemoSandbox:

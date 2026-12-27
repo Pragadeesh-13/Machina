@@ -1299,6 +1299,7 @@ class MachinaTUI(App[None]):
         self._setup_checks: list[Any] = []
         self._setup_auto_started: bool = False
         self._setup_auto_busy: set[str] = set()
+        self._setup_build_progress: dict[str, Any] = {}
         self._setup_countdown: int | None = None
         self._setup_spinner_idx: int = 0
         self._setup_tick_count: int = 0
@@ -1586,17 +1587,27 @@ class MachinaTUI(App[None]):
             style="#a1a1aa",
         )
 
+        from machina.sandbox.demo_sandbox import format_build_progress_bar
+
         needs_mcp = False
         needs_docker = False
+        any_image_building = False
         for item in self._setup_checks:
+            build_prog = self._setup_build_progress.get(item.name)
             if item.ok:
                 out.append("  ✓  ", style="bold #a6e3a1")
                 out.append(f"{item.name:<16}", style="bold #f4f4f5")
                 out.append(f"  {item.detail}\n", style="#71717a")
-            elif item.name in self._setup_auto_busy:
+            elif item.name in self._setup_auto_busy or (
+                build_prog is not None and not getattr(build_prog, "done", False)
+            ):
+                any_image_building = True
                 out.append(f"  {spin}  ", style=f"bold {_BRAND_PURPLE}")
                 out.append(f"{item.name:<16}", style="bold #c4b5fd")
-                out.append(f"  {item.detail}\n", style="#a1a1aa")
+                if build_prog is not None and not getattr(build_prog, "done", False):
+                    out.append(f"  {format_build_progress_bar(build_prog)}\n", style="#fbbf24")
+                else:
+                    out.append(f"  {item.detail}\n", style="#a1a1aa")
             else:
                 # Show an animated loading spinner for every pending item until
                 # Machina automatically detects it is ready.
@@ -1610,11 +1621,22 @@ class MachinaTUI(App[None]):
                     needs_mcp = True
 
         out.append("\n")
-        if needs_docker:
-            out.append("Action required — start Docker Desktop\n", style="bold #f38ba8")
+        if any_image_building:
             out.append(
-                "  Start Docker Desktop / Docker Engine, then Machina will automatically "
-                "start PostgreSQL and build the sandbox image.\n\n",
+                "⏳ Please wait — Docker image is building.\n",
+                style="bold #fbbf24",
+            )
+            out.append(
+                "  Machina will unlock automatically once the image build completes. "
+                "Start your runs after the build finishes.\n\n",
+                style="#a1a1aa",
+            )
+        if needs_docker:
+            out.append("Docker is offline — start Docker Desktop\n", style="bold #f38ba8")
+            out.append(
+                "  Machina requires Docker to be online (no fallbacks). Start Docker Desktop / "
+                "Docker Engine, and Machina will automatically start PostgreSQL and build the "
+                "sandbox & demo images.\n\n",
                 style="#a1a1aa",
             )
 
@@ -1688,8 +1710,9 @@ class MachinaTUI(App[None]):
         self.set_interval(60.0, self._schedule_git_sync_refresh)
 
     async def _run_auto_setup_tasks(self) -> None:
-        """Automatically start PostgreSQL and build the sandbox Docker image."""
+        """Automatically start PostgreSQL and build the mandatory sandbox & demo Docker images."""
         from machina.setup import (
+            build_demo_sandbox_image,
             build_dev_sandbox_image,
             check_docker_ready,
             ensure_postgres_running,
@@ -1697,6 +1720,8 @@ class MachinaTUI(App[None]):
 
         docker_ok = await asyncio.to_thread(lambda: check_docker_ready().ok)
         if not docker_ok:
+            # Allow re-triggering automatically as soon as Docker Desktop comes online.
+            self._setup_auto_started = False
             return
 
         if any(c.name == "PostgreSQL" and not c.ok for c in self._setup_checks):
@@ -1725,6 +1750,25 @@ class MachinaTUI(App[None]):
             finally:
                 self._setup_auto_busy.discard("Sandbox image")
 
+        if any(c.name == "Demo image" and not c.ok for c in self._setup_checks):
+            self._setup_auto_busy.add("Demo image")
+            self._render_setup_gate()
+
+            def _on_demo_progress(prog: Any) -> None:
+                self._setup_build_progress["Demo image"] = prog
+                with contextlib.suppress(Exception):
+                    self.call_from_thread(self._render_setup_gate)
+
+            try:
+                await asyncio.to_thread(
+                    build_demo_sandbox_image,
+                    repo_root=self.repo_path,
+                    on_progress=_on_demo_progress,
+                )
+            finally:
+                self._setup_auto_busy.discard("Demo image")
+                self._setup_build_progress.pop("Demo image", None)
+
         await self._refresh_setup_checks()
 
     async def _refresh_setup_checks(self) -> None:
@@ -1737,6 +1781,20 @@ class MachinaTUI(App[None]):
 
             checks = await asyncio.to_thread(probe_setup_checks)
         self._setup_checks = checks
+        # If Docker just came online after initial mount, kick off auto-setup immediately.
+        docker_now_ok = any(c.name == "Docker" and c.ok for c in checks)
+        pending_docker_tasks = any(
+            c.name in ("PostgreSQL", "Sandbox image", "Demo image") and not c.ok
+            for c in checks
+        )
+        if (
+            docker_now_ok
+            and pending_docker_tasks
+            and not self._setup_auto_started
+            and self._setup_prober is None
+        ):
+            self._setup_auto_started = True
+            self.run_worker(self._run_auto_setup_tasks(), exclusive=False)
         if checks and all(c.ok for c in checks):
             if self._setup_countdown is None:
                 self._setup_countdown = self._setup_gate_countdown_seconds
@@ -9459,6 +9517,33 @@ class MachinaTUI(App[None]):
             '`machina fast-status <run_id> --worker "<label>" "<message>"`.'
         )
 
+    def _guard_docker_ready_for_run(self) -> bool:
+        """Block starting a run when Docker is offline or a mandatory image is still building."""
+        if self._injected_store is not None:
+            return True
+        from machina.sandbox.demo_sandbox import format_build_progress_bar
+
+        for name, prog in self._setup_build_progress.items():
+            if prog is not None and not getattr(prog, "done", False):
+                self._show(
+                    Text(
+                        f"⏳ Please wait — {name} is building ({format_build_progress_bar(prog)}). "
+                        "Try starting your run after the image build completes.",
+                        style="bold #fbbf24",
+                    )
+                )
+                return False
+        if not self.docker_version:
+            self._show(
+                Text(
+                    "✗ Docker is offline — start Docker Desktop and wait for it to come online "
+                    "before starting a run (no fallbacks).",
+                    style="bold #f38ba8",
+                )
+            )
+            return False
+        return True
+
     async def _start_fast_run(
         self,
         profile: RunProfile,
@@ -9468,6 +9553,8 @@ class MachinaTUI(App[None]):
         auto_send: bool = False,
         thread_id_override: str | None = None,
     ) -> None:
+        if not self._guard_docker_ready_for_run():
+            return
         prompt_text = self._build_fast_prompt(profile, intent)
         self._pending_handoff = (profile, intent, prompt_text)
         self._pending_handoff_fast = True
@@ -10409,6 +10496,8 @@ class MachinaTUI(App[None]):
             return
         if self._injected_store is None and not self.pg_online:
             self._warn_postgres_starting(intent)
+            return
+        if not self._guard_docker_ready_for_run():
             return
 
         self._show("")

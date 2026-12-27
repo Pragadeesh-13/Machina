@@ -806,4 +806,75 @@ def test_beyonder_vision_verdict_parsing_and_retry_loop(tmp_path: Path) -> None:
     assert "Use TerminalDriver.click_text" in prompts_seen[1]
 
 
+def test_build_progress_bar_and_buildkit_line_parsing() -> None:
+    """DockerBuildProgress renders a clean bar + ETA and parses BuildKit milestones."""
+    from machina.sandbox.demo_sandbox import (
+        DockerBuildProgress,
+        _parse_build_progress_line,
+        format_build_progress_bar,
+    )
+
+    pct, stage = _parse_build_progress_line("#5 Downloading Chrome Headless Shell | 50% of 131 MiB", 10)
+    assert pct >= 60
+    assert stage and "Chromium" in stage
+
+    pct2, stage2 = _parse_build_progress_line("#7 exporting layers 12.1s", pct)
+    assert pct2 >= 82
+    assert stage2 and "Exporting" in stage2
+
+    bar = format_build_progress_bar(
+        DockerBuildProgress(image="machina-demo:latest", percent=62, eta_seconds=85, stage="Downloading Chromium…")
+    )
+    assert "62%" in bar
+    assert "~1m 25s left" in bar
+    assert "█" in bar and "░" in bar
+
+
+def test_record_run_demos_fails_loudly_when_docker_offline_no_host_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When use_docker=True and Docker is offline, record_run_demos fails loudly with zero host fallback."""
+    from machina import demos
+    from machina.config import MachinaConfig
+    from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
+
+    # Minimal git repo
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.dev"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    monkeypatch.setattr(
+        DockerRunner,
+        "ensure_available",
+        lambda self, force_refresh=False: (_ for _ in ()).throw(DockerUnavailableError("daemon down")),
+    )
+    monkeypatch.setattr("shutil.which", lambda name: "t3" if name == "t3" else None)
+
+    run = RunRecord(
+        id="run-no-fallback",
+        title="Mandatory Docker check",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit=head,
+        integration_branch="main",
+        baseline_metrics={"provider": "antigravity", "model": "gemini-helium", "exec_thread_id": "mcp:exec-1"},
+    )
+    cfg = MachinaConfig()
+    cfg.demo.enabled = True
+    cfg.demo.use_docker = True
+    cfg.demo.upload_strategy = "none"
+
+    artifacts = demos.record_run_demos(repo_path=tmp_path, run=run, config=cfg)
+    assert len(artifacts) == 1
+    assert artifacts[0].local_path is None
+    assert "Docker is offline" in artifacts[0].notes
+    assert "fallback is disabled" in artifacts[0].notes
+
+
 

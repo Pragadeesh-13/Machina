@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -14,6 +15,8 @@ import sys
 import time
 import uuid
 import webbrowser
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -86,7 +89,13 @@ from machina.sandbox.docker_runner import (
 )
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
 from machina.t3_runtime import T3ThreadRuntime, T3ThreadSnapshot
-from machina.t3_threads import interrupt_t3_threads
+from machina.t3_threads import (
+    T3ActivityItem,
+    T3ActivityPage,
+    interrupt_t3_threads,
+    merge_t3_activity_items,
+    read_t3_thread_activity,
+)
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 from machina.workers.t3_orchestrator import (
     resume_t3_sprint,
@@ -980,10 +989,15 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
+    #tab-conversation {
+        display: none;
+    }
+
     #tp-plan-actions,
     #tp-exec-actions,
     #tp-tester-actions,
-    #tp-review-actions {
+    #tp-review-actions,
+    #tp-ask-actions {
         height: 1;
         margin: 1 0 1 0;
         align: left middle;
@@ -1001,6 +1015,7 @@ class MachinaTUI(App[None]):
     #tp-exec-save,
     #tp-tester-save,
     #tp-review-save,
+    #tp-ask-save,
     #tp-clear-both {
         width: 1fr;
         padding: 0 1;
@@ -1012,6 +1027,7 @@ class MachinaTUI(App[None]):
     #tp-exec-new,
     #tp-tester-new,
     #tp-review-new,
+    #tp-ask-new,
     #tp-close {
         width: 1fr;
         padding: 0 1;
@@ -1264,7 +1280,11 @@ class MachinaTUI(App[None]):
         ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/model", "Pick or set T3 Code model (/model [<provider> <model>|clear])", False),
-        ("/threads", "Manage reusable plan & exec T3 threads (/threads [plan|exec <id|new|clear>|clear])", False),
+        (
+            "/threads",
+            "Manage reusable T3 threads (/threads [plan|exec|ask <id|new|clear>|clear])",
+            False,
+        ),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
         ("/start-postgres", "Start Postgres via Docker Compose & init schema", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
@@ -1273,28 +1293,9 @@ class MachinaTUI(App[None]):
         ("/quit", "Exit Machina (^c)", False),
     ]
 
-    def __init__(
-        self,
-        *,
-        repo_path: Path | None = None,
-        store: MachinaStore | None = None,
-        planner: LLMPlanner | None = None,
-        t3_launcher: Any = None,
-        t3_runtime: Any = None,
-        t3_catalog: list[T3ProviderOption] | None = None,
-        setup_prober: Any = None,
-        setup_gate_countdown_seconds: int = 5,
-    ) -> None:
-        super().__init__()
-        self.repo_path = (repo_path or Path.cwd()).resolve()
-        self._injected_store = store
-        self._managed_store: MachinaStore | None = None
-        self._injected_planner = planner
-        self._injected_t3_launcher = t3_launcher
-        self._injected_t3_runtime = t3_runtime
-        self._injected_t3_catalog = t3_catalog
+    def _init_setup_state(self, setup_prober: Any, countdown_seconds: int) -> None:
         self._setup_prober = setup_prober
-        self._setup_gate_countdown_seconds = max(0, int(setup_gate_countdown_seconds))
+        self._setup_gate_countdown_seconds = max(0, int(countdown_seconds))
         self._setup_gate_active: bool = False
         self._setup_checks: list[Any] = []
         self._setup_auto_started: bool = False
@@ -1304,8 +1305,8 @@ class MachinaTUI(App[None]):
         self._setup_spinner_idx: int = 0
         self._setup_tick_count: int = 0
         self._setup_timer: Any | None = None
-        self._t3_catalog: list[T3ProviderOption] = []
-        self._visible_model_options: list[tuple[T3ProviderOption, T3ModelOption]] = []
+
+    def _init_runtime_caches(self) -> None:
         self._orchestrator_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pr_details_cache: dict[str, tuple[float, dict[str, Any] | None, str]] = {}
         self._pr_fetch_inflight: set[str] = set()
@@ -1340,12 +1341,10 @@ class MachinaTUI(App[None]):
         self._starting_postgres: bool = False
         self._git_sync_status: GitSyncStatus | None = None
         self._git_syncing: bool = False
-        self._t3_selection_auto: bool = False
         self._slash_matches: list[tuple[str, str, bool]] = []
         self._slash_idx: int = 0
         self._action_context: tuple[str, str | None] = ("", None)
         self._selected_profile: RunProfile | None = None
-        self._ask_mode: bool = False
         self._fast_mode: bool = False
         self._planning_in_progress: bool = False
         self._plan_started_at: float | None = None
@@ -1357,6 +1356,14 @@ class MachinaTUI(App[None]):
         self._new_run_page: bool = True
         self._attached_images: list[Path] = []
         self._show_gen: int = 0
+        self._demo_video_enabled: bool = False
+        self._resizing_sidebar: bool = False
+        self._plan_decision_in_flight: set[str] = set()
+
+    def _init_t3_and_ask_state(self) -> None:
+        self._t3_catalog: list[T3ProviderOption] = []
+        self._visible_model_options: list[tuple[T3ProviderOption, T3ModelOption]] = []
+        self._t3_selection_auto: bool = False
         self._t3_provider: str = ""
         self._t3_model: str = ""
         self._t3_thought_level: str = ""
@@ -1367,89 +1374,194 @@ class MachinaTUI(App[None]):
         self._t3_tester_thread_id: str = ""
         self._t3_exec_thread_id: str = ""
         self._t3_review_thread_id: str = ""
-        self._demo_video_enabled: bool = False
-        self._resizing_sidebar: bool = False
-        self._plan_decision_in_flight: set[str] = set()
+        self._t3_ask_thread_id: str = ""
+        self._ask_mode: bool = False
+        self._ask_session_active: bool = False
+        self._ask_thread_title: str = ""
+        self._ask_activity_items: list[T3ActivityItem] = []
+        self._ask_activity_cursor: int = -1
+        self._ask_thread_status: str = "idle"
+        self._ask_active_run_id: str | None = None
+        self._ask_waiting_for_input: bool = False
+        self._ask_poll_error: str | None = None
+        self._ask_poll_inflight: bool = False
+        self._ask_poll_timer: Any = None
+        self._ask_local_seq: int = 0
+
+    def __init__(
+        self,
+        *,
+        repo_path: Path | None = None,
+        store: MachinaStore | None = None,
+        planner: LLMPlanner | None = None,
+        t3_launcher: Any = None,
+        t3_runtime: Any = None,
+        t3_catalog: list[T3ProviderOption] | None = None,
+        ask_activity_reader: Callable[..., Any] | None = None,
+        setup_prober: Any = None,
+        setup_gate_countdown_seconds: int = 5,
+    ) -> None:
+        super().__init__()
+        self.repo_path = (repo_path or Path.cwd()).resolve()
+        self._injected_store = store
+        self._managed_store: MachinaStore | None = None
+        self._injected_planner = planner
+        self._injected_t3_launcher = t3_launcher
+        self._injected_t3_runtime = t3_runtime
+        self._injected_t3_catalog = t3_catalog
+        self._injected_ask_activity_reader: Callable[..., Any] | None = ask_activity_reader
+        self._init_setup_state(setup_prober, setup_gate_countdown_seconds)
+        self._init_runtime_caches()
+        self._init_t3_and_ask_state()
+
+    _THREAD_PICKER_SLOTS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("plan", "Plan:"),
+        ("exec", "Exec:"),
+        ("tester", "Test:"),
+        ("review", "Bynd:"),
+        ("ask", "Ask:"),
+    )
+
+    def _compose_stream_area(self) -> ComposeResult:
+        with VerticalScroll(id="stream"):
+            with Horizontal(id="logo-row"):
+                yield Static(_render_logo(), id="logo")
+                with Horizontal(id="top-actions", classes="btn-group"):
+                    yield Static("◫ Open", id="top-sidebar-btn", classes="top-util-btn")
+            with Horizontal(id="tab-row"), Horizontal(id="tab-bar"):
+                yield Static("Overview", id="tab-overview", classes="tab-item -active")
+                yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
+                yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
+                yield Static("Events", id="tab-events", classes="tab-item")
+                yield Static("Diff", id="tab-diff", classes="tab-item")
+                yield Static("Report", id="tab-report", classes="tab-item")
+                yield Static("PR", id="tab-pr", classes="tab-item")
+                yield Static("Conversation", id="tab-conversation", classes="tab-item")
+            yield Static("", id="live-board")
+            yield Static("", id="command-log")
+
+    def _compose_prompt_overlays(self) -> ComposeResult:
+        with Horizontal(id="action-bar"):
+            yield Static("", id="action-label")
+            yield Static("Confirm", id="act-approve", classes="action-btn -approve")
+            yield Static("Reject", id="act-reject", classes="action-btn -danger")
+            yield Static("Grant Retries", id="act-grant-retries", classes="action-btn -approve")
+            yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
+            yield Static("Abort", id="act-abort", classes="action-btn -danger")
+            yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
+            yield Static("Open PR", id="act-open-pr", classes="action-btn -neutral")
+            yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
+            yield Static("■ Stop", id="act-stop-run", classes="action-btn -danger")
+        with Vertical(id="handoff-box"):
+            yield Static("", id="handoff-title")
+            yield Static("", id="handoff-prompt", markup=False)
+            with Horizontal(id="handoff-models"):
+                yield Static("Provider:", classes="ho-field-label")
+                yield Input(
+                    value=os.environ.get("MACHINA_T3_PROVIDER", ""),
+                    placeholder="optional (project default)",
+                    id="ho-provider",
+                    classes="ho-input",
+                    select_on_focus=False,
+                )
+                yield Static("Model:", classes="ho-field-label")
+                yield Input(
+                    value=os.environ.get("MACHINA_T3_MODEL", ""),
+                    placeholder="optional (project default)",
+                    id="ho-model",
+                    classes="ho-input",
+                    select_on_focus=False,
+                )
+            with Horizontal(id="handoff-thread"):
+                yield Static("Thread:", classes="ho-field-label")
+                yield Input(
+                    value=os.environ.get("MACHINA_T3_EXEC_THREAD_ID", ""),
+                    placeholder="saved id, custom id, or 'new' for fresh thread",
+                    id="ho-thread",
+                    classes="ho-input",
+                    select_on_focus=False,
+                )
+            with Horizontal(id="handoff-actions"):
+                yield Static("Send to T3 Code", id="ho-send-t3", classes="action-btn -approve")
+                yield Static("Copy", id="ho-copy", classes="action-btn -neutral")
+                yield Static("Cancel", id="ho-cancel", classes="action-btn -danger")
+        with Vertical(id="slash-menu"):
+            for idx in range(8):
+                yield Static("", id=f"slash-opt-{idx}", classes="slash-item")
+        with Vertical(id="actions-menu-box"):
+            yield Static("Quick Actions & Commands", id="actions-menu-header")
+            yield Static("  Refresh state", id="menu-act-refresh", classes="model-opt")
+            yield Static("  Toggle sidebar", id="menu-act-sidebar", classes="model-opt")
+            yield Static("  Clear output log", id="menu-act-clear", classes="model-opt")
+            yield Static("  Run status (/status)", id="menu-act-status", classes="model-opt")
+            yield Static("  Environment check (/doctor)", id="menu-act-doctor", classes="model-opt")
+            yield Static("  Manage threads…", id="menu-act-threads", classes="model-opt")
+            yield Static("  Show help (/help)", id="menu-act-help", classes="model-opt")
+
+    def _compose_threads_picker(self) -> ComposeResult:
+        with Vertical(id="threads-picker-box"):
+            yield Static("Threads", id="threads-picker-header")
+            for role, label in self._THREAD_PICKER_SLOTS:
+                with Horizontal(classes="tp-row"):
+                    yield Static(label, classes="tp-label")
+                    yield Input(
+                        value="",
+                        placeholder="fresh (or id)",
+                        id=f"tp-{role}-input",
+                        classes="tp-input",
+                        select_on_focus=False,
+                    )
+                with Horizontal(id=f"tp-{role}-actions", classes="tp-actions"):
+                    yield Static("Save", id=f"tp-{role}-save", classes="action-btn -approve")
+                    yield Static("New", id=f"tp-{role}-new", classes="action-btn -neutral")
+            with Horizontal(id="tp-footer-actions", classes="tp-actions"):
+                yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
+                yield Static("Close", id="tp-close", classes="action-btn -neutral")
+
+    def _compose_option_picker(
+        self,
+        prefix: str,
+        button_label: str,
+        header_label: str,
+        slot_count: int,
+    ) -> ComposeResult:
+        yield Static(button_label, id=f"{prefix}-picker-btn", classes="sb-chip")
+        with Vertical(id=f"{prefix}-picker-box"):
+            yield Static(header_label, id=f"{prefix}-picker-header")
+            with VerticalScroll(classes="picker-scroll"):
+                for idx in range(slot_count):
+                    yield Static("", id=f"{prefix}-opt-{idx}", classes="model-opt", markup=False)
+
+    def _compose_sidebar(self) -> ComposeResult:
+        with VerticalScroll(id="sidebar"):
+            with Horizontal(id="sidebar-top-row"):
+                yield Static("+ New Run", id="sb-new-run-btn")
+                yield Static("◫ Hide", id="sb-hide-btn")
+            yield Static("", id="sidebar-content")
+            yield Static("AGENT", classes="sb-section-title")
+            with Vertical(id="settings-group"):
+                yield from self._compose_option_picker(
+                    "provider", "Provider: pick…", "Select provider", _T3_PROVIDER_SLOTS
+                )
+                yield from self._compose_option_picker(
+                    "model", "Model: pick…", "Select model", _T3_MODEL_SLOTS
+                )
+                yield from self._compose_option_picker(
+                    "thought", "Think: —", "Thinking mode", _T3_THOUGHT_SLOTS
+                )
+                yield Static("Threads: new", id="threads-picker-btn", classes="sb-chip")
+                yield from self._compose_threads_picker()
+                yield Static("○ PR Video: OFF", id="demo-video-btn", classes="sb-chip")
+            yield Static("", id="agent-thread-status")
+            yield Static(
+                "tab tabs · ^n run · ^b hide\n^l clear · ^c quit",
+                id="sidebar-keys",
+            )
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
-            with VerticalScroll(id="stream"):
-                with Horizontal(id="logo-row"):
-                    yield Static(_render_logo(), id="logo")
-                    with Horizontal(id="top-actions", classes="btn-group"):
-                        yield Static("◫ Open", id="top-sidebar-btn", classes="top-util-btn")
-                with Horizontal(id="tab-row"), Horizontal(id="tab-bar"):
-                    yield Static("Overview", id="tab-overview", classes="tab-item -active")
-                    yield Static("Stories & ACs", id="tab-stories", classes="tab-item")
-                    yield Static("DoR & DoD", id="tab-gates", classes="tab-item")
-                    yield Static("Events", id="tab-events", classes="tab-item")
-                    yield Static("Diff", id="tab-diff", classes="tab-item")
-                    yield Static("Report", id="tab-report", classes="tab-item")
-                    yield Static("PR", id="tab-pr", classes="tab-item")
-                yield Static("", id="live-board")
-                yield Static("", id="command-log")
-            with Horizontal(id="action-bar"):
-                yield Static("", id="action-label")
-                yield Static("Confirm", id="act-approve", classes="action-btn -approve")
-                yield Static("Reject", id="act-reject", classes="action-btn -danger")
-                yield Static(
-                    "Grant Retries", id="act-grant-retries", classes="action-btn -approve"
-                )
-                yield Static("Manual Fix", id="act-manual-fix", classes="action-btn -neutral")
-                yield Static("Abort", id="act-abort", classes="action-btn -danger")
-                yield Static("✓ Mark Run Done", id="act-mark-done", classes="action-btn -approve")
-                yield Static("Open PR", id="act-open-pr", classes="action-btn -neutral")
-                yield Static("Merge PR", id="act-merge-pr", classes="action-btn -approve")
-                yield Static("■ Stop", id="act-stop-run", classes="action-btn -danger")
-            with Vertical(id="handoff-box"):
-                yield Static("", id="handoff-title")
-                yield Static("", id="handoff-prompt", markup=False)
-                with Horizontal(id="handoff-models"):
-                    yield Static("Provider:", classes="ho-field-label")
-                    yield Input(
-                        value=os.environ.get("MACHINA_T3_PROVIDER", ""),
-                        placeholder="optional (project default)",
-                        id="ho-provider",
-                        classes="ho-input",
-                        select_on_focus=False,
-                    )
-                    yield Static("Model:", classes="ho-field-label")
-                    yield Input(
-                        value=os.environ.get("MACHINA_T3_MODEL", ""),
-                        placeholder="optional (project default)",
-                        id="ho-model",
-                        classes="ho-input",
-                        select_on_focus=False,
-                    )
-                with Horizontal(id="handoff-thread"):
-                    yield Static("Thread:", classes="ho-field-label")
-                    yield Input(
-                        value=os.environ.get("MACHINA_T3_EXEC_THREAD_ID", ""),
-                        placeholder="saved id, custom id, or 'new' for fresh thread",
-                        id="ho-thread",
-                        classes="ho-input",
-                        select_on_focus=False,
-                    )
-                with Horizontal(id="handoff-actions"):
-                    yield Static("Send to T3 Code", id="ho-send-t3", classes="action-btn -approve")
-                    yield Static("Copy", id="ho-copy", classes="action-btn -neutral")
-                    yield Static("Cancel", id="ho-cancel", classes="action-btn -danger")
-            with Vertical(id="slash-menu"):
-                for idx in range(8):
-                    yield Static("", id=f"slash-opt-{idx}", classes="slash-item")
-            with Vertical(id="actions-menu-box"):
-                yield Static("Quick Actions & Commands", id="actions-menu-header")
-                yield Static("  Refresh state", id="menu-act-refresh", classes="model-opt")
-                yield Static("  Toggle sidebar", id="menu-act-sidebar", classes="model-opt")
-                yield Static("  Clear output log", id="menu-act-clear", classes="model-opt")
-                yield Static("  Run status (/status)", id="menu-act-status", classes="model-opt")
-                yield Static(
-                    "  Environment check (/doctor)",
-                    id="menu-act-doctor",
-                    classes="model-opt",
-                )
-                yield Static("  Manage threads…", id="menu-act-threads", classes="model-opt")
-                yield Static("  Show help (/help)", id="menu-act-help", classes="model-opt")
+            yield from self._compose_stream_area()
+            yield from self._compose_prompt_overlays()
             with Horizontal(id="guided-bar"):
                 yield Static("What's on your mind:", id="guided-label")
                 with Horizontal(id="profile-group", classes="btn-group"):
@@ -1470,106 +1582,7 @@ class MachinaTUI(App[None]):
                     select_on_focus=False,
                 )
         yield Static("", id="sidebar-resizer")
-        with VerticalScroll(id="sidebar"):
-            with Horizontal(id="sidebar-top-row"):
-                yield Static("+ New Run", id="sb-new-run-btn")
-                yield Static("◫ Hide", id="sb-hide-btn")
-            yield Static("", id="sidebar-content")
-            yield Static("AGENT", classes="sb-section-title")
-            with Vertical(id="settings-group"):
-                yield Static("Provider: pick…", id="provider-picker-btn", classes="sb-chip")
-                with Vertical(id="provider-picker-box"):
-                    yield Static("Select provider", id="provider-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_PROVIDER_SLOTS):
-                            yield Static(
-                                "",
-                                id=f"provider-opt-{idx}",
-                                classes="model-opt",
-                                markup=False,
-                            )
-                yield Static("Model: pick…", id="model-picker-btn", classes="sb-chip")
-                with Vertical(id="model-picker-box"):
-                    yield Static("Select model", id="model-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_MODEL_SLOTS):
-                            yield Static(
-                                "",
-                                id=f"model-opt-{idx}",
-                                classes="model-opt",
-                                markup=False,
-                            )
-                yield Static("Think: —", id="thought-picker-btn", classes="sb-chip")
-                with Vertical(id="thought-picker-box"):
-                    yield Static("Thinking mode", id="thought-picker-header")
-                    with VerticalScroll(classes="picker-scroll"):
-                        for idx in range(_T3_THOUGHT_SLOTS):
-                            yield Static(
-                                "",
-                                id=f"thought-opt-{idx}",
-                                classes="model-opt",
-                                markup=False,
-                            )
-                yield Static("Threads: new", id="threads-picker-btn", classes="sb-chip")
-                with Vertical(id="threads-picker-box"):
-                    yield Static("Threads", id="threads-picker-header")
-                    with Horizontal(classes="tp-row"):
-                        yield Static("Plan:", classes="tp-label")
-                        yield Input(
-                            value="",
-                            placeholder="fresh (or id)",
-                            id="tp-plan-input",
-                            classes="tp-input",
-                            select_on_focus=False,
-                        )
-                    with Horizontal(id="tp-plan-actions", classes="tp-actions"):
-                        yield Static("Save", id="tp-plan-save", classes="action-btn -approve")
-                        yield Static("New", id="tp-plan-new", classes="action-btn -neutral")
-                    with Horizontal(classes="tp-row"):
-                        yield Static("Exec:", classes="tp-label")
-                        yield Input(
-                            value="",
-                            placeholder="fresh (or id)",
-                            id="tp-exec-input",
-                            classes="tp-input",
-                            select_on_focus=False,
-                        )
-                    with Horizontal(id="tp-exec-actions", classes="tp-actions"):
-                        yield Static("Save", id="tp-exec-save", classes="action-btn -approve")
-                        yield Static("New", id="tp-exec-new", classes="action-btn -neutral")
-                    with Horizontal(classes="tp-row"):
-                        yield Static("Test:", classes="tp-label")
-                        yield Input(
-                            value="",
-                            placeholder="fresh (or id)",
-                            id="tp-tester-input",
-                            classes="tp-input",
-                            select_on_focus=False,
-                        )
-                    with Horizontal(id="tp-tester-actions", classes="tp-actions"):
-                        yield Static("Save", id="tp-tester-save", classes="action-btn -approve")
-                        yield Static("New", id="tp-tester-new", classes="action-btn -neutral")
-                    with Horizontal(classes="tp-row"):
-                        yield Static("Bynd:", classes="tp-label")
-                        yield Input(
-                            value="",
-                            placeholder="fresh (or id)",
-                            id="tp-review-input",
-                            classes="tp-input",
-                            select_on_focus=False,
-                        )
-                    with Horizontal(id="tp-review-actions", classes="tp-actions"):
-                        yield Static("Save", id="tp-review-save", classes="action-btn -approve")
-                        yield Static("New", id="tp-review-new", classes="action-btn -neutral")
-                    with Horizontal(id="tp-footer-actions", classes="tp-actions"):
-                        yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
-                        yield Static("Close", id="tp-close", classes="action-btn -neutral")
-                yield Static("○ PR Video: OFF", id="demo-video-btn", classes="sb-chip")
-            yield Static("", id="agent-thread-status")
-            yield Static(
-                "tab tabs · ^n run · ^b hide\n^l clear · ^c quit",
-                id="sidebar-keys",
-            )
+        yield from self._compose_sidebar()
         with VerticalScroll(id="setup-gate"):
             yield Static("", id="setup-gate-body")
 
@@ -1854,6 +1867,7 @@ class MachinaTUI(App[None]):
             self._t3_tester_thread_id,
             self._t3_exec_thread_id,
             self._t3_review_thread_id,
+            self._t3_ask_thread_id,
         ) = self._resolve_initial_t3_threads()
         self._demo_video_enabled = self._resolve_initial_demo_video()
         self._sync_model_widgets()
@@ -1951,6 +1965,7 @@ class MachinaTUI(App[None]):
             )
 
     async def on_unmount(self) -> None:
+        self._stop_ask_polling()
         tasks = [
             task
             for task in list(self._orchestrator_tasks.values())
@@ -2047,28 +2062,32 @@ class MachinaTUI(App[None]):
                 ttl=4.5,
             )
 
-    def _resolve_initial_t3_threads(self) -> tuple[str, str, str, str]:
+    def _resolve_initial_t3_threads(self) -> tuple[str, str, str, str, str]:
         env_plan = os.environ.get("MACHINA_T3_PLAN_THREAD_ID", "").strip()
         env_tester = os.environ.get("MACHINA_T3_TESTER_THREAD_ID", "").strip()
         env_exec = os.environ.get("MACHINA_T3_EXEC_THREAD_ID", "").strip()
         env_review = os.environ.get("MACHINA_T3_REVIEW_THREAD_ID", "").strip()
+        env_ask = os.environ.get("MACHINA_T3_ASK_THREAD_ID", "").strip()
         cfg_plan = ""
         cfg_tester = ""
         cfg_exec = ""
         cfg_review = ""
+        cfg_ask = ""
         try:
             cfg = load_config(self.repo_path)
             cfg_plan = (cfg.defaults.t3_plan_thread_id or "").strip()
             cfg_tester = (cfg.defaults.t3_tester_thread_id or "").strip()
             cfg_exec = (cfg.defaults.t3_exec_thread_id or "").strip()
             cfg_review = (cfg.defaults.t3_review_thread_id or "").strip()
+            cfg_ask = (cfg.defaults.t3_ask_thread_id or "").strip()
         except Exception:  # noqa: BLE001
-            cfg_plan = cfg_tester = cfg_exec = cfg_review = ""
+            cfg_plan = cfg_tester = cfg_exec = cfg_review = cfg_ask = ""
         return (
             env_plan or cfg_plan,
             env_tester or cfg_tester,
             env_exec or cfg_exec,
             env_review or cfg_review,
+            env_ask or cfg_ask,
         )
 
     def _thinking_spec_for_selected_model(self) -> tuple[str, tuple[str, ...], str]:
@@ -2287,10 +2306,11 @@ class MachinaTUI(App[None]):
             + int(bool(self._t3_tester_thread_id))
             + int(bool(self._t3_exec_thread_id))
             + int(bool(self._t3_review_thread_id))
+            + int(bool(self._t3_ask_thread_id))
         )
         if saved == 0:
             return "Threads: new"
-        return f"Threads {saved}/4"
+        return f"Threads {saved}/5"
 
     def _toggle_threads_picker(self) -> None:
         box = self.query_one("#threads-picker-box", Vertical)
@@ -2317,6 +2337,8 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             self.query_one("#tp-review-input", Input).value = self._t3_review_thread_id
         with contextlib.suppress(Exception):
+            self.query_one("#tp-ask-input", Input).value = self._t3_ask_thread_id
+        with contextlib.suppress(Exception):
             self.query_one("#threads-picker-btn", Static).update(self._threads_picker_label())
         with contextlib.suppress(Exception):
             self._update_agent_thread_status()
@@ -2331,6 +2353,8 @@ class MachinaTUI(App[None]):
             self._t3_tester_thread_id = clean or ""
         elif role == "review":
             self._t3_review_thread_id = clean or ""
+        elif role == "ask":
+            self._t3_ask_thread_id = clean or ""
         else:
             self._t3_exec_thread_id = clean or ""
         self._sync_thread_widgets()
@@ -2347,6 +2371,8 @@ class MachinaTUI(App[None]):
                 cfg.defaults.t3_tester_thread_id = clean
             elif role == "review":
                 cfg.defaults.t3_review_thread_id = clean
+            elif role == "ask":
+                cfg.defaults.t3_ask_thread_id = clean
             else:
                 cfg.defaults.t3_exec_thread_id = clean
             save_config(self.repo_path, cfg)
@@ -2364,6 +2390,7 @@ class MachinaTUI(App[None]):
             "tester": "Tester",
             "exec": "Execution",
             "review": "Beyonder",
+            "ask": "Ask",
         }.get(role, "Execution")
         if clean:
             suffix = " (saved)" if saved else ""
@@ -2372,7 +2399,12 @@ class MachinaTUI(App[None]):
             )
         else:
             self._show(
-                Text(f"✓ {label} thread cleared — next run starts a fresh thread.", style="#a6e3a1")
+                Text(
+                    f"✓ {label} thread cleared — next ask starts a fresh thread."
+                    if role == "ask"
+                    else f"✓ {label} thread cleared — next run starts a fresh thread.",
+                    style="#a6e3a1",
+                )
             )
 
     def _format_threads_status(self) -> Text:
@@ -2388,8 +2420,13 @@ class MachinaTUI(App[None]):
             self._t3_exec_thread_id or "(none — next run starts fresh)",
             style="#f4f4f5" if self._t3_exec_thread_id else "#71717a",
         )
+        txt.append("\n  ask  : ", style="#71717a")
         txt.append(
-            "\n\nUsage: /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
+            self._t3_ask_thread_id or "(none — next ask starts fresh)",
+            style="#f4f4f5" if self._t3_ask_thread_id else "#71717a",
+        )
+        txt.append(
+            "\n\nUsage: /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads ask <id|new|clear>  |  /threads clear",
             style="#71717a",
         )
         return txt
@@ -2791,100 +2828,100 @@ class MachinaTUI(App[None]):
             if self.active_tab in ("overview", "stories", "gates"):
                 self._render_live_board(force=True)
 
+    def _should_shimmer_overview(self, active: RunRecord | None) -> bool:
+        if self.active_tab != "overview" or active is None:
+            return False
+        if not self._is_completed_run(active):
+            return True
+        return (
+            active.status == RunStatus.COMPLETED
+            and self._display_pct.get(active.id, 100.0) < 100.0
+        )
+
     def _tick_shimmer(self) -> None:
         ongoing, _ = self._partition_runs()
         has_ongoing = bool(ongoing)
         active = self._active_run()
-        render_overview = (
-            self.active_tab == "overview"
-            and active is not None
-            and (
-                not self._is_completed_run(active)
-                or (
-                    active.status == RunStatus.COMPLETED
-                    and self._display_pct.get(active.id, 100.0) < 100.0
-                )
-            )
+        render_overview = self._should_shimmer_overview(active)
+        render_ask = (
+            self._ask_session_active
+            and not self._new_run_page
+            and self._is_ask_turn_active()
         )
-        if not has_ongoing and not render_overview:
+        if not has_ongoing and not render_overview and not render_ask:
             return
         self._shimmer_frame += 1
-        # Batch all shimmer updates into one atomic frame (DEC ?2026h/l) so the
-        # terminal cursor never jumps or blinks across the screen mid-repaint.
         with self.batch_update():
             if has_ongoing:
                 self._update_sidebar()
-            self._sync_tab_shimmer(active)
-            if render_overview:
+            if not (self._ask_session_active and not self._new_run_page):
+                self._sync_tab_shimmer(active)
+            if render_overview or render_ask:
                 self._render_live_board()
         with contextlib.suppress(Exception):
             self._driver.write("\x1b[?25l")
 
+    def _is_verifying_active(self, active: RunRecord | None) -> bool:
+        if active is None or self._is_completed_run(active):
+            return False
+        if active.status not in (RunStatus.RUNNING, RunStatus.INTEGRATING):
+            return False
+        return any(t.status == TaskStatus.IN_PROGRESS for t in self.active_tasks) or any(
+            st == "verifying" for st, _ in self._resolve_ac_proofs(active).values()
+        )
+
+    def _sync_agile_tab_shimmer(self, active: RunRecord | None, verifying: bool) -> None:
+        stories_tab = self.query_one("#tab-stories", Static)
+        gates_tab = self.query_one("#tab-gates", Static)
+        show_agile = get_run_mode_policy(active).show_agile_tabs
+        stories_tab.display = show_agile
+        gates_tab.display = show_agile
+        if verifying:
+            stories_tab.update(
+                self._shimmer_text("Stories & ACs", self._shimmer_frame, dots=False, palette="cyan")
+            )
+            gates_tab.update(
+                self._shimmer_text("DoR & DoD", self._shimmer_frame, dots=False, palette="amber")
+            )
+        else:
+            stories_tab.update("Stories & ACs")
+            gates_tab.update("DoR & DoD")
+
+    def _sync_diff_pr_tab_highlights(self, active: RunRecord | None, metrics: dict[str, Any]) -> None:
+        diff_tab = self.query_one("#tab-diff", Static)
+        pr_tab = self.query_one("#tab-pr", Static)
+        has_pr_url = active is not None and bool(active.pr_url or metrics.get("pr_url"))
+        has_diff_update = active is not None and (
+            bool(metrics.get("files_changed") or [])
+            or any(t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED) for t in self.active_tasks)
+            or (self._is_completed_run(active) and has_pr_url)
+        )
+        diff_tab.set_class(has_diff_update, "-diff-ready")
+        diff_tab.update(Text("Diff", style="bold #22d3ee") if has_diff_update else "Diff")
+
+        pr_activity = self._activity_indicator(active) if active is not None else None
+        pr_tab.set_class(has_pr_url and pr_activity is None, "-pr-ready")
+        if pr_activity is not None:
+            palette = "amber" if pr_activity[1] == "#fbbf24" else "purple"
+            pr_tab.update(
+                self._shimmer_text("PR", self._shimmer_frame, dots=False, palette=palette)
+            )
+        elif has_pr_url:
+            pr_tab.update(Text("PR", style="bold #a6e3a1"))
+        else:
+            pr_tab.update("PR")
+
     def _sync_tab_shimmer(self, active: RunRecord | None) -> None:
         """Animate review-tab labels while active and highlight Diff/PR once updated."""
         with contextlib.suppress(Exception):
-            stories_tab = self.query_one("#tab-stories", Static)
-            gates_tab = self.query_one("#tab-gates", Static)
-            diff_tab = self.query_one("#tab-diff", Static)
-            pr_tab = self.query_one("#tab-pr", Static)
-            show_agile = get_run_mode_policy(active).show_agile_tabs
-            stories_tab.display = show_agile
-            gates_tab.display = show_agile
-            verifying_active = (
-                active is not None
-                and not self._is_completed_run(active)
-                and (
-                    active.status == RunStatus.RUNNING
-                    or active.status == RunStatus.INTEGRATING
-                )
-                and (
-                    any(t.status == TaskStatus.IN_PROGRESS for t in self.active_tasks)
-                    or any(
-                        st == "verifying"
-                        for st, _ in self._resolve_ac_proofs(active).values()
-                    )
-                )
-            )
-            if verifying_active:
-                stories_tab.update(
-                    self._shimmer_text("Stories & ACs", self._shimmer_frame, dots=False, palette="cyan")
-                )
-                gates_tab.update(
-                    self._shimmer_text("DoR & DoD", self._shimmer_frame, dots=False, palette="amber")
-                )
-            else:
-                stories_tab.update("Stories & ACs")
-                gates_tab.update("DoR & DoD")
-
+            conv_tab = self.query_one("#tab-conversation", Static)
+            conv_tab.display = False
+            conv_tab.set_class(False, "-active")
+            for base_tab in ("overview", "events", "diff", "report", "pr"):
+                self.query_one(f"#tab-{base_tab}", Static).display = True
+            self._sync_agile_tab_shimmer(active, self._is_verifying_active(active))
             metrics = (active.baseline_metrics or {}) if active is not None else {}
-            files_changed = metrics.get("files_changed") or []
-            has_diff_update = active is not None and (
-                bool(files_changed)
-                or any(
-                    t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED)
-                    for t in self.active_tasks
-                )
-                or self._is_completed_run(active)
-                and bool(active.pr_url or metrics.get("pr_url"))
-            )
-            diff_tab.set_class(has_diff_update, "-diff-ready")
-            if has_diff_update:
-                diff_tab.update(Text("Diff", style="bold #22d3ee"))
-            else:
-                diff_tab.update("Diff")
-
-            has_pr_url = active is not None and bool(active.pr_url or metrics.get("pr_url"))
-            pr_activity = self._activity_indicator(active) if active is not None else None
-            pr_tab.set_class(has_pr_url and pr_activity is None, "-pr-ready")
-            if pr_activity is not None:
-                palette = "amber" if pr_activity[1] == "#fbbf24" else "purple"
-                pr_tab.update(
-                    self._shimmer_text("PR", self._shimmer_frame, dots=False, palette=palette)
-                )
-            elif has_pr_url:
-                pr_tab.update(Text("PR", style="bold #a6e3a1"))
-            else:
-                pr_tab.update("PR")
+            self._sync_diff_pr_tab_highlights(active, metrics)
 
     def _click_hits_prompt(self, event: events.MouseEvent) -> bool:
         """Check whether absolute screen coordinates fall anywhere inside `#prompt-box`."""
@@ -2895,9 +2932,14 @@ class MachinaTUI(App[None]):
         tab_bar = self.query_one("#tab-bar")
         if not tab_bar.display or not tab_bar.region.contains(int(event.screen_x), int(event.screen_y)):
             return None
+        if self._ask_session_active and not self._new_run_page:
+            conv_tab = self.query_one("#tab-conversation")
+            if conv_tab.display and conv_tab.region.contains(int(event.screen_x), int(event.screen_y)):
+                return "conversation"
+            return None
         for name in self._TAB_ORDER:
             tab = self.query_one(f"#tab-{name}")
-            if tab.region.contains(int(event.screen_x), int(event.screen_y)):
+            if tab.display and tab.region.contains(int(event.screen_x), int(event.screen_y)):
                 return name
         return None
 
@@ -3099,6 +3141,7 @@ class MachinaTUI(App[None]):
                 "#tp-exec-input",
                 "#tp-tester-input",
                 "#tp-review-input",
+                "#tp-ask-input",
             ):
                 inp = self.query_one(iid, Input)
                 if inp.region.contains(int(event.screen_x), int(event.screen_y)):
@@ -3119,41 +3162,45 @@ class MachinaTUI(App[None]):
             return "completed"
         return None
 
+    @staticmethod
+    def _active_run_prompt_placeholder(active: RunRecord) -> str:
+        if active.is_aborted:
+            return "Run aborted — read-only (use /new or + New Run for a fresh run)"
+        if active.mode_policy.is_fast and active.is_ongoing:
+            return "⚡ Fast run in progress — click ■ Stop above to stop…"
+        if active.mode_policy.is_fast:
+            return f"⚡ Continue this fast run (Round {active.iteration + 1}) — or /new for a fresh run"
+        if active.is_planning:
+            return "Type to steer the live plan, or click ■ Stop…"
+        if active.status == RunStatus.AWAITING_APPROVAL:
+            return "Type changes to revise Stories / ACs / DoR, or click Confirm…"
+        if active.is_executing:
+            return "Sprint running — click ■ Stop above to stop…"
+        return f"Continue this run (Round {active.iteration + 1}) — or /new for a fresh run"
+
     def _sync_guided_bar(self) -> None:
         with contextlib.suppress(Exception):
             self.query_one("#guided-bar").display = self._new_run_page
-            if not self._new_run_page:
-                active = self._active_run()
-                if active is not None:
-                    prompt = self.query_one("#prompt-input", _PromptInput)
-                    if active.is_aborted:
-                        prompt.placeholder = (
-                            "Run aborted — read-only (use /new or + New Run for a fresh run)"
-                        )
-                    elif active.mode_policy.is_fast and active.is_ongoing:
-                        prompt.placeholder = (
-                            "⚡ Fast run in progress — click ■ Stop above to stop…"
-                        )
-                    elif active.mode_policy.is_fast:
-                        prompt.placeholder = (
-                            f"⚡ Continue this fast run (Round {active.iteration + 1}) — or /new for a fresh run"
-                        )
-                    elif active.is_planning:
-                        prompt.placeholder = "Type to steer the live plan, or click ■ Stop…"
-                    elif active.status == RunStatus.AWAITING_APPROVAL:
-                        prompt.placeholder = (
-                            "Type changes to revise Stories / ACs / DoR, or click Confirm…"
-                        )
-                    elif active.is_executing:
-                        prompt.placeholder = "Sprint running — click ■ Stop above to stop…"
-                    else:
-                        prompt.placeholder = (
-                            f"Continue this run (Round {active.iteration + 1}) — or /new for a fresh run"
-                        )
+            if self._new_run_page:
+                return
+            prompt = self.query_one("#prompt-input", _PromptInput)
+            if self._ask_session_active:
+                prompt.placeholder = (
+                    "Ask a follow-up question (read-only) — or /ask new for a fresh chat"
+                )
+                return
+            active = self._active_run()
+            if active is not None:
+                prompt.placeholder = self._active_run_prompt_placeholder(active)
 
     def _open_new_run_page(self) -> None:
+        self._ask_session_active = False
+        self._stop_ask_polling()
         self._new_run_page = True
         self.active_run_id = None
+        if self.active_tab == "conversation":
+            self.active_tab = "overview"
+        self._sync_ask_tab_chrome()
         self.active_stories = []
         self.active_tasks = []
         self.active_gates = []
@@ -3172,8 +3219,7 @@ class MachinaTUI(App[None]):
         self._set_guided_profile(RunProfile.FEATURE)
         self._focus_prompt()
 
-    async def on_mouse_down(self, event: events.MouseDown) -> None:
-        """Focus the input when clicking `#prompt-box`, handle tabs, resizer & sidebar runs."""
+    def _handle_resizer_mouse_down(self, event: events.MouseDown) -> bool:
         with contextlib.suppress(Exception):
             resizer = self.query_one("#sidebar-resizer", Static)
             if resizer.display and resizer.region.contains(int(event.screen_x), int(event.screen_y)):
@@ -3182,7 +3228,53 @@ class MachinaTUI(App[None]):
                 resizer.update("↔")
                 self.capture_mouse(resizer)
                 event.stop()
-                return
+                return True
+        return False
+
+    async def _handle_sidebar_click(self, event: events.MouseDown) -> bool:
+        group_hit = self._click_hits_sidebar_header(event)
+        if group_hit == "ongoing":
+            self._ongoing_expanded = not self._ongoing_expanded
+            self._update_sidebar(force=True)
+            return True
+        if group_hit == "completed":
+            self._completed_expanded = not self._completed_expanded
+            self._update_sidebar(force=True)
+            return True
+        delete_run_id = self._click_hits_sidebar_delete(event)
+        if delete_run_id is not None:
+            event.stop()
+            self.screen.set_focus(None)
+            await self._delete_completed_run(delete_run_id)
+            return True
+        run_id = self._click_hits_sidebar_run(event)
+        if run_id is not None:
+            self.screen.set_focus(None)
+            if run_id != self.active_run_id or self._new_run_page or self._ask_session_active:
+                was_ask = self._ask_session_active
+                self._ask_session_active = False
+                self._stop_ask_polling()
+                self._new_run_page = False
+                if self.active_tab == "conversation":
+                    self.active_tab = "overview"
+                if was_ask:
+                    self._show("")
+                self._sync_guided_bar()
+                self.active_run_id = run_id
+                await self._refresh_state(force=True)
+            return True
+        if self._click_hits_sidebar_start_pg(event):
+            await self._start_postgres()
+            return True
+        if self._click_hits_sidebar_git_sync(event):
+            self._trigger_git_sync()
+            return True
+        return False
+
+    async def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Focus the input when clicking `#prompt-box`, handle tabs, resizer & sidebar runs."""
+        if self._handle_resizer_mouse_down(event):
+            return
         tab_name = self._click_hits_tab(event)
         if tab_name is not None:
             self.action_set_tab(tab_name)
@@ -3191,35 +3283,7 @@ class MachinaTUI(App[None]):
         if ho_inp is not None:
             self.screen.set_focus(ho_inp, scroll_visible=False)
             return
-        group_hit = self._click_hits_sidebar_header(event)
-        if group_hit == "ongoing":
-            self._ongoing_expanded = not self._ongoing_expanded
-            self._update_sidebar(force=True)
-            return
-        if group_hit == "completed":
-            self._completed_expanded = not self._completed_expanded
-            self._update_sidebar(force=True)
-            return
-        delete_run_id = self._click_hits_sidebar_delete(event)
-        if delete_run_id is not None:
-            event.stop()
-            self.screen.set_focus(None)
-            await self._delete_completed_run(delete_run_id)
-            return
-        run_id = self._click_hits_sidebar_run(event)
-        if run_id is not None:
-            self.screen.set_focus(None)
-            if run_id != self.active_run_id or self._new_run_page:
-                self._new_run_page = False
-                self._sync_guided_bar()
-                self.active_run_id = run_id
-                await self._refresh_state()
-            return
-        if self._click_hits_sidebar_start_pg(event):
-            await self._start_postgres()
-            return
-        if self._click_hits_sidebar_git_sync(event):
-            self._trigger_git_sync()
+        if await self._handle_sidebar_click(event):
             return
         if self._click_hits_prompt(event):
             self._focus_prompt()
@@ -3242,6 +3306,9 @@ class MachinaTUI(App[None]):
             self._focus_prompt()
 
     async def _run_contextual_action(self, widget_id: str) -> bool:
+        if widget_id == "act-stop-run" and self._ask_session_active and not self._new_run_page:
+            await self._stop_ask_turn()
+            return True
 
         active = self._active_run()
         if active is None:
@@ -3328,187 +3395,171 @@ class MachinaTUI(App[None]):
             return True
         return False
 
-    async def on_click(self, event: events.Click) -> None:
-        """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
-        wid = event.widget.id if event.widget is not None else None
-        if wid is not None and wid.startswith("att-chip-"):
-            try:
-                idx = int(wid.removeprefix("att-chip-"))
-            except ValueError:
-                return
-            if 0 <= idx < len(self._attached_images):
-                removed = self._attached_images[idx]
-                self._attached_images = remove_attachment(self._attached_images, str(idx + 1))
-                await self._refresh_attachments_bar()
-                self._show(Text(f"Detached {removed.name}", style="#a1a1aa"))
-            self._focus_prompt()
-            return
-        if wid == "prompt-send":
+    _THREAD_ROLES: ClassVar[tuple[str, ...]] = ("plan", "tester", "exec", "review", "ask")
+
+    @staticmethod
+    def _parse_indexed_widget_id(wid: str, prefix: str) -> int | None:
+        if not wid.startswith(prefix):
+            return None
+        try:
+            return int(wid.removeprefix(prefix))
+        except ValueError:
+            return None
+
+    async def _handle_attachment_chip_click(self, wid: str) -> bool:
+        idx = self._parse_indexed_widget_id(wid, "att-chip-")
+        if idx is None:
+            return False
+        if 0 <= idx < len(self._attached_images):
+            removed = self._attached_images[idx]
+            self._attached_images = remove_attachment(self._attached_images, str(idx + 1))
+            await self._refresh_attachments_bar()
+            self._show(Text(f"Detached {removed.name}", style="#a1a1aa"))
+        self._focus_prompt()
+        return True
+
+    async def _handle_slash_opt_click(self, wid: str) -> bool:
+        idx = self._parse_indexed_widget_id(wid, "slash-opt-")
+        if idx is None:
+            return False
+        if 0 <= idx < len(self._slash_matches):
+            cmd, _, needs_args = self._slash_matches[idx]
             prompt = self.query_one("#prompt-input", _PromptInput)
-            await prompt.action_submit()
+            self._hide_slash_menu()
+            if needs_args:
+                prompt.value = f"{cmd} "
+                prompt.cursor_position = len(prompt.value)
+            else:
+                prompt.value = ""
+                await self._handle_slash_command(cmd)
             self._focus_prompt()
-            return
-        if wid is not None and wid.startswith("slash-opt-"):
-            try:
-                idx = int(wid.removeprefix("slash-opt-"))
-            except ValueError:
-                return
-            if 0 <= idx < len(self._slash_matches):
-                cmd, _, needs_args = self._slash_matches[idx]
-                prompt = self.query_one("#prompt-input", _PromptInput)
-                self._hide_slash_menu()
-                if needs_args:
-                    prompt.value = f"{cmd} "
-                    prompt.cursor_position = len(prompt.value)
-                    self._focus_prompt()
-                else:
-                    prompt.value = ""
-                    await self._handle_slash_command(cmd)
-                    self._focus_prompt()
-            return
-        if wid == "top-refresh-btn":
-            await self._refresh_state(force=True)
-            return
-        if wid == "sb-new-run-btn":
-            self._open_new_run_page()
-            return
-        if wid in ("top-sidebar-btn", "sb-hide-btn"):
-            self.action_toggle_sidebar()
-            return
-        if wid in ("top-menu-btn", "actions-menu-btn"):
-            self._toggle_actions_menu()
-            return
-        if wid == "menu-act-refresh":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._refresh_state(force=True)
-            return
-        if wid == "menu-act-sidebar":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            self.action_toggle_sidebar()
-            return
-        if wid == "menu-act-clear":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            self.action_clear_log()
-            return
-        if wid == "menu-act-status":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._handle_slash_command("/status")
-            return
-        if wid == "menu-act-doctor":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._handle_slash_command("/doctor")
-            return
-        if wid == "menu-act-threads":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            self._toggle_threads_picker()
-            return
-        if wid == "menu-act-help":
-            self.query_one("#actions-menu-box", Vertical).display = False
-            await self._handle_slash_command("/help")
-            return
-        if wid == "provider-picker-btn":
-            self._toggle_provider_picker()
-            return
-        if wid == "model-picker-btn":
-            self._toggle_model_picker()
-            return
-        if wid == "thought-picker-btn":
-            self._toggle_thought_picker()
-            return
-        if wid is not None and wid.startswith("thought-opt-"):
-            try:
-                idx = int(wid.removeprefix("thought-opt-"))
-            except ValueError:
-                return
-            if 0 <= idx < len(self._t3_thought_values):
-                self._apply_t3_thought_level(self._t3_thought_values[idx])
-            return
-        if wid == "demo-video-btn":
-            self._toggle_demo_video()
-            return
-        if wid == "threads-picker-btn":
-            self._toggle_threads_picker()
-            return
-        if wid == "tp-plan-save":
-            val = self.query_one("#tp-plan-input", Input).value.strip()
-            self._apply_t3_thread("plan", val or None)
-            return
-        if wid == "tp-plan-new":
-            self._apply_t3_thread("plan", None)
-            return
-        if wid == "tp-exec-save":
-            val = self.query_one("#tp-exec-input", Input).value.strip()
-            self._apply_t3_thread("exec", val or None)
-            return
-        if wid == "tp-exec-new":
-            self._apply_t3_thread("exec", None)
-            return
-        if wid == "tp-tester-save":
-            val = self.query_one("#tp-tester-input", Input).value.strip()
-            self._apply_t3_thread("tester", val or None)
-            return
-        if wid == "tp-tester-new":
-            self._apply_t3_thread("tester", None)
-            return
-        if wid == "tp-review-save":
-            val = self.query_one("#tp-review-input", Input).value.strip()
-            self._apply_t3_thread("review", val or None)
-            return
-        if wid == "tp-review-new":
-            self._apply_t3_thread("review", None)
-            return
+        return True
+
+    async def _handle_actions_menu_click(self, wid: str) -> bool:
+        handlers: dict[str, Callable[[], Any]] = {
+            "menu-act-refresh": lambda: self._refresh_state(force=True),
+            "menu-act-sidebar": self.action_toggle_sidebar,
+            "menu-act-clear": self.action_clear_log,
+            "menu-act-status": lambda: self._handle_slash_command("/status"),
+            "menu-act-doctor": lambda: self._handle_slash_command("/doctor"),
+            "menu-act-threads": self._toggle_threads_picker,
+            "menu-act-help": lambda: self._handle_slash_command("/help"),
+        }
+        handler = handlers.get(wid)
+        if handler is None:
+            return False
+        self.query_one("#actions-menu-box", Vertical).display = False
+        result = handler()
+        if inspect.isawaitable(result):
+            await result
+        return True
+
+    def _handle_threads_picker_click(self, wid: str) -> bool:
         if wid == "tp-clear-both":
-            self._persist_t3_thread("plan", None)
-            self._persist_t3_thread("tester", None)
-            self._persist_t3_thread("exec", None)
-            self._persist_t3_thread("review", None)
+            for role in self._THREAD_ROLES:
+                self._persist_t3_thread(role, None)
             self._show(
-                Text("✓ Cleared all 4 saved threads — next runs start fresh.", style="#a6e3a1")
+                Text("✓ Cleared all 5 saved threads — next runs start fresh.", style="#a6e3a1")
             )
-            return
+            return True
         if wid == "tp-close":
             self.query_one("#threads-picker-box", Vertical).display = False
-            return
-        if wid in ("tp-plan-input", "tp-tester-input", "tp-exec-input", "tp-review-input"):
-            return
-        if wid is not None and wid.startswith("provider-opt-"):
-            try:
-                idx = int(wid.removeprefix("provider-opt-"))
-            except ValueError:
-                return
+            return True
+        for role in self._THREAD_ROLES:
+            if wid == f"tp-{role}-save":
+                val = self.query_one(f"#tp-{role}-input", Input).value.strip()
+                self._apply_t3_thread(role, val or None)
+                return True
+            if wid == f"tp-{role}-new":
+                self._apply_t3_thread(role, None)
+                return True
+            if wid == f"tp-{role}-input":
+                return True
+        return False
+
+    def _handle_picker_option_click(self, wid: str) -> bool:
+        if (idx := self._parse_indexed_widget_id(wid, "thought-opt-")) is not None:
+            if 0 <= idx < len(self._t3_thought_values):
+                self._apply_t3_thought_level(self._t3_thought_values[idx])
+            return True
+        if (idx := self._parse_indexed_widget_id(wid, "provider-opt-")) is not None:
             if 0 <= idx < len(self._t3_catalog):
                 self._apply_t3_provider(self._t3_catalog[idx].instance_id)
-            return
-        if wid is not None and wid.startswith("model-opt-"):
-            try:
-                idx = int(wid.removeprefix("model-opt-"))
-            except ValueError:
-                return
+            return True
+        if (idx := self._parse_indexed_widget_id(wid, "model-opt-")) is not None:
             if 0 <= idx < len(self._visible_model_options):
                 prov, model = self._visible_model_options[idx]
                 self._apply_t3_model(prov.instance_id, model.slug)
-            return
+            return True
+        return False
+
+    def _handle_guided_chip_click(self, wid: str) -> bool:
         if wid == "fast-mode-btn":
             self._toggle_fast_mode()
             self._focus_prompt()
+            return True
+        if not wid.startswith("prof-"):
+            return False
+        if wid == "prof-ask":
+            self._set_ask_mode(True)
+            return True
+        try:
+            self._set_guided_profile(RunProfile(wid.removeprefix("prof-")))
+        except ValueError:
+            pass
+        return True
+
+    async def _handle_simple_button_click(self, wid: str) -> bool:
+        if wid == "prompt-send":
+            await self.query_one("#prompt-input", _PromptInput).action_submit()
+            self._focus_prompt()
+            return True
+        if wid == "top-refresh-btn":
+            await self._refresh_state(force=True)
+            return True
+        sync_buttons: dict[str, Callable[[], Any]] = {
+            "sb-new-run-btn": self._open_new_run_page,
+            "top-sidebar-btn": self.action_toggle_sidebar,
+            "sb-hide-btn": self.action_toggle_sidebar,
+            "top-menu-btn": self._toggle_actions_menu,
+            "actions-menu-btn": self._toggle_actions_menu,
+            "provider-picker-btn": self._toggle_provider_picker,
+            "model-picker-btn": self._toggle_model_picker,
+            "thought-picker-btn": self._toggle_thought_picker,
+            "demo-video-btn": self._toggle_demo_video,
+            "threads-picker-btn": self._toggle_threads_picker,
+        }
+        handler = sync_buttons.get(wid)
+        if handler is None:
+            return False
+        handler()
+        return True
+
+    async def on_click(self, event: events.Click) -> None:
+        """Handle `#prompt-send`, slash menu clicks, contextual buttons, and focus."""
+        wid = event.widget.id if event.widget is not None else None
+        if wid is None:
+            if self._click_hits_prompt(event):
+                self._focus_prompt()
             return
-        if wid is not None and wid.startswith("prof-"):
-            if wid == "prof-ask":
-                self._set_ask_mode(True)
-                return
-            raw_prof = wid.removeprefix("prof-")
-            try:
-                prof = RunProfile(raw_prof)
-            except ValueError:
-                return
-            self._set_guided_profile(prof)
+        if (
+            await self._handle_simple_button_click(wid)
+            or await self._handle_attachment_chip_click(wid)
+            or await self._handle_slash_opt_click(wid)
+            or await self._handle_actions_menu_click(wid)
+        ):
             return
-        if wid is not None and wid.startswith("ho-"):
-            if wid in ("ho-provider", "ho-model", "ho-thread"):
-                return
-            await self._handle_handoff_action(wid)
+        if (
+            self._handle_threads_picker_click(wid)
+            or self._handle_picker_option_click(wid)
+            or self._handle_guided_chip_click(wid)
+        ):
             return
-        if wid is not None and wid.startswith("act-"):
+        if wid.startswith("ho-"):
+            if wid not in ("ho-provider", "ho-model", "ho-thread"):
+                await self._handle_handoff_action(wid)
+            return
+        if wid.startswith("act-"):
             await self._run_contextual_action(wid)
             return
         if self._click_hits_prompt(event):
@@ -4162,125 +4213,106 @@ class MachinaTUI(App[None]):
         hrs, mins = divmod(mins, 60)
         return f"{hrs}h{mins:02d}m"
 
+    @staticmethod
+    def _short_tid(raw_tid: str) -> str:
+        return (raw_tid[:7] + "…") if len(raw_tid) > 8 else (raw_tid or "fresh")
+
+    @staticmethod
+    def _elapsed_since(anchor: datetime | None) -> float | None:
+        if anchor is None:
+            return None
+        now = datetime.now(anchor.tzinfo) if anchor.tzinfo is not None else datetime.now()
+        return (now - anchor).total_seconds()
+
+    def _compute_worker_activity(
+        self, ongoing: list[RunRecord]
+    ) -> dict[str, tuple[bool, float | None]]:
+        active_plan = next(
+            (r for r in ongoing if r.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)),
+            None,
+        )
+        plan_elapsed = (
+            (time.monotonic() - self._plan_started_at)
+            if self._plan_started_at is not None
+            else self._elapsed_since(active_plan.updated_at or active_plan.created_at)
+            if active_plan is not None
+            else None
+        )
+        active_exec = next(
+            (r for r in ongoing if r.status in (RunStatus.RUNNING, RunStatus.INTEGRATING)),
+            None,
+        )
+        metrics = (active_exec.baseline_metrics or {}) if active_exec else {}
+        workers = metrics.get("orchestrator_workers")
+        orch_workers = workers if isinstance(workers, dict) else {}
+        tester_running = bool(
+            active_exec is not None
+            and str((orch_workers.get("tester") or {}).get("status") or "") == "running"
+        )
+        review_running = bool(
+            active_exec is not None
+            and any(
+                isinstance(w, dict)
+                and str(w.get("role") or "") in BEYONDER_WORKER_ROLES
+                and str(w.get("status") or "") == "running"
+                for w in orch_workers.values()
+            )
+        )
+        beyonder_splitting = bool(
+            active_exec is not None
+            and str((orch_workers.get("beyonder") or {}).get("status") or "") == "running"
+            and str(metrics.get("orchestrator_state") or "") == "beyonder_split"
+        )
+        exec_running = active_exec is not None and not beyonder_splitting
+        exec_elapsed = (
+            self._elapsed_since(active_exec.updated_at or active_exec.created_at)
+            if active_exec is not None and exec_running
+            else None
+        )
+        return {
+            "plan": (bool(self._planning_in_progress or active_plan is not None), plan_elapsed),
+            "exec": (exec_running, exec_elapsed),
+            "tester": (tester_running, None),
+            "review": (review_running, None),
+            "ask": (self._is_ask_turn_active(), None),
+        }
+
+    def _append_idle_or_running_line(
+        self,
+        txt: Text,
+        label: str,
+        thread_id: str,
+        running: bool,
+        run_style: str,
+        elapsed: float | None = None,
+    ) -> None:
+        txt.append(f"{label} ", style="#a1a1aa")
+        if running:
+            txt.append("✦ running", style=run_style)
+            if elapsed is not None:
+                txt.append(f" {self._format_runtime_short(elapsed)}", style="#71717a")
+            return
+        txt.append("● idle", style="#71717a")
+        txt.append(f" · {self._short_tid(thread_id)}", style="#a6e3a1" if thread_id else "#52525b")
+
     def _update_agent_thread_status(self) -> None:
         with contextlib.suppress(Exception):
             widget = self.query_one("#agent-thread-status", Static)
-            txt = Text()
             ongoing, _ = self._partition_runs()
-            active_plan_run = next(
-                (r for r in ongoing if r.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING)),
-                None,
+            activity = self._compute_worker_activity(ongoing)
+            rows = (
+                ("Plan", self._t3_plan_thread_id, "plan", "#c4b5fd"),
+                ("Exec", self._t3_exec_thread_id, "exec", "#a6e3a1"),
+                ("Test", self._t3_tester_thread_id, "tester", "#22d3ee"),
+                ("Bynd", self._t3_review_thread_id, "review", "#fbbf24"),
+                ("Ask", self._t3_ask_thread_id, "ask", "#c4b5fd"),
             )
-            plan_running = bool(
-                self._planning_in_progress
-                or active_plan_run is not None
-            )
-            plan_id = (
-                (self._t3_plan_thread_id[:7] + "…")
-                if len(self._t3_plan_thread_id) > 8
-                else (self._t3_plan_thread_id or "fresh")
-            )
-            txt.append("Plan ", style="#a1a1aa")
-            if plan_running:
-                txt.append("✦ running", style="#c4b5fd")
-                if self._plan_started_at is not None:
-                    elapsed = time.monotonic() - self._plan_started_at
-                    txt.append(f" {self._format_runtime_short(elapsed)}", style="#71717a")
-                elif active_plan_run is not None:
-                    anchor = active_plan_run.updated_at or active_plan_run.created_at
-                    if anchor is not None:
-                        now = (
-                            datetime.now(anchor.tzinfo)
-                            if anchor.tzinfo is not None
-                            else datetime.now()
-                        )
-                        txt.append(
-                            f" {self._format_runtime_short((now - anchor).total_seconds())}",
-                            style="#71717a",
-                        )
-            else:
-                txt.append("● idle", style="#71717a")
-                txt.append(
-                    f" · {plan_id}",
-                    style="#a6e3a1" if self._t3_plan_thread_id else "#52525b",
-                )
-
-            txt.append("\n")
-
-            active_exec = next(
-                (
-                    r
-                    for r in ongoing
-                    if r.status in (RunStatus.RUNNING, RunStatus.INTEGRATING)
-                ),
-                None,
-            )
-            def _short_tid(raw_tid: str) -> str:
-                return (raw_tid[:7] + "…") if len(raw_tid) > 8 else (raw_tid or "fresh")
-
-            active_metrics = (active_exec.baseline_metrics or {}) if active_exec else {}
-            orch_workers = active_metrics.get("orchestrator_workers")
-            orch_workers = orch_workers if isinstance(orch_workers, dict) else {}
-            tester_running = bool(
-                active_exec is not None
-                and str((orch_workers.get("tester") or {}).get("status") or "") == "running"
-            )
-            review_running = bool(
-                active_exec is not None
-                and any(
-                    isinstance(w, dict)
-                    and str(w.get("role") or "") in BEYONDER_WORKER_ROLES
-                    and str(w.get("status") or "") == "running"
-                    for w in orch_workers.values()
-                )
-            )
-            beyonder_splitting = bool(
-                active_exec is not None
-                and str((orch_workers.get("beyonder") or {}).get("status") or "") == "running"
-                and str(active_metrics.get("orchestrator_state") or "") == "beyonder_split"
-            )
-            exec_running = bool(active_exec is not None and not beyonder_splitting)
-
-            exec_id = _short_tid(self._t3_exec_thread_id)
-            txt.append("Exec ", style="#a1a1aa")
-            if active_exec is not None and exec_running:
-                txt.append("✦ running", style="#a6e3a1")
-                anchor = active_exec.updated_at or active_exec.created_at
-                if anchor is not None:
-                    now = (
-                        datetime.now(anchor.tzinfo)
-                        if anchor.tzinfo is not None
-                        else datetime.now()
-                    )
-                    elapsed_exec = (now - anchor).total_seconds()
-                    txt.append(f" {self._format_runtime_short(elapsed_exec)}", style="#71717a")
-            else:
-                txt.append("● idle", style="#71717a")
-                txt.append(
-                    f" · {exec_id}",
-                    style="#a6e3a1" if self._t3_exec_thread_id else "#52525b",
-                )
-
-            txt.append("\nTest ", style="#a1a1aa")
-            if tester_running:
-                txt.append("✦ running", style="#22d3ee")
-            else:
-                txt.append("● idle", style="#71717a")
-                txt.append(
-                    f" · {_short_tid(self._t3_tester_thread_id)}",
-                    style="#a6e3a1" if self._t3_tester_thread_id else "#52525b",
-                )
-
-            txt.append("\nBynd ", style="#a1a1aa")
-            if review_running:
-                txt.append("✦ running", style="#fbbf24")
-            else:
-                txt.append("● idle", style="#71717a")
-                txt.append(
-                    f" · {_short_tid(self._t3_review_thread_id)}",
-                    style="#a6e3a1" if self._t3_review_thread_id else "#52525b",
-                )
-
+            txt = Text()
+            for idx, (label, tid, key, run_style) in enumerate(rows):
+                if idx > 0:
+                    txt.append("\n")
+                running, elapsed = activity[key]
+                self._append_idle_or_running_line(txt, label, tid, running, run_style, elapsed)
             widget.update(txt)
 
     _TAB_ORDER: ClassVar[tuple[str, ...]] = (
@@ -4294,10 +4326,22 @@ class MachinaTUI(App[None]):
     )
 
     def action_set_tab(self, tab: str) -> None:
+        if tab == "conversation":
+            if not self._ask_session_active:
+                return
+            self._new_run_page = False
+            self.active_tab = "conversation"
+            self._sync_ask_tab_chrome()
+            self._sync_guided_bar()
+            self._update_sidebar()
+            self._render_live_board(force=True)
+            return
         if tab not in self._TAB_ORDER:
             return
         was_new = self._new_run_page
         self._new_run_page = False
+        self._ask_session_active = False
+        self._stop_ask_polling()
         self.active_tab = tab
         for name in self._TAB_ORDER:
             widget = self.query_one(f"#tab-{name}", Static)
@@ -4327,6 +4371,8 @@ class MachinaTUI(App[None]):
                 self._set_ask_mode(True)
             else:
                 self._set_guided_profile(nxt)  # type: ignore[arg-type]
+            return
+        if self._ask_session_active:
             return
         idx = self._TAB_ORDER.index(self.active_tab) if self.active_tab in self._TAB_ORDER else 0
         self.action_set_tab(self._TAB_ORDER[(idx + step) % len(self._TAB_ORDER)])
@@ -4680,15 +4726,77 @@ class MachinaTUI(App[None]):
         pct = self._smooth_progress_pct(active, target_pct)
         return pct, stages
 
-    def _board_render_key(self) -> tuple[Any, ...]:
-        if self._pending_handoff is not None and self._pending_handoff_run_id is None:
-            return ("handoff_new_run", self._pending_handoff[0].value, self._pending_handoff[1])
-        if self._new_run_page:
-            return ("new_run_page",)
-        active = self._active_run()
-        if active is None:
-            return ("empty",)
-        active_key = (
+    @staticmethod
+    def _ask_items_snapshot(items: list[T3ActivityItem]) -> tuple[Any, ...]:
+        return tuple(
+            (
+                it.item_id,
+                it.position,
+                it.kind,
+                it.title,
+                it.text,
+                it.tool_name,
+                it.status,
+                it.truncated,
+            )
+            for it in items
+        )
+
+    @staticmethod
+    def _sorted_kv_tuple(mapping: Any, val_fn: Callable[[Any], Any]) -> tuple[tuple[str, Any], ...]:
+        if not isinstance(mapping, dict):
+            return ()
+        return tuple(sorted((str(k), val_fn(v)) for k, v in mapping.items()))
+
+    def _baseline_metrics_render_key(self, metrics: dict[str, Any]) -> tuple[Any, ...]:
+        turns = tuple(
+            (
+                str(t.get("role") or ""),
+                str(t.get("agent") or ""),
+                str(t.get("task_id") or ""),
+                str(t.get("text") or ""),
+            )
+            for t in (metrics.get("turns") or [])
+            if isinstance(t, dict)
+        )[-12:]
+        planned_tasks = tuple(
+            (
+                str(d.get("id") or ""),
+                str(d.get("title") or ""),
+                str(d.get("description") or ""),
+                tuple(str(x) for x in (d.get("depends_on") or [])),
+                tuple(str(x) for x in (d.get("allowed_files") or [])),
+            )
+            for d in (metrics.get("planned_tasks") or [])
+            if isinstance(d, dict)
+        )
+        return (
+            metrics.get("t3_thread_id"),
+            metrics.get("model"),
+            metrics.get("status_message"),
+            bool(metrics.get("demo_recording")),
+            metrics.get("demo_status"),
+            bool(metrics.get("pr_creating")),
+            metrics.get("pr_status"),
+            metrics.get("plan_status"),
+            self._sorted_kv_tuple(metrics.get("planning_workers"), str),
+            self._sorted_kv_tuple(metrics.get("orchestrator_status"), str),
+            self._sorted_kv_tuple(metrics.get("orchestrator_status_seq"), int),
+            self._sorted_kv_tuple(metrics.get("worker_status_seq"), int),
+            metrics.get("plan_thread_id"),
+            metrics.get("exec_status"),
+            metrics.get("exec_thread_id"),
+            metrics.get("summary"),
+            tuple(metrics.get("files_changed") or ()),
+            turns,
+            tuple(metrics.get("definition_of_ready") or ()),
+            tuple(metrics.get("definition_of_done") or ()),
+            planned_tasks,
+            bool(metrics.get("pr_merged")),
+        )
+
+    def _active_run_render_key(self, active: RunRecord) -> tuple[Any, ...]:
+        return (
             active.id,
             active.title,
             active.profile.value,
@@ -4696,76 +4804,10 @@ class MachinaTUI(App[None]):
             active.pr_url,
             active.created_at,
             active.updated_at,
-            active.baseline_metrics.get("t3_thread_id"),
-            active.baseline_metrics.get("model"),
-            active.baseline_metrics.get("status_message"),
-            bool(active.baseline_metrics.get("demo_recording")),
-            active.baseline_metrics.get("demo_status"),
-            bool(active.baseline_metrics.get("pr_creating")),
-            active.baseline_metrics.get("pr_status"),
-            active.baseline_metrics.get("plan_status"),
-            tuple(
-                sorted(
-                    (str(k), str(v))
-                    for k, v in (active.baseline_metrics.get("planning_workers") or {}).items()
-                )
-            )
-            if isinstance(active.baseline_metrics.get("planning_workers"), dict)
-            else (),
-            tuple(
-                sorted(
-                    (str(k), str(v))
-                    for k, v in (active.baseline_metrics.get("orchestrator_status") or {}).items()
-                )
-            )
-            if isinstance(active.baseline_metrics.get("orchestrator_status"), dict)
-            else (),
-            tuple(
-                sorted(
-                    (str(k), int(v))
-                    for k, v in (active.baseline_metrics.get("orchestrator_status_seq") or {}).items()
-                )
-            )
-            if isinstance(active.baseline_metrics.get("orchestrator_status_seq"), dict)
-            else (),
-            tuple(
-                sorted(
-                    (str(k), int(v))
-                    for k, v in (active.baseline_metrics.get("worker_status_seq") or {}).items()
-                )
-            )
-            if isinstance(active.baseline_metrics.get("worker_status_seq"), dict)
-            else (),
-            active.baseline_metrics.get("plan_thread_id"),
-            active.baseline_metrics.get("exec_status"),
-            active.baseline_metrics.get("exec_thread_id"),
-            active.baseline_metrics.get("summary"),
-            tuple(active.baseline_metrics.get("files_changed") or ()),
-            tuple(
-                (
-                    str(t.get("role") or ""),
-                    str(t.get("agent") or ""),
-                    str(t.get("task_id") or ""),
-                    str(t.get("text") or ""),
-                )
-                for t in (active.baseline_metrics.get("turns") or [])
-                if isinstance(t, dict)
-            )[-12:],
-            tuple(active.baseline_metrics.get("definition_of_ready") or ()),
-            tuple(active.baseline_metrics.get("definition_of_done") or ()),
-            tuple(
-                (
-                    str(d.get("id") or ""),
-                    str(d.get("title") or ""),
-                    str(d.get("description") or ""),
-                    tuple(str(x) for x in (d.get("depends_on") or [])),
-                    tuple(str(x) for x in (d.get("allowed_files") or [])),
-                )
-                for d in (active.baseline_metrics.get("planned_tasks") or [])
-                if isinstance(d, dict)
-            ),
-            bool(active.baseline_metrics.get("pr_merged")),
+            self._baseline_metrics_render_key(active.baseline_metrics),
         )
+
+    def _collections_render_key(self) -> tuple[Any, ...]:
         stories_key = tuple(
             (
                 s.id,
@@ -4818,28 +4860,75 @@ class MachinaTUI(App[None]):
             )
             for ev in self.active_events
         )
+        return stories_key, tasks_key, gates_key, events_key
+
+    def _overview_shimmer_key(self, active: RunRecord) -> int | None:
         easing_complete = (
             active.status == RunStatus.COMPLETED
             and self._display_pct.get(active.id, 100.0) < 100.0
         )
-        shimmer_key = (
-            self._shimmer_frame
-            if (
-                (self.active_tab == "overview" and (not self._is_completed_run(active) or easing_complete))
-                or (self.active_tab in ("stories", "gates") and not self._is_completed_run(active))
+        if self.active_tab == "overview" and (
+            not self._is_completed_run(active) or easing_complete
+        ):
+            return self._shimmer_frame
+        if self.active_tab in ("stories", "gates") and not self._is_completed_run(active):
+            return self._shimmer_frame
+        return None
+
+    def _board_render_key(self) -> tuple[Any, ...]:
+        if self._pending_handoff is not None and self._pending_handoff_run_id is None:
+            return ("handoff_new_run", self._pending_handoff[0].value, self._pending_handoff[1])
+        if self._new_run_page:
+            return ("new_run_page",)
+        if self._ask_session_active:
+            return (
+                "ask_conversation",
+                self._t3_ask_thread_id,
+                self._ask_thread_title,
+                self._ask_thread_status,
+                self._ask_active_run_id,
+                self._ask_waiting_for_input,
+                self._ask_poll_error,
+                self._shimmer_frame if self._is_ask_turn_active() else 0,
+                self._ask_items_snapshot(self._ask_activity_items),
             )
-            else None
-        )
+        active = self._active_run()
+        if active is None:
+            return ("empty",)
+        stories_key, tasks_key, gates_key, events_key = self._collections_render_key()
         return (
             "board",
             self.active_tab,
-            active_key,
+            self._active_run_render_key(active),
             stories_key,
             tasks_key,
             gates_key,
             events_key,
-            shimmer_key,
+            self._overview_shimmer_key(active),
         )
+
+    def _hide_tab_bar(self) -> None:
+        self.query_one("#tab-bar").display = False
+        self._sync_ask_tab_chrome()
+
+    @staticmethod
+    def _render_static_board_notice(board: Static, title: str, body: str) -> None:
+        fresh = Text()
+        fresh.append(f"{title}\n", style="bold #f4f4f5")
+        fresh.append(body, style="#71717a")
+        board.update(fresh)
+
+    def _render_run_tab_content(self, board: Static, active: RunRecord) -> None:
+        builders = {
+            "stories": self._build_stories_tab,
+            "gates": self._build_gates_tab,
+            "events": self._build_events_tab,
+            "diff": self._build_diff_tab,
+            "report": self._build_report_tab,
+            "pr": self._build_pr_tab,
+        }
+        builder = builders.get(self.active_tab, self._build_overview_tab)
+        board.update(builder(active))
 
     def _render_live_board(self, *, force: bool = False) -> None:
         """Render the active inspection tab (`overview`, `stories`, `gates`, `events`, `report`)."""
@@ -4851,59 +4940,44 @@ class MachinaTUI(App[None]):
         self._last_board_key = render_key
 
         board = self.query_one("#live-board", Static)
-        tab_bar = self.query_one("#tab-bar")
         if self._new_run_page:
-            tab_bar.display = False
+            self._hide_tab_bar()
             self._action_context = ("", None)
             self.query_one("#action-bar", Horizontal).display = False
             self.query_one("#act-open-pr", Static).display = False
             self.query_one("#act-merge-pr", Static).display = False
             self._sync_prompt_send_btn(None)
-            fresh = Text()
-            fresh.append("New run\n", style="bold #f4f4f5")
-            fresh.append(
+            self._render_static_board_notice(
+                board,
+                "New run",
                 "Pick Feature, Bugfix, Optimize, or Ask below, then describe what you want to build.",
-                style="#71717a",
             )
-            board.update(fresh)
             return
         if self._pending_handoff is not None and self._pending_handoff_run_id is None:
-            tab_bar.display = False
+            self._hide_tab_bar()
             self._update_action_bar(None)
             self.query_one("#act-open-pr", Static).display = False
             self.query_one("#act-merge-pr", Static).display = False
-            fresh = Text()
-            fresh.append("Ready to launch\n", style="bold #f4f4f5")
-            fresh.append(
+            self._render_static_board_notice(
+                board,
+                "Ready to launch",
                 "Review the prompt below and click Send to T3 Code to start this run.",
-                style="#71717a",
             )
-            board.update(fresh)
+            return
+        if self._ask_session_active:
+            self._sync_ask_tab_chrome()
+            board.update(self._build_ask_conversation_tab())
+            self._update_ask_action_bar()
             return
         active = self._active_run()
         if active is None:
-            tab_bar.display = False
+            self._hide_tab_bar()
             board.update("")
             self._update_action_bar(None)
             return
-        tab_bar.display = True
+        self.query_one("#tab-bar").display = True
         self._sync_tab_shimmer(active)
-
-        if self.active_tab == "stories":
-            board.update(self._build_stories_tab(active))
-        elif self.active_tab == "gates":
-            board.update(self._build_gates_tab(active))
-        elif self.active_tab == "events":
-            board.update(self._build_events_tab(active))
-        elif self.active_tab == "diff":
-            board.update(self._build_diff_tab(active))
-        elif self.active_tab == "report":
-            board.update(self._build_report_tab(active))
-        elif self.active_tab == "pr":
-            board.update(self._build_pr_tab(active))
-        else:
-            board.update(self._build_overview_tab(active))
-
+        self._render_run_tab_content(board, active)
         self._update_action_bar(active)
 
     def _interruptible_thread_ids(self, run: RunRecord) -> list[str]:
@@ -10440,7 +10514,357 @@ class MachinaTUI(App[None]):
             ),
         )
 
-    async def _dispatch_ask_thread(self, title: str, prompt_text: str) -> str:
+    _ASK_ACTIVE_STATUSES: ClassVar[frozenset[str]] = frozenset(
+        {"preparing", "queued", "starting", "running", "waiting", "busy"}
+    )
+
+    def _is_ask_turn_active(self) -> bool:
+        return bool(
+            self._ask_active_run_id
+            or (self._ask_thread_status or "").strip().lower() in self._ASK_ACTIVE_STATUSES
+        )
+
+    def _stop_ask_polling(self) -> None:
+        timer = self._ask_poll_timer
+        self._ask_poll_timer = None
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.stop()
+
+    def _ensure_ask_poll_timer(self) -> None:
+        if self._ask_poll_timer is None and self.is_mounted:
+            self._ask_poll_timer = self.set_interval(1.0, self._poll_ask_activity)
+
+    def _reset_ask_session(self, *, clear_thread_id: bool = False) -> None:
+        self._ask_activity_items.clear()
+        self._ask_activity_cursor = -1
+        self._ask_thread_title = ""
+        self._ask_thread_status = "idle"
+        self._ask_active_run_id = None
+        self._ask_waiting_for_input = False
+        self._ask_poll_error = None
+        if clear_thread_id:
+            self._t3_ask_thread_id = ""
+            self._sync_thread_widgets()
+
+    def _sync_ask_tab_chrome(self) -> None:
+        with contextlib.suppress(Exception):
+            tab_bar = self.query_one("#tab-bar")
+            conv_tab = self.query_one("#tab-conversation", Static)
+            if self._ask_session_active and not self._new_run_page:
+                tab_bar.display = True
+                conv_tab.display = True
+                conv_tab.set_class(True, "-active")
+                for name in self._TAB_ORDER:
+                    tab = self.query_one(f"#tab-{name}", Static)
+                    tab.display = False
+                    tab.set_class(False, "-active")
+            else:
+                conv_tab.display = False
+                conv_tab.set_class(False, "-active")
+
+    def _update_ask_action_bar(self) -> None:
+        self._sync_prompt_send_btn(None)
+        bar = self.query_one("#action-bar", Horizontal)
+        label = self.query_one("#action-label", Static)
+        btn_stop = self.query_one("#act-stop-run", Static)
+        for btn_id in (
+            "#act-approve",
+            "#act-reject",
+            "#act-grant-retries",
+            "#act-manual-fix",
+            "#act-abort",
+            "#act-mark-done",
+            "#act-open-pr",
+            "#act-merge-pr",
+        ):
+            self.query_one(btn_id, Static).display = False
+        tid = self._t3_ask_thread_id
+        short_tid = (tid[:7] + "…") if len(tid) > 8 else (tid or "starting…")
+        label.update(f"Ask mode · read-only · {short_tid}")
+        btn_stop.display = self._is_ask_turn_active()
+        bar.display = True
+        self._action_context = ("ask", tid or None)
+
+    async def _stop_ask_turn(self) -> None:
+        tid = self._t3_ask_thread_id.strip()
+        if tid:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    interrupt_t3_threads,
+                    [tid],
+                    reason="User stopped Ask turn",
+                )
+        self._ask_active_run_id = None
+        self._ask_waiting_for_input = False
+        self._ask_thread_status = "interrupted"
+        self._show(Text("⏹ Stopped Ask turn", style="#fbbf24"))
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
+
+    def _ask_state_snapshot(self) -> tuple[Any, ...]:
+        return (
+            self._ask_items_snapshot(self._ask_activity_items),
+            self._ask_activity_cursor,
+            self._ask_thread_status,
+            self._ask_active_run_id,
+            self._ask_waiting_for_input,
+            self._ask_poll_error,
+        )
+
+    @staticmethod
+    def _reconcile_optimistic_ask_items(
+        existing: list[T3ActivityItem],
+        incoming: tuple[T3ActivityItem, ...] | list[T3ActivityItem],
+    ) -> list[T3ActivityItem]:
+        """Drop optimistic `local-user-*` entries once echoed back by the server."""
+        existing_ids = {it.item_id for it in existing}
+        new_user_texts = [
+            it.text.strip()
+            for it in incoming
+            if it.kind == "user"
+            and it.item_id not in existing_ids
+            and not it.item_id.startswith("local-user-")
+            and it.text.strip()
+        ]
+        if not new_user_texts:
+            return existing
+        remaining = list(new_user_texts)
+        kept: list[T3ActivityItem] = []
+        for it in existing:
+            if (
+                it.kind == "user"
+                and it.item_id.startswith("local-user-")
+                and it.status in ("sending", "sent")
+                and it.text.strip() in remaining
+            ):
+                remaining.remove(it.text.strip())
+                continue
+            kept.append(it)
+        return kept
+
+    def _is_ask_poll_current(self, tid: str) -> bool:
+        return bool(
+            self.is_mounted
+            and self._ask_session_active
+            and self._t3_ask_thread_id == tid
+        )
+
+    def _apply_ask_activity_page(self, page: T3ActivityPage) -> None:
+        if page.items:
+            base = self._reconcile_optimistic_ask_items(self._ask_activity_items, page.items)
+            self._ask_activity_items = merge_t3_activity_items(base, page.items)
+        self._ask_activity_cursor = max(self._ask_activity_cursor, int(page.next_position))
+        self._ask_poll_error = page.error
+        if page.thread_status and page.thread_status != "unknown":
+            self._ask_thread_status = page.thread_status
+        if not page.error or page.thread_status != "unknown":
+            self._ask_active_run_id = page.active_run_id
+            self._ask_waiting_for_input = bool(page.waiting_for_input)
+
+    async def _poll_ask_activity(self) -> None:
+        tid = self._t3_ask_thread_id
+        if not tid or self._ask_poll_inflight or not self._is_ask_poll_current(tid):
+            return
+        self._ask_poll_inflight = True
+        cursor = self._ask_activity_cursor
+        before = self._ask_state_snapshot()
+        try:
+            reader = self._injected_ask_activity_reader
+            if reader is not None:
+                res = reader(tid, after_position=cursor)
+                page: T3ActivityPage = await res if inspect.isawaitable(res) else res
+            else:
+                page = await asyncio.to_thread(
+                    read_t3_thread_activity, tid, after_position=cursor
+                )
+            if not self._is_ask_poll_current(tid):
+                return
+            self._apply_ask_activity_page(page)
+        except Exception as exc:  # noqa: BLE001
+            if not self._is_ask_poll_current(tid):
+                return
+            self._ask_poll_error = str(exc)
+        finally:
+            self._ask_poll_inflight = False
+
+        if self._ask_state_snapshot() != before:
+            self._update_agent_thread_status()
+            self._render_live_board()
+
+    @staticmethod
+    def _ask_status_glyph(status: str) -> tuple[str, str]:
+        low = (status or "").strip().lower()
+        if low in {"completed", "done", "ok", "succeeded", "success"}:
+            return "✓", "#a6e3a1"
+        if low in {"error", "failed", "failure"}:
+            return "✗", "#f38ba8"
+        if low in {"running", "starting", "in_progress", "queued", "pending", "sending", "preparing", "waiting", "busy"}:
+            return "●", "#c4b5fd"
+        if low in {"interrupted", "cancelled", "canceled", "stopped"}:
+            return "⏹", "#fbbf24"
+        return "·", "#71717a"
+
+    def _build_ask_header(self) -> Text:
+        header = Text()
+        header.append("Ask", style=f"bold {_BRAND_PURPLE}")
+        header.append("  ·  ", style="#52525b")
+        header.append(self._ask_thread_title or "Read-only chat", style="bold #f4f4f5")
+        header.append("  ·  ", style="#52525b")
+        header.append(self._t3_ask_thread_id or "starting…", style="#a1a1aa")
+        header.append("  ·  ", style="#52525b")
+        status_label = (self._ask_thread_status or "idle").strip().lower()
+        if self._is_ask_turn_active():
+            header.append(f"✦ {status_label or 'running'}", style="bold #c4b5fd")
+        elif status_label in {"interrupted", "cancelled", "canceled"}:
+            header.append("⏹ interrupted", style="bold #fbbf24")
+        elif status_label in {"error", "failed"}:
+            header.append(f"✗ {status_label}", style="bold #f38ba8")
+        elif status_label in {"completed", "done"}:
+            header.append(f"● {status_label}", style="#a6e3a1")
+        else:
+            header.append(f"● {status_label}", style="#71717a")
+        return header
+
+    @staticmethod
+    def _build_ask_compact_row(
+        label: str,
+        label_style: str,
+        detail: str,
+        detail_style: str,
+        item: T3ActivityItem,
+        glyph: str,
+        glyph_style: str,
+    ) -> Padding:
+        row = Text()
+        row.append(label, style=label_style)
+        if detail:
+            row.append(f"  {detail}", style=detail_style)
+        if item.status:
+            row.append(f"  {glyph}", style=glyph_style)
+        return Padding(row, (0, 2, 0, 2))
+
+    def _render_ask_thinking_blocks(
+        self, item: T3ActivityItem, glyph: str, glyph_style: str
+    ) -> list[RenderableType]:
+        t_hdr = Text("💭 Thinking", style="dim italic #a1a1aa")
+        if item.status:
+            t_hdr.append(f" {glyph}", style=glyph_style)
+        out: list[RenderableType] = [Padding(t_hdr, (0, 2, 0, 2))]
+        if body := (item.text or item.title):
+            out.append(Padding(Text(body, style="dim italic #71717a"), (0, 4, 0, 4)))
+        return out
+
+    def _render_ask_command_blocks(
+        self, item: T3ActivityItem, glyph: str, glyph_style: str
+    ) -> list[RenderableType]:
+        out: list[RenderableType] = [
+            self._build_ask_compact_row(
+                "› Running", "#fbbf24", item.title or item.text, "#e4e4e7", item, glyph, glyph_style
+            )
+        ]
+        if item.text and item.title and item.text.strip() != item.title.strip():
+            out.append(Padding(Text(item.text, style="dim #a1a1aa"), (0, 4, 0, 4)))
+        return out
+
+    def _render_ask_tool_blocks(
+        self, item: T3ActivityItem, glyph: str, glyph_style: str
+    ) -> list[RenderableType]:
+        if item.title and item.title != item.tool_name:
+            detail = item.title
+        elif item.text:
+            detail = " ".join(item.text.split())[:140]
+        else:
+            detail = ""
+        return [
+            self._build_ask_compact_row(
+                f"⚙ {item.tool_name or 'Tool'}",
+                "#a78bfa",
+                detail,
+                "#d4d4d8",
+                item,
+                glyph,
+                glyph_style,
+            )
+        ]
+
+    def _render_ask_item_blocks(self, item: T3ActivityItem) -> list[RenderableType]:
+        kind = item.kind
+        glyph, glyph_style = self._ask_status_glyph(item.status)
+        detail_fallback = item.title or item.tool_name or item.text
+        handlers: dict[str, Callable[[], list[RenderableType]]] = {
+            "user": lambda: list(self._render_user_turn_blocks(item.text or item.title)),
+            "thinking": lambda: self._render_ask_thinking_blocks(item, glyph, glyph_style),
+            "read": lambda: [
+                self._build_ask_compact_row(
+                    "📖 Reading", "#22d3ee", detail_fallback, "#d4d4d8", item, glyph, glyph_style
+                )
+            ],
+            "search": lambda: [
+                self._build_ask_compact_row(
+                    "🔎 Searching", "#60a5fa", detail_fallback, "#d4d4d8", item, glyph, glyph_style
+                )
+            ],
+            "command": lambda: self._render_ask_command_blocks(item, glyph, glyph_style),
+            "tool": lambda: self._render_ask_tool_blocks(item, glyph, glyph_style),
+            "status": lambda: [
+                Padding(Text(f"· {item.text or item.title}", style="#71717a"), (0, 2, 0, 2))
+            ],
+            "error": lambda: [
+                Padding(
+                    Text.assemble(
+                        ("✗ ", "bold #f38ba8"),
+                        (item.text or item.title or "Error", "#f38ba8"),
+                    ),
+                    (0, 2, 0, 2),
+                )
+            ],
+            "assistant": lambda: [
+                Padding(Text("✦ Ask Assistant", style="bold #c4b5fd"), (0, 2, 0, 0)),
+                *(
+                    [Padding(Markdown(body), (0, 8, 0, 2))]
+                    if (body := (item.text or item.title))
+                    else []
+                ),
+            ],
+        }
+        handler = handlers.get(kind)
+        if handler is not None:
+            return handler()
+        return [Padding(Text(item.text or item.title, style="#a1a1aa"), (0, 2, 0, 2))]
+
+    def _build_ask_conversation_tab(self) -> RenderableType:
+        blocks: list[RenderableType] = [self._build_ask_header(), Rule(style="#2e1065")]
+        if not self._ask_activity_items:
+            blocks.append(Text("Waiting for response…", style="dim #71717a"))
+        for item in self._ask_activity_items:
+            blocks.extend(self._render_ask_item_blocks(item))
+            if item.truncated:
+                blocks.append(
+                    Padding(Text("… (truncated)", style="dim italic #71717a"), (0, 2, 0, 4))
+                )
+        if self._is_ask_turn_active():
+            blocks.append(
+                Padding(
+                    self._shimmer_text(
+                        "Working", self._shimmer_frame, dots=True, palette="purple"
+                    ),
+                    (0, 2, 0, 0),
+                )
+            )
+        if self._ask_poll_error:
+            warn = Text("⚠ ", style="#fbbf24")
+            warn.append(f"Live poll degraded: {self._ask_poll_error}", style="#a1a1aa")
+            blocks.append(Padding(warn, (1, 2, 0, 0)))
+        return Group(*blocks)
+
+    async def _dispatch_ask_thread(
+        self,
+        title: str,
+        prompt_text: str,
+        *,
+        existing_thread_id: str | None = None,
+    ) -> str:
         if self._injected_t3_launcher is not None:
             return str(await self._injected_t3_launcher(self.repo_path, title, prompt_text))
         prov = self._t3_provider
@@ -10451,7 +10875,7 @@ class MachinaTUI(App[None]):
             repo_path=self.repo_path,
             title=title,
             prompt_text=prompt_text,
-            existing_thread_id=None,
+            existing_thread_id=existing_thread_id,
             provider=prov,
             model=model,
             thought_option_id=think_option_id,
@@ -10462,13 +10886,95 @@ class MachinaTUI(App[None]):
         )
         return str(result.thread_id)
 
-    async def _start_ask_thread(self, question: str) -> None:
+    def _set_local_ask_item_status(self, local_user_id: str, status: str) -> None:
+        self._ask_activity_items = [
+            replace(it, status=status) if it.item_id == local_user_id else it
+            for it in self._ask_activity_items
+        ]
+
+    def _begin_optimistic_ask_turn(
+        self,
+        question: str,
+        formatted_question: str,
+        *,
+        force_new: bool,
+    ) -> tuple[str | None, bool, str, str, str]:
+        if force_new:
+            self._stop_ask_polling()
+            self._reset_ask_session(clear_thread_id=True)
+        reuse_id = None if force_new else (self._t3_ask_thread_id or None)
+        is_follow_up = bool(
+            self._injected_t3_launcher is None
+            and reuse_id is not None
+            and self._ask_session_active
+        )
+        if is_follow_up:
+            title = self._ask_thread_title or build_ask_title(question)
+            prompt_text = formatted_question
+        else:
+            title = build_ask_title(question)
+            prompt_text = build_ask_prompt(
+                repo_path=str(self.repo_path), question=formatted_question
+            )
+        self._ask_local_seq += 1
+        next_pos = max((it.position for it in self._ask_activity_items), default=-1) + 1
+        local_user_id = f"local-user-{self._ask_local_seq}"
+        optimistic = T3ActivityItem(
+            item_id=local_user_id,
+            position=next_pos,
+            kind="user",
+            text=formatted_question,
+            status="sending",
+        )
+        self._ask_activity_items = merge_t3_activity_items(
+            self._ask_activity_items, [optimistic]
+        )
+        if not self._ask_thread_title or not is_follow_up:
+            self._ask_thread_title = title
+        self._ask_session_active = True
+        self._ask_poll_error = None
+        self._ask_thread_status = "starting"
+        self._new_run_page = False
+        self.active_tab = "conversation"
+        self._set_ask_mode(False)
+        self._sync_guided_bar()
+        self._sync_ask_tab_chrome()
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
+        return reuse_id, is_follow_up, local_user_id, title, prompt_text
+
+    def _finalize_ask_turn_success(
+        self,
+        local_user_id: str,
+        thread_id: str,
+        title: str,
+        *,
+        is_follow_up: bool,
+    ) -> None:
+        self._t3_ask_thread_id = thread_id
+        self._persist_t3_thread("ask", thread_id)
+        self._ask_thread_title = title
+        self._ask_thread_status = "running"
+        self._ask_session_active = True
+        self._new_run_page = False
+        self.active_tab = "conversation"
+        self._set_local_ask_item_status(local_user_id, "sent")
+        self._set_ask_mode(False)
+        self._sync_guided_bar()
+        msg = (
+            f"✓ Sent follow-up to Ask thread {thread_id}"
+            if is_follow_up
+            else f"✓ Started Ask thread {thread_id} in T3 Code (read-only)"
+        )
+        self._show(Text(msg, style="#a6e3a1"))
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
+        self._ensure_ask_poll_timer()
+
+    async def _start_ask_thread(self, question: str, *, force_new: bool = False) -> None:
         if not question.strip():
             self._show(
-                Text(
-                    "⚠ Input box is empty — enter a question for Ask mode.",
-                    style="#fbbf24",
-                ),
+                Text("⚠ Input box is empty — enter a question for Ask mode.", style="#fbbf24"),
                 ttl=6.0,
             )
             self._focus_prompt()
@@ -10478,30 +10984,38 @@ class MachinaTUI(App[None]):
         self._attached_images.clear()
         await self._refresh_attachments_bar()
 
-        title = build_ask_title(question)
-        prompt_text = build_ask_prompt(
-            repo_path=str(self.repo_path),
-            question=formatted_question,
+        reuse_id, is_follow_up, local_user_id, title, prompt_text = self._begin_optimistic_ask_turn(
+            question, formatted_question, force_new=force_new
         )
-
-        sending = Text()
-        sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
-        sending.append("Starting Ask thread in T3 Code (read-only)...", style="bold #c4b5fd")
+        sending = Text("✦ ", style=f"bold {_BRAND_PURPLE}")
+        sending.append(
+            f"Sending follow-up to Ask thread {reuse_id}..."
+            if is_follow_up
+            else "Starting Ask thread in T3 Code (read-only)...",
+            style="bold #c4b5fd",
+        )
         self._show(sending)
 
         try:
-            thread_id = await self._dispatch_ask_thread(title, prompt_text)
+            thread_id = await self._dispatch_ask_thread(
+                title, prompt_text, existing_thread_id=reuse_id
+            )
         except (FileNotFoundError, RuntimeError, OSError) as exc:
+            self._ask_thread_status = "error"
+            self._ask_active_run_id = None
+            self._set_local_ask_item_status(local_user_id, "error")
             self._show(Text(f"✗ Could not start Ask thread: {exc}", style="#f38ba8"))
+            self._update_agent_thread_status()
+            self._render_live_board(force=True)
             return
 
-        self._show(
-            Text(
-                f"✓ Started Ask thread {thread_id} in T3 Code (read-only)",
-                style="#a6e3a1",
-            )
+        self._finalize_ask_turn_success(
+            local_user_id, thread_id, title, is_follow_up=is_follow_up
         )
-        self._set_ask_mode(False)
+        if self._injected_ask_activity_reader is not None:
+            await self._poll_ask_activity()
+        else:
+            self.run_worker(self._poll_ask_activity(), exclusive=False)
 
     async def _start_guided_run(
         self,
@@ -10644,6 +11158,9 @@ class MachinaTUI(App[None]):
         if event.input.id == "tp-review-input":
             self._apply_t3_thread("review", event.value.strip() or None)
             return
+        if event.input.id == "tp-ask-input":
+            self._apply_t3_thread("ask", event.value.strip() or None)
+            return
         await self._handle_prompt_submitted(event.input, event.value)
 
     @staticmethod
@@ -10718,6 +11235,41 @@ class MachinaTUI(App[None]):
         msg.append(" above, then press Enter to start.", style="#a1a1aa")
         self._show(msg)
 
+    @staticmethod
+    def _is_slash_command_input(raw: str) -> bool:
+        first_token = raw.split()[0].lower()
+        return first_token.startswith("/") and (
+            first_token in _KNOWN_SLASH_COMMANDS
+            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
+        )
+
+    async def _handle_non_slash_prompt(
+        self, prompt_widget: Input | _PromptInput, raw: str
+    ) -> bool:
+        if is_probably_image_path(raw) and (
+            await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
+            or _looks_like_explicit_image_path(raw)
+        ):
+            self._clear_prompt_pasted(prompt_widget)
+            return True
+        if not self._new_run_page and self._ask_session_active:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_ask_thread(raw, force_new=False)
+            return True
+        if not self._new_run_page and (active_run := self._active_run()) is not None:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._route_active_run_prompt(active_run, raw)
+            return True
+        if self._ask_mode:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_ask_thread(raw)
+            return True
+        if self._selected_profile is not None:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_guided_run(self._selected_profile, raw)
+            return True
+        return False
+
     async def _handle_prompt_submitted(
         self, prompt_widget: Input | _PromptInput, display_value: str
     ) -> None:
@@ -10734,32 +11286,11 @@ class MachinaTUI(App[None]):
             self._clear_prompt_pasted(prompt_widget)
             await self._handle_empty_prompt_submit()
             return
-        first_token = raw.split()[0].lower()
-        is_slash_cmd = first_token.startswith("/") and (
-            first_token in _KNOWN_SLASH_COMMANDS
-            or ("/" not in first_token[1:] and not is_probably_image_path(raw))
-        )
-        if is_slash_cmd:
+        if self._is_slash_command_input(raw):
             self._clear_prompt_pasted(prompt_widget)
             await self._handle_slash_command(raw)
             return
-        if is_probably_image_path(raw) and (
-            await self._try_auto_attach(raw, report_error=_looks_like_explicit_image_path(raw))
-            or _looks_like_explicit_image_path(raw)
-        ):
-            self._clear_prompt_pasted(prompt_widget)
-            return
-        if not self._new_run_page and (active_run := self._active_run()) is not None:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._route_active_run_prompt(active_run, raw)
-            return
-        if self._ask_mode:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._start_ask_thread(raw)
-            return
-        if self._selected_profile is not None:
-            self._clear_prompt_pasted(prompt_widget)
-            await self._start_guided_run(self._selected_profile, raw)
+        if await self._handle_non_slash_prompt(prompt_widget, raw):
             return
         self._prompt_pick_profile(prompt_widget, display_value)
 
@@ -10784,7 +11315,21 @@ class MachinaTUI(App[None]):
                 self._open_new_run_page()
             self._set_ask_mode(True)
             return
-        await self._start_ask_thread(" ".join(args))
+        if args[0].lower() == "new":
+            rest = " ".join(args[1:]).strip()
+            if not rest:
+                self._stop_ask_polling()
+                self._reset_ask_session(clear_thread_id=True)
+                self._ask_session_active = False
+                if not self._new_run_page:
+                    self._open_new_run_page()
+                else:
+                    self._sync_ask_tab_chrome()
+                self._set_ask_mode(True)
+                return
+            await self._start_ask_thread(rest, force_new=True)
+            return
+        await self._start_ask_thread(" ".join(args), force_new=False)
 
     def _cmd_fast(self, args: list[str]) -> None:
         sub = args[0].lower() if args else ""
@@ -10835,7 +11380,12 @@ class MachinaTUI(App[None]):
     async def _cmd_use(self, args: list[str]) -> None:
         target_id = args[0]
         if any(r.id == target_id for r in self.runs):
+            was_ask = self._ask_session_active
+            self._ask_session_active = False
+            self._stop_ask_polling()
             self._new_run_page = False
+            if was_ask:
+                self._show("")
             self.active_run_id = target_id
             self._sync_guided_bar()
             self.action_set_tab("overview")
@@ -10902,28 +11452,49 @@ class MachinaTUI(App[None]):
         sub = args[0].lower()
         if sub in ("clear", "reset"):
             self._persist_t3_thread("plan", None)
+            self._persist_t3_thread("tester", None)
             self._persist_t3_thread("exec", None)
+            self._persist_t3_thread("review", None)
+            self._persist_t3_thread("ask", None)
             self._show(
                 Text(
-                    "✓ Cleared saved plan and exec threads — next runs start fresh.",
+                    "✓ Cleared all 5 saved threads — next runs start fresh.",
                     style="#a6e3a1",
                 )
             )
             return
-        if sub not in ("plan", "exec"):
+        if sub not in ("plan", "exec", "ask"):
             self._show(
                 Text(
-                    "Usage: /threads  |  /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
+                    "Usage: /threads  |  /threads plan <id|new|clear>  |  "
+                    "/threads exec <id|new|clear>  |  /threads ask <id|new|clear>  |  "
+                    "/threads clear",
                     style="#f38ba8",
                 )
             )
             return
         if len(args) == 1:
-            current = self._t3_plan_thread_id if sub == "plan" else self._t3_exec_thread_id
-            label = "Planning" if sub == "plan" else "Execution"
+            if sub == "plan":
+                current, label, empty_note = (
+                    self._t3_plan_thread_id,
+                    "Planning",
+                    "(none — next plan starts fresh)",
+                )
+            elif sub == "ask":
+                current, label, empty_note = (
+                    self._t3_ask_thread_id,
+                    "Ask",
+                    "(none — next ask starts fresh)",
+                )
+            else:
+                current, label, empty_note = (
+                    self._t3_exec_thread_id,
+                    "Execution",
+                    "(none — next run starts fresh)",
+                )
             self._show(
                 Text(
-                    f"{label} thread: {current or '(none — next run starts fresh)'}",
+                    f"{label} thread: {current or empty_note}",
                     style=_BRAND_PURPLE if current else "#71717a",
                 )
             )

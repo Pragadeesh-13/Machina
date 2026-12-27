@@ -2244,7 +2244,7 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
         assert app._t3_plan_thread_id == "plan-ui-1"
         assert app._t3_exec_thread_id == "exec-ui-2"
-        assert "Threads 2/4" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads 2/5" in str(app.query_one("#threads-picker-btn", Static).render())
         sidebar = str(app.query_one("#sidebar-content", Static).render())
         assert "plan-ui-1" not in sidebar
         assert "exec-ui-2" not in sidebar
@@ -2254,7 +2254,7 @@ async def test_threads_picker_panel_manages_threads_without_commands(tmp_path: P
 
         await pilot.click("#tp-plan-new")
         assert app._t3_plan_thread_id == ""
-        assert "Threads 1/4" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert "Threads 1/5" in str(app.query_one("#threads-picker-btn", Static).render())
 
         app.query_one("#tp-clear-both").scroll_visible(animate=False)
         await pilot.pause()
@@ -2368,6 +2368,7 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
             "tab-diff",
             "tab-report",
             "tab-pr",
+            "tab-conversation",
         ]
 
         sidebar = app.query_one("#sidebar")
@@ -2468,11 +2469,13 @@ async def test_tui_grouped_controls_and_actions_menu_ac1_ac2_ac3(tmp_path: Path)
 
         status_text = str(sidebar.query_one("#agent-thread-status", Static).render())
         status_lines = status_text.splitlines()
-        assert len(status_lines) == 4
+        assert len(status_lines) == 5
         assert status_lines[0].startswith("Plan ")
         assert "idle" in status_lines[0]
         assert status_lines[1].startswith("Exec ")
         assert "running" in status_lines[1]
+        assert status_lines[4].startswith("Ask ")
+        assert "idle" in status_lines[4]
 
         await pilot.click("#sb-hide-btn")
         await pilot.pause()
@@ -5008,12 +5011,488 @@ async def test_tui_pipeline_stages_marks_merge_failed_instead_of_integrating(
         assert stage_map["MERGE"] == "fail"
 
 
+@pytest.mark.asyncio
+async def test_ask_thread_slot_env_precedence_picker_and_slash_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ask thread slot resolves env > config, updates picker/5, and isolates orchestrator slots."""
+    from textual.containers import Vertical
+
+    from machina.config import detect_repo_config, load_config, save_config
+
+    cfg = detect_repo_config(tmp_path)
+    cfg.defaults.t3_plan_thread_id = "plan-1"
+    cfg.defaults.t3_tester_thread_id = "test-1"
+    cfg.defaults.t3_exec_thread_id = "exec-1"
+    cfg.defaults.t3_review_thread_id = "bynd-1"
+    cfg.defaults.t3_ask_thread_id = "ask-from-cfg"
+    save_config(tmp_path, cfg)
+
+    monkeypatch.setenv("MACHINA_T3_ASK_THREAD_ID", "ask-from-env")
+    app = MachinaTUI(repo_path=tmp_path, store=InMemoryStore())  # type: ignore[arg-type]
+
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        assert app._resolve_initial_t3_threads() == (
+            "plan-1",
+            "test-1",
+            "exec-1",
+            "bynd-1",
+            "ask-from-env",
+        )
+        assert app._t3_ask_thread_id == "ask-from-env"
+        assert "Threads 5/5" in str(app.query_one("#threads-picker-btn", Static).render())
+
+        await pilot.click("#threads-picker-btn")
+        assert app.query_one("#threads-picker-box", Vertical).display is True
+        app.query_one("#tp-ask-input", Input).value = "ask-ui-77"
+        app.query_one("#tp-ask-save").scroll_visible(animate=False)
+        await pilot.pause()
+        await pilot.click("#tp-ask-save")
+        await pilot.pause()
+        assert app._t3_ask_thread_id == "ask-ui-77"
+        assert load_config(tmp_path).defaults.t3_ask_thread_id == "ask-ui-77"
+        assert app._t3_plan_thread_id == "plan-1"
+        assert app._t3_exec_thread_id == "exec-1"
+        assert app._t3_tester_thread_id == "test-1"
+        assert app._t3_review_thread_id == "bynd-1"
+
+        # /threads status displays ask slot
+        await app._handle_slash_command("/threads")
+        await pilot.pause()
+        assert "ask  :" in str(app.query_one("#command-log", Static).render())
+        assert "ask-ui-77" in str(app.query_one("#command-log", Static).render())
+
+        # /threads ask <id> only modifies ask slot
+        await app._handle_slash_command("/threads ask ask-cmd-99")
+        await pilot.pause()
+        assert app._t3_ask_thread_id == "ask-cmd-99"
+        assert load_config(tmp_path).defaults.t3_ask_thread_id == "ask-cmd-99"
+        assert load_config(tmp_path).defaults.t3_plan_thread_id == "plan-1"
+
+        # #tp-ask-new clears only ask slot
+        app.query_one("#tp-ask-new").scroll_visible(animate=False)
+        await pilot.pause()
+        await pilot.click("#tp-ask-new")
+        await pilot.pause()
+        assert app._t3_ask_thread_id == ""
+        assert "Threads 4/5" in str(app.query_one("#threads-picker-btn", Static).render())
+        assert app._t3_plan_thread_id == "plan-1"
+
+        # /threads ask clear works cleanly
+        await app._handle_slash_command("/threads ask ask-rebound")
+        await pilot.pause()
+        assert app._t3_ask_thread_id == "ask-rebound"
+        await app._handle_slash_command("/threads ask clear")
+        await pilot.pause()
+        assert app._t3_ask_thread_id == ""
+        assert load_config(tmp_path).defaults.t3_ask_thread_id is None
+        assert app._t3_exec_thread_id == "exec-1"
+
+        # /threads ask (no arg) when cleared reports fresh ask message
+        await app._handle_slash_command("/threads ask")
+        await pilot.pause()
+        assert "next ask starts fresh" in str(app.query_one("#command-log", Static).render())
+
+        # #tp-clear-both clears all 5 slots
+        await app._handle_slash_command("/threads ask ask-final")
+        await pilot.pause()
+        app.query_one("#tp-clear-both").scroll_visible(animate=False)
+        await pilot.pause()
+        await pilot.click("#tp-clear-both")
+        await pilot.pause()
+        assert app._t3_plan_thread_id == ""
+        assert app._t3_tester_thread_id == ""
+        assert app._t3_exec_thread_id == ""
+        assert app._t3_review_thread_id == ""
+        assert app._t3_ask_thread_id == ""
+        assert "Threads: new" in str(app.query_one("#threads-picker-btn", Static).render())
+
+        # /threads clear clears all 5 slots too
+        app._persist_t3_thread("plan", "p2")
+        app._persist_t3_thread("tester", "t2")
+        app._persist_t3_thread("exec", "e2")
+        app._persist_t3_thread("review", "r2")
+        app._persist_t3_thread("ask", "a2")
+        await app._handle_slash_command("/threads clear")
+        await pilot.pause()
+        assert (
+            app._t3_plan_thread_id,
+            app._t3_tester_thread_id,
+            app._t3_exec_thread_id,
+            app._t3_review_thread_id,
+            app._t3_ask_thread_id,
+        ) == ("", "", "", "", "")
 
 
+@pytest.mark.asyncio
+async def test_ask_conversation_tab_renders_all_kinds_truncation_and_degraded_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conversation tab renders all 9 activity kinds, truncation notice, shimmer, and poll errors."""
+    from types import SimpleNamespace
+
+    import machina.tui as tui_mod
+    from machina.t3_threads import T3ActivityItem, T3ActivityPage
+
+    def fake_dispatch(**kwargs: object) -> object:
+        return SimpleNamespace(thread_id="ask-live-1", reused=False, fell_back=False)
+
+    monkeypatch.setattr(tui_mod, "dispatch_t3_prompt", fake_dispatch)
+
+    items = (
+        T3ActivityItem(item_id="u1", position=0, kind="user", text="Explain scheduler"),
+        T3ActivityItem(item_id="th1", position=1, kind="thinking", text="Checking modules", status="completed"),
+        T3ActivityItem(item_id="rd1", position=2, kind="read", title="src/engine.py", status="completed"),
+        T3ActivityItem(item_id="sr1", position=3, kind="search", title="def schedule", status="completed"),
+        T3ActivityItem(item_id="cm1", position=4, kind="command", title="pytest -q", status="running"),
+        T3ActivityItem(item_id="tl1", position=5, kind="tool", tool_name="inspect_graph", title="nodes=4", status="completed"),
+        T3ActivityItem(item_id="st1", position=6, kind="status", text="Synthesizing answer"),
+        T3ActivityItem(item_id="er1", position=7, kind="error", text="minor read error", truncated=True),
+        T3ActivityItem(item_id="as1", position=8, kind="assistant", text="Here is **how** it works.", truncated=True),
+    )
+
+    pages: list[T3ActivityPage] = [
+        T3ActivityPage(
+            thread_id="ask-live-1",
+            items=items[:5],
+            next_position=4,
+            thread_status="running",
+            active_run_id="r-1",
+        ),
+        T3ActivityPage(
+            thread_id="ask-live-1",
+            items=items[4:],
+            next_position=8,
+            thread_status="running",
+            active_run_id="r-1",
+            error="timeout on poll",
+        ),
+    ]
+    poll_calls: list[tuple[str, int]] = []
+
+    async def fake_reader(tid: str, *, after_position: int = -1) -> T3ActivityPage:
+        poll_calls.append((tid, after_position))
+        return pages.pop(0) if pages else T3ActivityPage(thread_id=tid, next_position=after_position, thread_status="completed")
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        ask_activity_reader=fake_reader,
+    )
+
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        assert app.query_one("#tab-conversation").display is False
+
+        await app._start_ask_thread("Explain scheduler")
+        await pilot.pause()
+
+        assert app._ask_session_active is True
+        assert app.active_tab == "conversation"
+        assert app.query_one("#tab-bar").display is True
+        assert app.query_one("#tab-conversation").display is True
+        assert app.query_one("#tab-conversation").has_class("-active") is True
+        for run_tab in ("overview", "stories", "gates", "events", "diff", "report", "pr"):
+            assert app.query_one(f"#tab-{run_tab}").display is False
+
+        # Agent thread status shows Ask running
+        status_text = str(app.query_one("#agent-thread-status", Static).render())
+        assert "Ask ✦ running" in status_text
+        # Optimistic user turn reconciled with server u1 (no duplicate user bubble)
+        user_items = [it for it in app._ask_activity_items if it.kind == "user"]
+        assert len(user_items) == 1
+        assert user_items[0].item_id == "u1"
+        assert app._ask_activity_cursor == 4
+        assert app.query_one("#act-stop-run").display is True
+
+        # Second poll merges remaining kinds + updates cm1 without duplication + shows degraded error
+        await app._poll_ask_activity()
+        await pilot.pause()
+        assert poll_calls == [("ask-live-1", -1), ("ask-live-1", 4)]
+        assert app._ask_activity_cursor == 8
+        assert len([it for it in app._ask_activity_items if it.item_id == "cm1"]) == 1
+
+        from rich.console import Console
+
+        console = Console(width=120, record=True)
+        console.print(app._build_ask_conversation_tab())
+        board_str = console.export_text()
+        assert "Explain scheduler" in board_str
+        assert "Thinking" in board_str
+        assert "Checking modules" in board_str
+        assert "Reading" in board_str
+        assert "src/engine.py" in board_str
+        assert "Searching" in board_str
+        assert "def schedule" in board_str
+        assert "Running" in board_str
+        assert "pytest -q" in board_str
+        assert "inspect_graph" in board_str
+        assert "Synthesizing answer" in board_str
+        assert "minor read error" in board_str
+        assert "Ask Assistant" in board_str
+        assert "(truncated)" in board_str
+        assert "Working" in board_str
+        assert "Live poll degraded: timeout on poll" in board_str
+
+        # Third poll marks completed and hides Stop button
+        await app._poll_ask_activity()
+        await pilot.pause()
+        assert app._ask_thread_status == "completed"
+        assert app._ask_active_run_id is None
+        assert app.query_one("#act-stop-run").display is False
 
 
+@pytest.mark.asyncio
+async def test_ask_conversation_followup_stop_new_and_exit_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Follow-ups reuse Ask thread, Stop interrupts it, /ask new resets, sidebar run click exits cleanly."""
+    from types import SimpleNamespace
+
+    import machina.tui as tui_mod
+    from machina.t3_threads import T3ActivityPage
+
+    dispatch_calls: list[dict[str, object]] = []
+    interrupt_calls: list[tuple[list[str], str]] = []
+
+    def fake_dispatch(**kwargs: object) -> object:
+        dispatch_calls.append(kwargs)
+        existing = kwargs.get("existing_thread_id")
+        tid = str(existing) if existing else f"ask-chat-{len(dispatch_calls)}"
+        return SimpleNamespace(thread_id=tid, reused=bool(existing), fell_back=False)
+
+    def fake_interrupt(thread_ids: list[str], *, reason: str = "") -> dict[str, bool]:
+        interrupt_calls.append((list(thread_ids), reason))
+        return {t: True for t in thread_ids}
+
+    monkeypatch.setattr(tui_mod, "dispatch_t3_prompt", fake_dispatch)
+    monkeypatch.setattr(tui_mod, "interrupt_t3_threads", fake_interrupt)
+
+    async def fake_reader(tid: str, *, after_position: int = -1) -> T3ActivityPage:
+        return T3ActivityPage(
+            thread_id=tid,
+            next_position=after_position,
+            thread_status="running",
+            active_run_id="active-run-1",
+        )
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-switch-1",
+        title="Existing Run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="main",
+        status=RunStatus.RUNNING,
+    )
+    await store.create_run(run)
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        ask_activity_reader=fake_reader,
+    )
+
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        app._t3_plan_thread_id = "plan-keep"
+        app._t3_exec_thread_id = "exec-keep"
+        app._t3_tester_thread_id = "test-keep"
+        app._t3_review_thread_id = "bynd-keep"
+
+        # Turn 1 creates fresh Ask thread
+        await app._start_ask_thread("First question")
+        await pilot.pause()
+        assert len(dispatch_calls) == 1
+        assert dispatch_calls[0]["existing_thread_id"] is None
+        assert app._t3_ask_thread_id == "ask-chat-1"
+
+        # Follow-up sent through #prompt-input reuses the same Ask thread
+        inp = app.query_one("#prompt-input")
+        inp.value = "Second follow-up"
+        await app._handle_prompt_submitted(inp, "Second follow-up")
+        await pilot.pause()
+        assert len(dispatch_calls) == 2
+        assert dispatch_calls[1]["existing_thread_id"] == "ask-chat-1"
+        assert dispatch_calls[1]["prompt_text"] == "Second follow-up"
+        assert "Sent follow-up to Ask thread ask-chat-1" in str(
+            app.query_one("#command-log", Static).render()
+        )
+        assert store.runs.keys() == {"run-switch-1"}
+
+        # Stop button interrupts active Ask thread
+        assert app.query_one("#act-stop-run").display is True
+        await pilot.click("#act-stop-run")
+        await pilot.pause()
+        assert interrupt_calls == [(["ask-chat-1"], "User stopped Ask turn")]
+        assert app._ask_thread_status == "interrupted"
+        assert app._ask_active_run_id is None
+        assert app.query_one("#act-stop-run").display is False
+        assert "Stopped Ask turn" in str(app.query_one("#command-log", Static).render())
+
+        # Exiting to a run via /use exits Ask session while keeping persisted Ask thread ID
+        await app._handle_slash_command("/use run-switch-1")
+        await pilot.pause()
+        assert app._ask_session_active is False
+        assert app._t3_ask_thread_id == "ask-chat-1"
+        assert app.active_tab == "overview"
+        assert app.query_one("#tab-conversation").display is False
+        assert app.query_one("#tab-overview").display is True
+
+        # /ask new <question> resets Ask session and starts fresh thread
+        await app._handle_slash_command("/ask new Brand new topic")
+        await pilot.pause()
+        assert len(dispatch_calls) == 3
+        assert dispatch_calls[2]["existing_thread_id"] is None
+        assert app._t3_ask_thread_id == "ask-chat-3"
+        assert app._ask_session_active is True
+
+        # /ask new (no question) resets Ask thread & opens New Run page with Ask mode
+        await app._handle_slash_command("/ask new")
+        await pilot.pause()
+        assert app._ask_session_active is False
+        assert app._t3_ask_thread_id == ""
+        assert app._new_run_page is True
+        assert app._ask_mode is True
+        assert app.query_one("#tab-bar").display is False
+        assert app.query_one("#tab-conversation").display is False
+        assert app.query_one("#tab-conversation").has_class("-active") is False
+
+        # Other 4 orchestrator thread slots untouched throughout
+        assert app._t3_plan_thread_id == "plan-keep"
+        assert app._t3_exec_thread_id == "exec-keep"
+        assert app._t3_tester_thread_id == "test-keep"
+        assert app._t3_review_thread_id == "bynd-keep"
 
 
+@pytest.mark.asyncio
+async def test_ask_poll_guards_and_sidebar_new_run_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Poll guard prevents overlap, degraded unknown polls preserve active run, and sidebar/New Run exit cleanly."""
+    from types import SimpleNamespace
 
+    import machina.tui as tui_mod
+    from machina.t3_threads import T3ActivityPage
 
+    def fake_dispatch(**kwargs: object) -> object:
+        return SimpleNamespace(thread_id="ask-guard-1", reused=False, fell_back=False)
+
+    monkeypatch.setattr(tui_mod, "dispatch_t3_prompt", fake_dispatch)
+
+    poll_count = 0
+
+    async def fake_reader(tid: str, *, after_position: int = -1) -> T3ActivityPage:
+        nonlocal poll_count
+        poll_count += 1
+        if poll_count == 1:
+            return T3ActivityPage(
+                thread_id=tid,
+                next_position=after_position,
+                thread_status="running",
+                active_run_id="run-live-1",
+            )
+        return T3ActivityPage(
+            thread_id=tid,
+            next_position=after_position,
+            thread_status="unknown",
+            active_run_id=None,
+            error="transient timeout",
+        )
+
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-sb-1",
+        title="Sidebar Run",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc123",
+        integration_branch="main",
+        status=RunStatus.RUNNING,
+    )
+    await store.create_run(run)
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=store,  # type: ignore[arg-type]
+        ask_activity_reader=fake_reader,
+    )
+
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        await app._start_ask_thread("Check poll guard")
+        await pilot.pause()
+        assert poll_count == 1
+        assert app._ask_active_run_id == "run-live-1"
+
+        # Overlapping poll is skipped while _ask_poll_inflight is True
+        app._ask_poll_inflight = True
+        await app._poll_ask_activity()
+        assert poll_count == 1
+        app._ask_poll_inflight = False
+
+        # Transient error with thread_status="unknown" preserves active run and Stop button
+        await app._poll_ask_activity()
+        await pilot.pause()
+        assert poll_count == 2
+        assert app._ask_poll_error == "transient timeout"
+        assert app._ask_thread_status == "running"
+        assert app._ask_active_run_id == "run-live-1"
+        assert app.query_one("#act-stop-run").display is True
+
+        # Clicking sidebar run exits Ask session while keeping _t3_ask_thread_id
+        monkeypatch.setattr(app, "_click_hits_sidebar_run", lambda _ev: "run-sb-1")
+        fake_event = SimpleNamespace(screen_x=0, screen_y=0, stop=lambda: None)
+        app._click_hits_tab = lambda _ev: None  # type: ignore[method-assign]
+        app._click_hits_handoff_input = lambda _ev: None  # type: ignore[method-assign]
+        app._click_hits_sidebar_header = lambda _ev: None  # type: ignore[method-assign]
+        app._click_hits_sidebar_delete = lambda _ev: None  # type: ignore[method-assign]
+        await app.on_mouse_down(fake_event)  # type: ignore[arg-type]
+        await pilot.pause()
+        assert app._ask_session_active is False
+        assert app._t3_ask_thread_id == "ask-guard-1"
+        assert app.active_run_id == "run-sb-1"
+        assert app.active_tab == "overview"
+        assert app._ask_poll_timer is None
+        assert str(app.query_one("#command-log", Static).render()) == ""
+
+        # Re-enter Ask session and exit via + New Run
+        app._ask_session_active = True
+        app.active_tab = "conversation"
+        app._ensure_ask_poll_timer()
+        assert app._ask_poll_timer is not None
+        app._open_new_run_page()
+        await pilot.pause()
+        assert app._ask_session_active is False
+        assert app._new_run_page is True
+        assert app.active_tab == "overview"
+        assert app._t3_ask_thread_id == "ask-guard-1"
+        assert app._ask_poll_timer is None
+        assert app.query_one("#tab-bar").display is False
+        assert app.query_one("#tab-conversation").display is False
+        assert app.query_one("#tab-conversation").has_class("-active") is False
+
+        # Non-Ask early-return branches in _render_live_board always hide #tab-conversation
+        app._new_run_page = False
+        app.active_run_id = None
+        conv_tab = app.query_one("#tab-conversation", Static)
+        conv_tab.display = True
+        conv_tab.set_class(True, "-active")
+        app._render_live_board(force=True)
+        await pilot.pause()
+        assert conv_tab.display is False
+        assert conv_tab.has_class("-active") is False
+
+        # _pending_handoff branch also hides/deactivates #tab-conversation
+        conv_tab.display = True
+        conv_tab.set_class(True, "-active")
+        app._pending_handoff = (RunProfile.FEATURE, "Do something")
+        app._pending_handoff_run_id = None
+        app._render_live_board(force=True)
+        await pilot.pause()
+        assert conv_tab.display is False
+        assert conv_tab.has_class("-active") is False
+        app._pending_handoff = None
 

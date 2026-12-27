@@ -58,6 +58,7 @@ from machina.t3_runtime import (
 from machina.workers.t3_prompts import (
     build_beyonder_fast_split_prompt,
     build_code_review_prompt,
+    build_merge_conflict_prompt,
     build_plan_prompt,
     build_plan_revision_prompt,
     build_slop_cleanup_prompt,
@@ -1749,22 +1750,185 @@ def build_sprint_graph(
         # Defer PR/video and Beyonder's 2-pass quality/slop review to `finalize_run_node`
         # so Visual Verification + PR Video runs on the full merged feature first, and
         # Beyonder then reviews every line (including any visual bugfixes) before the PR opens.
+        max_merge_attempts = 3  # 1 initial merge + up to 2 Beyonder conflict-resolution retries
+        conflict_retry_error = ""
+        merge: dict[str, Any] = {}
         try:
-            async with merge_gate_lock:
-                current_tasks = await store.list_tasks(run_id)
-                other_unmerged = [
-                    t
-                    for t in current_tasks
-                    if t.id != task_id and t.status != TaskStatus.MERGED
-                ]
-                # Run the Docker integration gate once the final task lands on multi-task
-                # sprints (single-task sprints just passed full DoD + holdouts 1s ago).
-                merge = await engine.merge_task(
-                    run_id,
-                    task_id,
-                    run_integration_check=(len(current_tasks) > 1 and not other_unmerged),
-                    defer_finalize=True,
-                )
+            for merge_attempt in range(1, max_merge_attempts + 1):
+                try:
+                    async with merge_gate_lock:
+                        current_tasks = await store.list_tasks(run_id)
+                        other_unmerged = [
+                            t
+                            for t in current_tasks
+                            if t.id != task_id and t.status != TaskStatus.MERGED
+                        ]
+                        # Run the Docker integration gate once the final task lands on multi-task
+                        # sprints (single-task sprints just passed full DoD + holdouts 1s ago).
+                        merge = await engine.merge_task(
+                            run_id,
+                            task_id,
+                            run_integration_check=(len(current_tasks) > 1 and not other_unmerged),
+                            defer_finalize=True,
+                        )
+                    break
+                except MergeConflictError as conflict_exc:
+                    if await _is_aborted(run_id) or merge_attempt >= max_merge_attempts:
+                        raise
+
+                    conflict_list = list(conflict_exc.conflicting_files or [])
+                    files_label = ", ".join(conflict_list[:3]) or "conflicting files"
+                    if len(conflict_list) > 3:
+                        files_label += f" (+{len(conflict_list) - 3} more)"
+                    await _update_task_status(
+                        run_id,
+                        task_id,
+                        f"Merge conflict ({files_label}) — Beyonder resolving (pass {merge_attempt}/{max_merge_attempts - 1})…",
+                    )
+                    await _append_beyonder_status(
+                        run_id,
+                        f"Merge conflict on {task_id} ({files_label}) — resolving and re-verifying…",
+                        task_id=task_id,
+                    )
+                    await _event(
+                        run_id,
+                        "orchestrator_merge_conflict_recovery",
+                        {
+                            "attempt": merge_attempt,
+                            "conflict_files": conflict_list,
+                            "integration_branch": run.integration_branch,
+                        },
+                        task_id=task_id,
+                    )
+
+                    wm = WorktreeManager(repo_path)
+                    wt_path = Path(worktree_path)
+                    prepared_conflicts = await asyncio.to_thread(
+                        wm.prepare_conflict_resolution,
+                        wt_path,
+                        run.integration_branch,
+                    )
+                    if prepared_conflicts:
+                        conflict_prompt = build_merge_conflict_prompt(
+                            run_id=run_id,
+                            task_id=task_id,
+                            worktree_path=worktree_path,
+                            integration_branch=run.integration_branch,
+                            conflict_files=prepared_conflicts,
+                            allowed_files=list(brief.get("allowed_files") or []),
+                            contract=str(brief.get("contract") or ""),
+                            previous_error=conflict_retry_error,
+                        )
+                        try:
+                            prev_review_run_id = ""
+                            if code_review_thread_id:
+                                with contextlib.suppress(Exception):
+                                    prev_rev = await rt.snapshot(code_review_thread_id)
+                                    prev_review_run_id = str(
+                                        getattr(prev_rev, "latest_run_id", "") or ""
+                                    )
+                            res_disp = await rt.dispatch(
+                                repo_path=repo_path,
+                                title=f"[beyonder {task_id}] merge conflict",
+                                prompt_text=conflict_prompt,
+                                existing_thread_id=code_review_thread_id or None,
+                                provider=provider,
+                                model=model,
+                                thought_option_id=thought_option_id,
+                                thought_level=thought_level,
+                            )
+                            res_tid = str(res_disp.thread_id or code_review_thread_id or "")
+                            if res_tid:
+                                code_review_thread_id = res_tid
+                                await _set_worker(
+                                    run_id,
+                                    f"code-review:{task_id}",
+                                    role="code_review",
+                                    task_id=task_id,
+                                    thread_id=res_tid,
+                                    status="running",
+                                )
+                                res_snap = await rt.wait(
+                                    res_tid,
+                                    timeout_seconds=timeout,
+                                    poll_interval=poll_interval,
+                                    abort_check=lambda: _is_aborted(run_id),
+                                    reason=f"Machina run aborted during merge conflict resolution for {task_id}",
+                                    previous_run_id=prev_review_run_id,
+                                )
+                                await _set_worker(
+                                    run_id,
+                                    f"code-review:{task_id}",
+                                    status=res_snap.status,
+                                )
+                        except Exception:
+                            await asyncio.to_thread(wm.abort_merge, wt_path)
+                            raise
+
+                        remaining = await asyncio.to_thread(
+                            wm.finalize_conflict_resolution,
+                            wt_path,
+                            f"machina({run_id}): resolve merge conflicts for {task_id}",
+                        )
+                        if remaining:
+                            await asyncio.to_thread(wm.abort_merge, wt_path)
+                            conflict_retry_error = (
+                                "Unresolved conflict markers remained in: "
+                                + ", ".join(remaining)
+                            )
+                            if merge_attempt >= max_merge_attempts - 1:
+                                raise MergeConflictError(
+                                    conflict_exc.branch_name,
+                                    conflict_exc.target_branch,
+                                    remaining,
+                                ) from conflict_exc
+                            continue
+
+                    # Re-verify the conflict-resolved worktree in Docker DoD before retrying merge.
+                    await _update_task_status(
+                        run_id,
+                        task_id,
+                        "Re-verifying after merge conflict resolution…",
+                    )
+                    latest_run = await store.get_run(run_id)
+                    latest_task = await store.get_task(run_id, task_id)
+                    if latest_run is not None and latest_task is not None:
+                        cfg_now = load_config(repo_path)
+                        merged_ids = {
+                            t.id
+                            for t in await store.list_tasks(run_id)
+                            if t.status == TaskStatus.MERGED
+                        } | {task_id}
+                        reverify_gate = await asyncio.to_thread(
+                            evaluate_dod,
+                            run_id=run_id,
+                            repo_path=repo_path,
+                            profile=latest_run.profile,
+                            base_ref=latest_run.base_commit,
+                            task=latest_task,
+                            worktree_path=wt_path,
+                            config=cfg_now,
+                            baseline_metrics=latest_run.baseline_metrics,
+                            gate_type=GateType.DOD,
+                            holdout_task_ids=merged_ids,
+                            docker_runner=engine.docker_runner,
+                            worktree_manager=wm,
+                        )
+                        await store.record_gate_run(reverify_gate)
+                        if not reverify_gate.passed:
+                            trace_snip = str(reverify_gate.sanitized_trace or "")[:600]
+                            conflict_retry_error = (
+                                "Docker DoD failed after resolving merge conflict:\n"
+                                f"{trace_snip}"
+                            )
+                            raise RuntimeError(
+                                f"DoD verification failed after merge conflict resolution: {trace_snip[:240]}"
+                            ) from conflict_exc
+                    await _append_beyonder_status(
+                        run_id,
+                        f"✓ Resolved merge conflict on {task_id} and re-verified — retrying merge.",
+                        task_id=task_id,
+                    )
         except Exception as exc:  # noqa: BLE001
             if await _is_aborted(run_id):
                 await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)

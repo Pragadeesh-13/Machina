@@ -355,7 +355,7 @@ def test_dispatch_t3_prompt_uses_dynamic_thinking_option_id(tmp_path: Path) -> N
     assert cmd[option_idx + 1] == "variant=t3:default"
 
 
-def test_dispatch_t3_prompt_retries_without_rejected_thinking_option(
+def test_dispatch_t3_prompt_raises_on_rejected_thinking_option(
     tmp_path: Path,
 ) -> None:
     import subprocess
@@ -365,35 +365,30 @@ def test_dispatch_t3_prompt_retries_without_rejected_thinking_option(
     def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         del kwargs
         calls.append(list(cmd))
-        if "--option" in cmd:
-            return subprocess.CompletedProcess(
-                cmd,
-                1,
-                stdout="",
-                stderr=(
-                    "Model x on provider opencode rejected options: "
-                    "Unknown option thought_level; supported options: variant."
-                ),
-            )
         return subprocess.CompletedProcess(
-            cmd, 0, stdout='{"threadId": "thr-retry"}', stderr=""
+            cmd,
+            1,
+            stdout="",
+            stderr=(
+                "Model x on provider opencode rejected options: "
+                "Unknown option thought_level; supported options: variant."
+            ),
         )
 
-    res = dispatch_t3_prompt(
-        repo_path=tmp_path,
-        title="Fallback option",
-        prompt_text="build",
-        provider="opencode",
-        model="opencode-go/deepseek-v4.1-flash",
-        thought_option_id="thought_level",
-        thought_level="medium",
-        which_fn=lambda name: "/fake/t3" if name == "t3" else None,
-        run_fn=_fake_run,
-    )
-    assert res.thread_id == "thr-retry"
-    assert len(calls) == 2
+    with pytest.raises(RuntimeError, match="Unknown option thought_level"):
+        dispatch_t3_prompt(
+            repo_path=tmp_path,
+            title="Fallback option",
+            prompt_text="build",
+            provider="opencode",
+            model="opencode-go/deepseek-v4.1-flash",
+            thought_option_id="thought_level",
+            thought_level="medium",
+            which_fn=lambda name: "/fake/t3" if name == "t3" else None,
+            run_fn=_fake_run,
+        )
+    assert len(calls) == 1
     assert "--option" in calls[0]
-    assert "--option" not in calls[1]
 
 
 def test_scan_repo_tree_prunes_ignored_directories(tmp_path: Path) -> None:
@@ -417,3 +412,23 @@ def test_scan_repo_tree_prunes_ignored_directories(tmp_path: Path) -> None:
     )
     assert scan_repo_tree(tmp_path, max_files=1) == [files[0]]
     assert scan_repo_tree(tmp_path, max_files=0) == []
+
+
+def test_build_merge_conflict_prompt_includes_files_and_rules() -> None:
+    from machina.workers.t3_prompts import build_merge_conflict_prompt
+
+    prompt = build_merge_conflict_prompt(
+        run_id="run-abc",
+        task_id="T2",
+        worktree_path="/tmp/wt/T2",
+        integration_branch="feat/ask-mode",
+        conflict_files=["tests/test_demos.py", "tests/test_mcp_and_workers.py"],
+        allowed_files=["src/machina/t3_threads.py"],
+        contract="Preserve public API",
+        previous_error="Unresolved markers in tests/test_demos.py",
+    )
+    assert "tests/test_demos.py" in prompt
+    assert "tests/test_mcp_and_workers.py" in prompt
+    assert "feat/ask-mode" in prompt
+    assert "git merge --abort" in prompt
+    assert "Unresolved markers in tests/test_demos.py" in prompt

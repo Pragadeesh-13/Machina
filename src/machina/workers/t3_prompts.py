@@ -498,3 +498,45 @@ def build_slop_cleanup_prompt(
         "re-verify in Docker and keep this cleanup only if all tests stay green and slop drops.\n"
         "- Reply with a brief summary of the refactors applied and stop."
     )
+
+
+def build_merge_conflict_prompt(
+    *,
+    run_id: str,
+    task_id: str,
+    worktree_path: str,
+    integration_branch: str,
+    conflict_files: list[str],
+    allowed_files: list[str],
+    contract: str,
+    previous_error: str = "",
+) -> str:
+    """Prompt for Beyonder to resolve git merge conflicts inside a task worktree."""
+    conflict_list = "\n".join(f"- `{p}`" for p in conflict_files) or "- (check `git status`)"
+    retry_note = (
+        f"\nPrevious resolution issue (MUST fix):\n{previous_error.strip()}\n"
+        if previous_error.strip()
+        else ""
+    )
+    return (
+        f"You are Machina's Beyonder agent resolving a git merge conflict for task `{task_id}` "
+        f"of run `{run_id}`.\n\n"
+        f"Another parallel task already merged onto `{integration_branch}`. Machina has started "
+        f"merging `{integration_branch}` into `{worktree_path}` so you can resolve the conflicts "
+        "in-place before Machina re-runs Docker DoD and completes the merge.\n\n"
+        f"Task worktree: `{worktree_path}`\n"
+        f"Task allowed_files: {allowed_files}\n"
+        f"Conflicted files:\n{conflict_list}\n"
+        f"{retry_note}\n"
+        f"Interface contract (must NOT be broken):\n{contract.strip() or '(see contract.md)'}\n\n"
+        "Rules:\n"
+        "- Resolve EVERY git conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`) in the conflicted "
+        "files cleanly, preserving BOTH the already-merged work from `{integration_branch}` AND "
+        f"task `{task_id}`'s intended changes.\n"
+        "- If both branches independently fixed the same pre-existing test or helper, keep one "
+        "clean, working version (do not duplicate tests or imports).\n"
+        "- NEVER read or inspect `.machina/runs/<run_id>/holdouts/`.\n"
+        "- Do NOT run `git merge --abort`, `git reset --hard`, or `machina_merge_task` — Machina "
+        "will automatically commit the resolution, re-run Docker DoD, and finish merging.\n"
+        "- Reply with a brief summary of how you resolved each conflicted file and stop."
+    )

@@ -192,3 +192,43 @@ def test_commit_all_excludes_pycache_and_test_caches_preventing_parallel_merge_c
     mgr.remove_worktree(wt2, branch_name=b2, delete_branch=True)
 
 
+def test_prepare_and_finalize_conflict_resolution_recovers_parallel_merge(
+    tmp_path: Path,
+) -> None:
+    base_commit = _init_fixture_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path)
+    integration = mgr.ensure_integration_branch("run-conf", base_commit)
+
+    b1, wt1 = mgr.create_worktree("run-conf", "T1", integration)
+    b2, wt2 = mgr.create_worktree("run-conf", "T2", integration)
+
+    (wt1 / "app.py").write_text("def greet():\n    return 'from T1'\n", encoding="utf-8")
+    mgr.commit_all(wt1, "feat: T1")
+    mgr.merge_task_branch("run-conf", "T1", b1, integration)
+    mgr.remove_worktree(wt1, branch_name=b1, delete_branch=True)
+
+    (wt2 / "app.py").write_text("def greet():\n    return 'from T2'\n", encoding="utf-8")
+    mgr.commit_all(wt2, "feat: T2")
+
+    with pytest.raises(MergeConflictError) as exc_info:
+        mgr.merge_task_branch("run-conf", "T2", b2, integration)
+    assert exc_info.value.conflicting_files == ["app.py"]
+
+    conflicts = mgr.prepare_conflict_resolution(wt2, integration)
+    assert conflicts == ["app.py"]
+    assert "<<<<<<<" in (wt2 / "app.py").read_text(encoding="utf-8")
+
+    # Reject finalizing while raw conflict markers are still present.
+    still_conflicted = mgr.finalize_conflict_resolution(wt2, "resolve")
+    assert still_conflicted == ["app.py"]
+
+    # Resolve cleanly and finalize, then merge into integration branch.
+    (wt2 / "app.py").write_text("def greet():\n    return 'from T1 + T2'\n", encoding="utf-8")
+    assert mgr.finalize_conflict_resolution(wt2, "resolve app.py conflict") == []
+
+    merged_sha = mgr.merge_task_branch("run-conf", "T2", b2, integration)
+    assert merged_sha
+    mgr.remove_worktree(wt2, branch_name=b2, delete_branch=True)
+
+
+

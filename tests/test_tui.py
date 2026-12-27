@@ -4965,6 +4965,49 @@ async def test_tui_ask_mode_blank_input_and_launcher_errors(
         assert store.runs == {}
 
 
+@pytest.mark.asyncio
+async def test_tui_pipeline_stages_marks_merge_failed_instead_of_integrating(
+    tmp_path: Path,
+) -> None:
+    store = InMemoryStore()
+    run = RunRecord(
+        id="run-merge-fail",
+        title="Ask Mode Thread",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="abc1234",
+        integration_branch="feat/ask-mode",
+        status=RunStatus.FAILED,
+        baseline_metrics={"exec_thread_id": "thr-exec"},
+    )
+    store.runs[run.id] = run
+    store.tasks[run.id] = [
+        TaskRecord(
+            id="T1",
+            run_id=run.id,
+            title="Task 1",
+            status=TaskStatus.MERGED,
+            status_message="Verified & merged into integration branch",
+        ),
+        TaskRecord(
+            id="T2",
+            run_id=run.id,
+            title="Task 2",
+            status=TaskStatus.FAILED,
+            status_message="Merge failed: Merge conflict merging T2 into feat/ask-mode",
+        ),
+    ]
+
+    app = MachinaTUI(repo_path=tmp_path, store=store)  # type: ignore[arg-type]
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.active_run_id = run.id
+        app.active_tasks = list(store.tasks[run.id])
+        _, stages = app._pipeline_stages(run)
+        stage_map = dict(stages)
+        assert stage_map["MERGE"] == "fail"
+
+
 
 
 

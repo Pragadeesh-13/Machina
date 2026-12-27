@@ -4557,9 +4557,19 @@ class MachinaTUI(App[None]):
         else:
             dod_st = "pending"
 
+        any_merge_failed = any(
+            t.status == TaskStatus.FAILED
+            and "merge" in (t.status_message or "").lower()
+            for t in self.active_tasks
+        )
+        run_terminal_fail = active.status in (RunStatus.FAILED, RunStatus.ABORTED)
         if all_merged or active.status == RunStatus.COMPLETED:
             merge_st = "done"
-        elif merged > 0 or active.status == RunStatus.INTEGRATING:
+        elif any_merge_failed or (
+            active.status == RunStatus.FAILED and merged > 0 and not all_merged
+        ):
+            merge_st = "fail"
+        elif (merged > 0 or active.status == RunStatus.INTEGRATING) and not run_terminal_fail:
             merge_st = "active"
         else:
             merge_st = "pending"
@@ -4567,11 +4577,11 @@ class MachinaTUI(App[None]):
         if active.status == RunStatus.COMPLETED:
             plan_st = "done"
             exec_st = "done"
-        elif is_verifying:
+        elif is_verifying and not run_terminal_fail:
             sprint_st = "done"
             dod_st = "active"
             merge_st = "pending"
-        elif is_merging:
+        elif is_merging and not run_terminal_fail:
             sprint_st = "done"
             dod_st = "done"
             merge_st = "active"

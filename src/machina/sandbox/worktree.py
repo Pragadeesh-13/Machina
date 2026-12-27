@@ -425,6 +425,113 @@ class WorktreeManager:
         finally:
             self.remove_worktree(merge_wt)
 
+    def unresolved_conflict_files(self, worktree_path: Path) -> list[str]:
+        """Return sorted relative paths currently in an unmerged conflict state."""
+        proc = self._git(
+            ["diff", "--name-only", "--diff-filter=U"],
+            cwd=worktree_path,
+            check=False,
+        )
+        return sorted(
+            line.strip()
+            for line in proc.stdout.splitlines()
+            if line.strip()
+        )
+
+    def abort_merge(self, worktree_path: Path) -> None:
+        """Safely abort an in-progress git merge in `worktree_path` (no-op if none)."""
+        self._git(["merge", "--abort"], cwd=worktree_path, check=False)
+
+    def prepare_conflict_resolution(
+        self,
+        worktree_path: Path,
+        integration_branch: str,
+    ) -> list[str]:
+        """Merge `integration_branch` into `worktree_path`, leaving conflict markers in place.
+
+        Returns the sorted list of conflicted file paths (empty list if the merge
+        completed cleanly without conflicts).
+        """
+        self.commit_all(worktree_path, "machina: checkpoint before conflict resolution")
+        proc = self._git(
+            ["merge", "--no-edit", integration_branch],
+            cwd=worktree_path,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return []
+
+        conflicts = self.unresolved_conflict_files(worktree_path)
+        combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        if conflicts or "CONFLICT" in combined_err:
+            return conflicts
+
+        self.abort_merge(worktree_path)
+        raise WorktreeError(
+            f"git merge {integration_branch} into {worktree_path} failed: "
+            f"{(proc.stderr or proc.stdout or '').strip()}"
+        )
+
+    def finalize_conflict_resolution(
+        self,
+        worktree_path: Path,
+        message: str,
+    ) -> list[str]:
+        """Verify conflicts are resolved and commit the merge in `worktree_path`.
+
+        Returns any remaining unresolved file paths (or files that still contain
+        conflict markers). Returns an empty list when the resolution commit succeeds.
+        """
+        # Stage all non-transient edits first so git clears resolved index entries.
+        self._git(["add", "-A"], cwd=worktree_path)
+        staged_names = self._git(
+            ["diff", "--cached", "--name-only"], cwd=worktree_path, check=False
+        ).stdout.splitlines()
+        excluded = [
+            p.strip()
+            for p in staged_names
+            if p.strip() and _is_transient_cache_path(p.strip())
+        ]
+        if excluded:
+            self._git(["reset", "-q", "HEAD", "--", *excluded], cwd=worktree_path, check=False)
+
+        remaining = self.unresolved_conflict_files(worktree_path)
+        if remaining:
+            return remaining
+
+        # Guard against agents accidentally staging files with raw conflict markers.
+        marker_files: list[str] = []
+        for raw_rel in staged_names:
+            rel = raw_rel.strip()
+            if not rel or _is_transient_cache_path(rel):
+                continue
+            fpath = worktree_path / rel
+            if not fpath.is_file():
+                continue
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if (
+                "\n<<<<<<< " in f"\n{content}"
+                and "\n=======\n" in f"\n{content}"
+                and "\n>>>>>>> " in f"\n{content}"
+            ):
+                marker_files.append(rel)
+        if marker_files:
+            return sorted(set(marker_files))
+
+        merge_head = self._git(
+            ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+            cwd=worktree_path,
+            check=False,
+        )
+        if merge_head.returncode == 0:
+            self._git(["commit", "-m", message], cwd=worktree_path)
+        else:
+            self.commit_all(worktree_path, message)
+        return []
+
 
 _TRANSIENT_CACHE_DIRS = frozenset(
     {

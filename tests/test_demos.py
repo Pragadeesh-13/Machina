@@ -112,6 +112,8 @@ def test_record_run_demos_uses_exec_thread_with_selected_model(
 ) -> None:
     from machina import demos
     from machina.config import DefaultsConfig, demos_dir
+    from machina.sandbox import demo_sandbox
+    from machina.sandbox.docker_runner import DockerRunner
 
     base_sha = _init_repo(tmp_path)
     wm = WorktreeManager(tmp_path)
@@ -152,6 +154,12 @@ def test_record_run_demos_uses_exec_thread_with_selected_model(
         return type("Result", (), {"thread_id": "thread-video-1"})()
 
     monkeypatch.setattr(demos, "_default_t3_dispatch", _fake_dispatch)
+    monkeypatch.setattr(
+        DockerRunner, "ensure_available", lambda self, force_refresh=False: "fake-29.0"
+    )
+    monkeypatch.setattr(
+        demo_sandbox, "ensure_demo_image", lambda image="machina-demo:latest": True
+    )
     monkeypatch.setattr(
         demos.shutil,
         "which",

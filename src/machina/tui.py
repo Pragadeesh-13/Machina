@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import sys
 import time
 import uuid
 import webbrowser
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -86,7 +88,13 @@ from machina.sandbox.docker_runner import (
 )
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
 from machina.t3_runtime import T3ThreadRuntime, T3ThreadSnapshot
-from machina.t3_threads import interrupt_t3_threads
+from machina.t3_threads import (
+    T3ActivityItem,
+    T3ActivityPage,
+    interrupt_t3_threads,
+    merge_t3_activity_items,
+    read_t3_thread_activity,
+)
 from machina.workers.planner import LLMPlanner, dispatch_t3_prompt
 from machina.workers.t3_orchestrator import (
     resume_t3_sprint,
@@ -980,10 +988,15 @@ class MachinaTUI(App[None]):
         align: left middle;
     }
 
+    #tab-conversation {
+        display: none;
+    }
+
     #tp-plan-actions,
     #tp-exec-actions,
     #tp-tester-actions,
-    #tp-review-actions {
+    #tp-review-actions,
+    #tp-ask-actions {
         height: 1;
         margin: 1 0 1 0;
         align: left middle;
@@ -1001,6 +1014,7 @@ class MachinaTUI(App[None]):
     #tp-exec-save,
     #tp-tester-save,
     #tp-review-save,
+    #tp-ask-save,
     #tp-clear-both {
         width: 1fr;
         padding: 0 1;
@@ -1012,6 +1026,7 @@ class MachinaTUI(App[None]):
     #tp-exec-new,
     #tp-tester-new,
     #tp-review-new,
+    #tp-ask-new,
     #tp-close {
         width: 1fr;
         padding: 0 1;
@@ -1264,7 +1279,7 @@ class MachinaTUI(App[None]):
         ("/attach", "Attach an image file path (/attach <path>)", True),
         ("/detach", "Remove attached image(s) (/detach [index|name])", False),
         ("/model", "Pick or set T3 Code model (/model [<provider> <model>|clear])", False),
-        ("/threads", "Manage reusable plan & exec T3 threads (/threads [plan|exec <id|new|clear>|clear])", False),
+        ("/threads", "Manage reusable T3 threads (/threads [plan|exec|ask <id|new|clear>|clear])", False),
         ("/doctor", "Check git, gh, Docker, and PostgreSQL", False),
         ("/start-postgres", "Start Postgres via Docker Compose & init schema", False),
         ("/init", "Initialize .machina/config.yaml in current repo", False),
@@ -1282,6 +1297,7 @@ class MachinaTUI(App[None]):
         t3_launcher: Any = None,
         t3_runtime: Any = None,
         t3_catalog: list[T3ProviderOption] | None = None,
+        ask_activity_reader: Callable[..., Any] | None = None,
         setup_prober: Any = None,
         setup_gate_countdown_seconds: int = 5,
     ) -> None:
@@ -1293,6 +1309,7 @@ class MachinaTUI(App[None]):
         self._injected_t3_launcher = t3_launcher
         self._injected_t3_runtime = t3_runtime
         self._injected_t3_catalog = t3_catalog
+        self._injected_ask_activity_reader: Callable[..., Any] | None = ask_activity_reader
         self._setup_prober = setup_prober
         self._setup_gate_countdown_seconds = max(0, int(setup_gate_countdown_seconds))
         self._setup_gate_active: bool = False
@@ -1367,6 +1384,18 @@ class MachinaTUI(App[None]):
         self._t3_tester_thread_id: str = ""
         self._t3_exec_thread_id: str = ""
         self._t3_review_thread_id: str = ""
+        self._t3_ask_thread_id: str = ""
+        self._ask_session_active: bool = False
+        self._ask_thread_title: str = ""
+        self._ask_activity_items: list[T3ActivityItem] = []
+        self._ask_activity_cursor: int = -1
+        self._ask_thread_status: str = "idle"
+        self._ask_active_run_id: str | None = None
+        self._ask_waiting_for_input: bool = False
+        self._ask_poll_error: str | None = None
+        self._ask_poll_inflight: bool = False
+        self._ask_poll_timer: Any = None
+        self._ask_local_seq: int = 0
         self._demo_video_enabled: bool = False
         self._resizing_sidebar: bool = False
         self._plan_decision_in_flight: set[str] = set()
@@ -1386,6 +1415,7 @@ class MachinaTUI(App[None]):
                     yield Static("Diff", id="tab-diff", classes="tab-item")
                     yield Static("Report", id="tab-report", classes="tab-item")
                     yield Static("PR", id="tab-pr", classes="tab-item")
+                    yield Static("Conversation", id="tab-conversation", classes="tab-item")
                 yield Static("", id="live-board")
                 yield Static("", id="command-log")
             with Horizontal(id="action-bar"):
@@ -1561,6 +1591,18 @@ class MachinaTUI(App[None]):
                     with Horizontal(id="tp-review-actions", classes="tp-actions"):
                         yield Static("Save", id="tp-review-save", classes="action-btn -approve")
                         yield Static("New", id="tp-review-new", classes="action-btn -neutral")
+                    with Horizontal(classes="tp-row"):
+                        yield Static("Ask:", classes="tp-label")
+                        yield Input(
+                            value="",
+                            placeholder="fresh (or id)",
+                            id="tp-ask-input",
+                            classes="tp-input",
+                            select_on_focus=False,
+                        )
+                    with Horizontal(id="tp-ask-actions", classes="tp-actions"):
+                        yield Static("Save", id="tp-ask-save", classes="action-btn -approve")
+                        yield Static("New", id="tp-ask-new", classes="action-btn -neutral")
                     with Horizontal(id="tp-footer-actions", classes="tp-actions"):
                         yield Static("Clear", id="tp-clear-both", classes="action-btn -danger")
                         yield Static("Close", id="tp-close", classes="action-btn -neutral")
@@ -1854,6 +1896,7 @@ class MachinaTUI(App[None]):
             self._t3_tester_thread_id,
             self._t3_exec_thread_id,
             self._t3_review_thread_id,
+            self._t3_ask_thread_id,
         ) = self._resolve_initial_t3_threads()
         self._demo_video_enabled = self._resolve_initial_demo_video()
         self._sync_model_widgets()
@@ -1951,6 +1994,7 @@ class MachinaTUI(App[None]):
             )
 
     async def on_unmount(self) -> None:
+        self._stop_ask_polling()
         tasks = [
             task
             for task in list(self._orchestrator_tasks.values())
@@ -2047,28 +2091,32 @@ class MachinaTUI(App[None]):
                 ttl=4.5,
             )
 
-    def _resolve_initial_t3_threads(self) -> tuple[str, str, str, str]:
+    def _resolve_initial_t3_threads(self) -> tuple[str, str, str, str, str]:
         env_plan = os.environ.get("MACHINA_T3_PLAN_THREAD_ID", "").strip()
         env_tester = os.environ.get("MACHINA_T3_TESTER_THREAD_ID", "").strip()
         env_exec = os.environ.get("MACHINA_T3_EXEC_THREAD_ID", "").strip()
         env_review = os.environ.get("MACHINA_T3_REVIEW_THREAD_ID", "").strip()
+        env_ask = os.environ.get("MACHINA_T3_ASK_THREAD_ID", "").strip()
         cfg_plan = ""
         cfg_tester = ""
         cfg_exec = ""
         cfg_review = ""
+        cfg_ask = ""
         try:
             cfg = load_config(self.repo_path)
             cfg_plan = (cfg.defaults.t3_plan_thread_id or "").strip()
             cfg_tester = (cfg.defaults.t3_tester_thread_id or "").strip()
             cfg_exec = (cfg.defaults.t3_exec_thread_id or "").strip()
             cfg_review = (cfg.defaults.t3_review_thread_id or "").strip()
+            cfg_ask = (cfg.defaults.t3_ask_thread_id or "").strip()
         except Exception:  # noqa: BLE001
-            cfg_plan = cfg_tester = cfg_exec = cfg_review = ""
+            cfg_plan = cfg_tester = cfg_exec = cfg_review = cfg_ask = ""
         return (
             env_plan or cfg_plan,
             env_tester or cfg_tester,
             env_exec or cfg_exec,
             env_review or cfg_review,
+            env_ask or cfg_ask,
         )
 
     def _thinking_spec_for_selected_model(self) -> tuple[str, tuple[str, ...], str]:
@@ -2287,10 +2335,11 @@ class MachinaTUI(App[None]):
             + int(bool(self._t3_tester_thread_id))
             + int(bool(self._t3_exec_thread_id))
             + int(bool(self._t3_review_thread_id))
+            + int(bool(self._t3_ask_thread_id))
         )
         if saved == 0:
             return "Threads: new"
-        return f"Threads {saved}/4"
+        return f"Threads {saved}/5"
 
     def _toggle_threads_picker(self) -> None:
         box = self.query_one("#threads-picker-box", Vertical)
@@ -2317,6 +2366,8 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             self.query_one("#tp-review-input", Input).value = self._t3_review_thread_id
         with contextlib.suppress(Exception):
+            self.query_one("#tp-ask-input", Input).value = self._t3_ask_thread_id
+        with contextlib.suppress(Exception):
             self.query_one("#threads-picker-btn", Static).update(self._threads_picker_label())
         with contextlib.suppress(Exception):
             self._update_agent_thread_status()
@@ -2331,6 +2382,8 @@ class MachinaTUI(App[None]):
             self._t3_tester_thread_id = clean or ""
         elif role == "review":
             self._t3_review_thread_id = clean or ""
+        elif role == "ask":
+            self._t3_ask_thread_id = clean or ""
         else:
             self._t3_exec_thread_id = clean or ""
         self._sync_thread_widgets()
@@ -2347,6 +2400,8 @@ class MachinaTUI(App[None]):
                 cfg.defaults.t3_tester_thread_id = clean
             elif role == "review":
                 cfg.defaults.t3_review_thread_id = clean
+            elif role == "ask":
+                cfg.defaults.t3_ask_thread_id = clean
             else:
                 cfg.defaults.t3_exec_thread_id = clean
             save_config(self.repo_path, cfg)
@@ -2364,6 +2419,7 @@ class MachinaTUI(App[None]):
             "tester": "Tester",
             "exec": "Execution",
             "review": "Beyonder",
+            "ask": "Ask",
         }.get(role, "Execution")
         if clean:
             suffix = " (saved)" if saved else ""
@@ -2372,7 +2428,12 @@ class MachinaTUI(App[None]):
             )
         else:
             self._show(
-                Text(f"✓ {label} thread cleared — next run starts a fresh thread.", style="#a6e3a1")
+                Text(
+                    f"✓ {label} thread cleared — next ask starts a fresh thread."
+                    if role == "ask"
+                    else f"✓ {label} thread cleared — next run starts a fresh thread.",
+                    style="#a6e3a1",
+                )
             )
 
     def _format_threads_status(self) -> Text:
@@ -2388,8 +2449,13 @@ class MachinaTUI(App[None]):
             self._t3_exec_thread_id or "(none — next run starts fresh)",
             style="#f4f4f5" if self._t3_exec_thread_id else "#71717a",
         )
+        txt.append("\n  ask  : ", style="#71717a")
         txt.append(
-            "\n\nUsage: /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
+            self._t3_ask_thread_id or "(none — next ask starts fresh)",
+            style="#f4f4f5" if self._t3_ask_thread_id else "#71717a",
+        )
+        txt.append(
+            "\n\nUsage: /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads ask <id|new|clear>  |  /threads clear",
             style="#71717a",
         )
         return txt
@@ -2806,7 +2872,12 @@ class MachinaTUI(App[None]):
                 )
             )
         )
-        if not has_ongoing and not render_overview:
+        render_ask = (
+            self._ask_session_active
+            and not self._new_run_page
+            and self._is_ask_turn_active()
+        )
+        if not has_ongoing and not render_overview and not render_ask:
             return
         self._shimmer_frame += 1
         # Batch all shimmer updates into one atomic frame (DEC ?2026h/l) so the
@@ -2814,8 +2885,9 @@ class MachinaTUI(App[None]):
         with self.batch_update():
             if has_ongoing:
                 self._update_sidebar()
-            self._sync_tab_shimmer(active)
-            if render_overview:
+            if not (self._ask_session_active and not self._new_run_page):
+                self._sync_tab_shimmer(active)
+            if render_overview or render_ask:
                 self._render_live_board()
         with contextlib.suppress(Exception):
             self._driver.write("\x1b[?25l")
@@ -2827,6 +2899,11 @@ class MachinaTUI(App[None]):
             gates_tab = self.query_one("#tab-gates", Static)
             diff_tab = self.query_one("#tab-diff", Static)
             pr_tab = self.query_one("#tab-pr", Static)
+            conv_tab = self.query_one("#tab-conversation", Static)
+            conv_tab.display = False
+            conv_tab.set_class(False, "-active")
+            for base_tab in ("overview", "events", "diff", "report", "pr"):
+                self.query_one(f"#tab-{base_tab}", Static).display = True
             show_agile = get_run_mode_policy(active).show_agile_tabs
             stories_tab.display = show_agile
             gates_tab.display = show_agile
@@ -2895,9 +2972,14 @@ class MachinaTUI(App[None]):
         tab_bar = self.query_one("#tab-bar")
         if not tab_bar.display or not tab_bar.region.contains(int(event.screen_x), int(event.screen_y)):
             return None
+        if self._ask_session_active and not self._new_run_page:
+            conv_tab = self.query_one("#tab-conversation")
+            if conv_tab.display and conv_tab.region.contains(int(event.screen_x), int(event.screen_y)):
+                return "conversation"
+            return None
         for name in self._TAB_ORDER:
             tab = self.query_one(f"#tab-{name}")
-            if tab.region.contains(int(event.screen_x), int(event.screen_y)):
+            if tab.display and tab.region.contains(int(event.screen_x), int(event.screen_y)):
                 return name
         return None
 
@@ -3099,6 +3181,7 @@ class MachinaTUI(App[None]):
                 "#tp-exec-input",
                 "#tp-tester-input",
                 "#tp-review-input",
+                "#tp-ask-input",
             ):
                 inp = self.query_one(iid, Input)
                 if inp.region.contains(int(event.screen_x), int(event.screen_y)):
@@ -3123,6 +3206,11 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             self.query_one("#guided-bar").display = self._new_run_page
             if not self._new_run_page:
+                if self._ask_session_active:
+                    self.query_one("#prompt-input", _PromptInput).placeholder = (
+                        "Ask a follow-up question (read-only) — or /ask new for a fresh chat"
+                    )
+                    return
                 active = self._active_run()
                 if active is not None:
                     prompt = self.query_one("#prompt-input", _PromptInput)
@@ -3152,8 +3240,13 @@ class MachinaTUI(App[None]):
                         )
 
     def _open_new_run_page(self) -> None:
+        self._ask_session_active = False
+        self._stop_ask_polling()
         self._new_run_page = True
         self.active_run_id = None
+        if self.active_tab == "conversation":
+            self.active_tab = "overview"
+        self._sync_ask_tab_chrome()
         self.active_stories = []
         self.active_tasks = []
         self.active_gates = []
@@ -3209,11 +3302,15 @@ class MachinaTUI(App[None]):
         run_id = self._click_hits_sidebar_run(event)
         if run_id is not None:
             self.screen.set_focus(None)
-            if run_id != self.active_run_id or self._new_run_page:
+            if run_id != self.active_run_id or self._new_run_page or self._ask_session_active:
+                self._ask_session_active = False
+                self._stop_ask_polling()
                 self._new_run_page = False
+                if self.active_tab == "conversation":
+                    self.active_tab = "overview"
                 self._sync_guided_bar()
                 self.active_run_id = run_id
-                await self._refresh_state()
+                await self._refresh_state(force=True)
             return
         if self._click_hits_sidebar_start_pg(event):
             await self._start_postgres()
@@ -3242,6 +3339,9 @@ class MachinaTUI(App[None]):
             self._focus_prompt()
 
     async def _run_contextual_action(self, widget_id: str) -> bool:
+        if widget_id == "act-stop-run" and self._ask_session_active and not self._new_run_page:
+            await self._stop_ask_turn()
+            return True
 
         active = self._active_run()
         if active is None:
@@ -3457,19 +3557,33 @@ class MachinaTUI(App[None]):
         if wid == "tp-review-new":
             self._apply_t3_thread("review", None)
             return
+        if wid == "tp-ask-save":
+            val = self.query_one("#tp-ask-input", Input).value.strip()
+            self._apply_t3_thread("ask", val or None)
+            return
+        if wid == "tp-ask-new":
+            self._apply_t3_thread("ask", None)
+            return
         if wid == "tp-clear-both":
             self._persist_t3_thread("plan", None)
             self._persist_t3_thread("tester", None)
             self._persist_t3_thread("exec", None)
             self._persist_t3_thread("review", None)
+            self._persist_t3_thread("ask", None)
             self._show(
-                Text("✓ Cleared all 4 saved threads — next runs start fresh.", style="#a6e3a1")
+                Text("✓ Cleared all 5 saved threads — next runs start fresh.", style="#a6e3a1")
             )
             return
         if wid == "tp-close":
             self.query_one("#threads-picker-box", Vertical).display = False
             return
-        if wid in ("tp-plan-input", "tp-tester-input", "tp-exec-input", "tp-review-input"):
+        if wid in (
+            "tp-plan-input",
+            "tp-tester-input",
+            "tp-exec-input",
+            "tp-review-input",
+            "tp-ask-input",
+        ):
             return
         if wid is not None and wid.startswith("provider-opt-"):
             try:
@@ -4281,6 +4395,16 @@ class MachinaTUI(App[None]):
                     style="#a6e3a1" if self._t3_review_thread_id else "#52525b",
                 )
 
+            txt.append("\nAsk ", style="#a1a1aa")
+            if self._is_ask_turn_active():
+                txt.append("✦ running", style="#c4b5fd")
+            else:
+                txt.append("● idle", style="#71717a")
+                txt.append(
+                    f" · {_short_tid(self._t3_ask_thread_id)}",
+                    style="#a6e3a1" if self._t3_ask_thread_id else "#52525b",
+                )
+
             widget.update(txt)
 
     _TAB_ORDER: ClassVar[tuple[str, ...]] = (
@@ -4294,10 +4418,22 @@ class MachinaTUI(App[None]):
     )
 
     def action_set_tab(self, tab: str) -> None:
+        if tab == "conversation":
+            if not self._ask_session_active:
+                return
+            self._new_run_page = False
+            self.active_tab = "conversation"
+            self._sync_ask_tab_chrome()
+            self._sync_guided_bar()
+            self._update_sidebar()
+            self._render_live_board(force=True)
+            return
         if tab not in self._TAB_ORDER:
             return
         was_new = self._new_run_page
         self._new_run_page = False
+        self._ask_session_active = False
+        self._stop_ask_polling()
         self.active_tab = tab
         for name in self._TAB_ORDER:
             widget = self.query_one(f"#tab-{name}", Static)
@@ -4327,6 +4463,8 @@ class MachinaTUI(App[None]):
                 self._set_ask_mode(True)
             else:
                 self._set_guided_profile(nxt)  # type: ignore[arg-type]
+            return
+        if self._ask_session_active:
             return
         idx = self._TAB_ORDER.index(self.active_tab) if self.active_tab in self._TAB_ORDER else 0
         self.action_set_tab(self._TAB_ORDER[(idx + step) % len(self._TAB_ORDER)])
@@ -4685,6 +4823,30 @@ class MachinaTUI(App[None]):
             return ("handoff_new_run", self._pending_handoff[0].value, self._pending_handoff[1])
         if self._new_run_page:
             return ("new_run_page",)
+        if self._ask_session_active:
+            return (
+                "ask_conversation",
+                self._t3_ask_thread_id,
+                self._ask_thread_title,
+                self._ask_thread_status,
+                self._ask_active_run_id,
+                self._ask_waiting_for_input,
+                self._ask_poll_error,
+                self._shimmer_frame if self._is_ask_turn_active() else 0,
+                tuple(
+                    (
+                        it.item_id,
+                        it.position,
+                        it.kind,
+                        it.title,
+                        it.text,
+                        it.tool_name,
+                        it.status,
+                        it.truncated,
+                    )
+                    for it in self._ask_activity_items
+                ),
+            )
         active = self._active_run()
         if active is None:
             return ("empty",)
@@ -4854,6 +5016,7 @@ class MachinaTUI(App[None]):
         tab_bar = self.query_one("#tab-bar")
         if self._new_run_page:
             tab_bar.display = False
+            self._sync_ask_tab_chrome()
             self._action_context = ("", None)
             self.query_one("#action-bar", Horizontal).display = False
             self.query_one("#act-open-pr", Static).display = False
@@ -4869,6 +5032,7 @@ class MachinaTUI(App[None]):
             return
         if self._pending_handoff is not None and self._pending_handoff_run_id is None:
             tab_bar.display = False
+            self._sync_ask_tab_chrome()
             self._update_action_bar(None)
             self.query_one("#act-open-pr", Static).display = False
             self.query_one("#act-merge-pr", Static).display = False
@@ -4880,9 +5044,15 @@ class MachinaTUI(App[None]):
             )
             board.update(fresh)
             return
+        if self._ask_session_active:
+            self._sync_ask_tab_chrome()
+            board.update(self._build_ask_conversation_tab())
+            self._update_ask_action_bar()
+            return
         active = self._active_run()
         if active is None:
             tab_bar.display = False
+            self._sync_ask_tab_chrome()
             board.update("")
             self._update_action_bar(None)
             return
@@ -10440,7 +10610,380 @@ class MachinaTUI(App[None]):
             ),
         )
 
-    async def _dispatch_ask_thread(self, title: str, prompt_text: str) -> str:
+    _ASK_ACTIVE_STATUSES: ClassVar[frozenset[str]] = frozenset(
+        {"preparing", "queued", "starting", "running", "waiting", "busy"}
+    )
+
+    def _is_ask_turn_active(self) -> bool:
+        return bool(
+            self._ask_active_run_id
+            or (self._ask_thread_status or "").strip().lower() in self._ASK_ACTIVE_STATUSES
+        )
+
+    def _stop_ask_polling(self) -> None:
+        timer = self._ask_poll_timer
+        self._ask_poll_timer = None
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.stop()
+
+    def _ensure_ask_poll_timer(self) -> None:
+        if self._ask_poll_timer is None and self.is_mounted:
+            self._ask_poll_timer = self.set_interval(1.0, self._poll_ask_activity)
+
+    def _reset_ask_session(self, *, clear_thread_id: bool = False) -> None:
+        self._ask_activity_items.clear()
+        self._ask_activity_cursor = -1
+        self._ask_thread_title = ""
+        self._ask_thread_status = "idle"
+        self._ask_active_run_id = None
+        self._ask_waiting_for_input = False
+        self._ask_poll_error = None
+        if clear_thread_id:
+            self._t3_ask_thread_id = ""
+            self._sync_thread_widgets()
+
+    def _sync_ask_tab_chrome(self) -> None:
+        with contextlib.suppress(Exception):
+            tab_bar = self.query_one("#tab-bar")
+            conv_tab = self.query_one("#tab-conversation", Static)
+            if self._ask_session_active and not self._new_run_page:
+                tab_bar.display = True
+                conv_tab.display = True
+                conv_tab.set_class(True, "-active")
+                for name in self._TAB_ORDER:
+                    tab = self.query_one(f"#tab-{name}", Static)
+                    tab.display = False
+                    tab.set_class(False, "-active")
+            else:
+                conv_tab.display = False
+                conv_tab.set_class(False, "-active")
+
+    def _update_ask_action_bar(self) -> None:
+        self._sync_prompt_send_btn(None)
+        bar = self.query_one("#action-bar", Horizontal)
+        label = self.query_one("#action-label", Static)
+        btn_stop = self.query_one("#act-stop-run", Static)
+        for btn_id in (
+            "#act-approve",
+            "#act-reject",
+            "#act-grant-retries",
+            "#act-manual-fix",
+            "#act-abort",
+            "#act-mark-done",
+            "#act-open-pr",
+            "#act-merge-pr",
+        ):
+            self.query_one(btn_id, Static).display = False
+        tid = self._t3_ask_thread_id
+        short_tid = (tid[:7] + "…") if len(tid) > 8 else (tid or "starting…")
+        label.update(f"Ask mode · read-only · {short_tid}")
+        btn_stop.display = self._is_ask_turn_active()
+        bar.display = True
+        self._action_context = ("ask", tid or None)
+
+    async def _stop_ask_turn(self) -> None:
+        tid = self._t3_ask_thread_id.strip()
+        if tid:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    interrupt_t3_threads,
+                    [tid],
+                    reason="User stopped Ask turn",
+                )
+        self._ask_active_run_id = None
+        self._ask_waiting_for_input = False
+        self._ask_thread_status = "interrupted"
+        self._show(Text("⏹ Stopped Ask turn", style="#fbbf24"))
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
+
+    @staticmethod
+    def _ask_state_snapshot(
+        items: list[T3ActivityItem],
+        cursor: int,
+        thread_status: str,
+        active_run_id: str | None,
+        waiting_for_input: bool,
+        poll_error: str | None,
+    ) -> tuple[Any, ...]:
+        return (
+            tuple(
+                (
+                    it.item_id,
+                    it.position,
+                    it.kind,
+                    it.title,
+                    it.text,
+                    it.tool_name,
+                    it.status,
+                    it.truncated,
+                )
+                for it in items
+            ),
+            cursor,
+            thread_status,
+            active_run_id,
+            waiting_for_input,
+            poll_error,
+        )
+
+    @staticmethod
+    def _reconcile_optimistic_ask_items(
+        existing: list[T3ActivityItem],
+        incoming: tuple[T3ActivityItem, ...] | list[T3ActivityItem],
+    ) -> list[T3ActivityItem]:
+        """Drop optimistic `local-user-*` entries once echoed back by the server."""
+        existing_ids = {it.item_id for it in existing}
+        new_user_texts = [
+            it.text.strip()
+            for it in incoming
+            if it.kind == "user"
+            and it.item_id not in existing_ids
+            and not it.item_id.startswith("local-user-")
+            and it.text.strip()
+        ]
+        if not new_user_texts:
+            return existing
+        remaining = list(new_user_texts)
+        kept: list[T3ActivityItem] = []
+        for it in existing:
+            if (
+                it.kind == "user"
+                and it.item_id.startswith("local-user-")
+                and it.status in ("sending", "sent")
+                and it.text.strip() in remaining
+            ):
+                remaining.remove(it.text.strip())
+                continue
+            kept.append(it)
+        return kept
+
+    async def _poll_ask_activity(self) -> None:
+        if (
+            not self.is_mounted
+            or not self._ask_session_active
+            or not self._t3_ask_thread_id
+            or self._ask_poll_inflight
+        ):
+            return
+        self._ask_poll_inflight = True
+        tid = self._t3_ask_thread_id
+        cursor = self._ask_activity_cursor
+        before = self._ask_state_snapshot(
+            self._ask_activity_items,
+            self._ask_activity_cursor,
+            self._ask_thread_status,
+            self._ask_active_run_id,
+            self._ask_waiting_for_input,
+            self._ask_poll_error,
+        )
+        try:
+            reader = self._injected_ask_activity_reader
+            if reader is not None:
+                res = reader(tid, after_position=cursor)
+                page: T3ActivityPage = await res if inspect.isawaitable(res) else res
+            else:
+                page = await asyncio.to_thread(
+                    read_t3_thread_activity,
+                    tid,
+                    after_position=cursor,
+                )
+            if (
+                not self.is_mounted
+                or not self._ask_session_active
+                or self._t3_ask_thread_id != tid
+            ):
+                return
+            if page.items:
+                base = self._reconcile_optimistic_ask_items(
+                    self._ask_activity_items, page.items
+                )
+                self._ask_activity_items = merge_t3_activity_items(base, page.items)
+            self._ask_activity_cursor = max(
+                self._ask_activity_cursor, int(page.next_position)
+            )
+            self._ask_poll_error = page.error
+            if page.thread_status and page.thread_status != "unknown":
+                self._ask_thread_status = page.thread_status
+            if not page.error or page.thread_status != "unknown":
+                self._ask_active_run_id = page.active_run_id
+                self._ask_waiting_for_input = bool(page.waiting_for_input)
+        except Exception as exc:  # noqa: BLE001
+            if (
+                not self.is_mounted
+                or not self._ask_session_active
+                or self._t3_ask_thread_id != tid
+            ):
+                return
+            self._ask_poll_error = str(exc)
+        finally:
+            self._ask_poll_inflight = False
+
+        after = self._ask_state_snapshot(
+            self._ask_activity_items,
+            self._ask_activity_cursor,
+            self._ask_thread_status,
+            self._ask_active_run_id,
+            self._ask_waiting_for_input,
+            self._ask_poll_error,
+        )
+        if after != before:
+            self._update_agent_thread_status()
+            self._render_live_board()
+
+    @staticmethod
+    def _ask_status_glyph(status: str) -> tuple[str, str]:
+        low = (status or "").strip().lower()
+        if low in {"completed", "done", "ok", "succeeded", "success"}:
+            return "✓", "#a6e3a1"
+        if low in {"error", "failed", "failure"}:
+            return "✗", "#f38ba8"
+        if low in {"running", "starting", "in_progress", "queued", "pending", "sending", "preparing", "waiting", "busy"}:
+            return "●", "#c4b5fd"
+        if low in {"interrupted", "cancelled", "canceled", "stopped"}:
+            return "⏹", "#fbbf24"
+        return "·", "#71717a"
+
+    def _build_ask_conversation_tab(self) -> RenderableType:
+        blocks: list[RenderableType] = []
+
+        header = Text()
+        header.append("Ask", style=f"bold {_BRAND_PURPLE}")
+        header.append("  ·  ", style="#52525b")
+        header.append(self._ask_thread_title or "Read-only chat", style="bold #f4f4f5")
+        header.append("  ·  ", style="#52525b")
+        header.append(self._t3_ask_thread_id or "starting…", style="#a1a1aa")
+        header.append("  ·  ", style="#52525b")
+        status_label = (self._ask_thread_status or "idle").strip().lower()
+        if self._is_ask_turn_active():
+            header.append(f"✦ {status_label or 'running'}", style="bold #c4b5fd")
+        elif status_label in {"interrupted", "cancelled", "canceled"}:
+            header.append("⏹ interrupted", style="bold #fbbf24")
+        elif status_label in {"error", "failed"}:
+            header.append(f"✗ {status_label}", style="bold #f38ba8")
+        elif status_label in {"completed", "done"}:
+            header.append(f"● {status_label}", style="#a6e3a1")
+        else:
+            header.append(f"● {status_label}", style="#71717a")
+        blocks.append(header)
+        blocks.append(Rule(style="#2e1065"))
+
+        if not self._ask_activity_items:
+            blocks.append(Text("Waiting for response…", style="dim #71717a"))
+
+        for item in self._ask_activity_items:
+            kind = item.kind
+            glyph, glyph_style = self._ask_status_glyph(item.status)
+            if kind == "user":
+                blocks.extend(self._render_user_turn_blocks(item.text or item.title))
+            elif kind == "thinking":
+                t_hdr = Text()
+                t_hdr.append("💭 Thinking", style="dim italic #a1a1aa")
+                if item.status:
+                    t_hdr.append(f" {glyph}", style=glyph_style)
+                blocks.append(Padding(t_hdr, (0, 2, 0, 2)))
+                if item.text or item.title:
+                    blocks.append(
+                        Padding(
+                            Text(item.text or item.title, style="dim italic #71717a"),
+                            (0, 4, 0, 4),
+                        )
+                    )
+            elif kind == "read":
+                row = Text()
+                row.append("📖 Reading", style="#22d3ee")
+                detail = item.title or item.tool_name or item.text
+                if detail:
+                    row.append(f"  {detail}", style="#d4d4d8")
+                if item.status:
+                    row.append(f"  {glyph}", style=glyph_style)
+                blocks.append(Padding(row, (0, 2, 0, 2)))
+            elif kind == "search":
+                row = Text()
+                row.append("🔎 Searching", style="#60a5fa")
+                detail = item.title or item.tool_name or item.text
+                if detail:
+                    row.append(f"  {detail}", style="#d4d4d8")
+                if item.status:
+                    row.append(f"  {glyph}", style=glyph_style)
+                blocks.append(Padding(row, (0, 2, 0, 2)))
+            elif kind == "command":
+                row = Text()
+                row.append("› Running", style="#fbbf24")
+                detail = item.title or item.text
+                if detail:
+                    row.append(f"  {detail}", style="#e4e4e7")
+                if item.status:
+                    row.append(f"  {glyph}", style=glyph_style)
+                blocks.append(Padding(row, (0, 2, 0, 2)))
+                if item.text and item.title and item.text.strip() != item.title.strip():
+                    blocks.append(
+                        Padding(Text(item.text, style="dim #a1a1aa"), (0, 4, 0, 4))
+                    )
+            elif kind == "tool":
+                row = Text()
+                row.append(f"⚙ {item.tool_name or 'Tool'}", style="#a78bfa")
+                detail = ""
+                if item.title and item.title != item.tool_name:
+                    detail = item.title
+                elif item.text:
+                    detail = " ".join(item.text.split())[:140]
+                if detail:
+                    row.append(f"  {detail}", style="#d4d4d8")
+                if item.status:
+                    row.append(f"  {glyph}", style=glyph_style)
+                blocks.append(Padding(row, (0, 2, 0, 2)))
+            elif kind == "status":
+                row = Text()
+                row.append("· ", style="#71717a")
+                row.append(item.text or item.title, style="#71717a")
+                blocks.append(Padding(row, (0, 2, 0, 2)))
+            elif kind == "error":
+                row = Text()
+                row.append("✗ ", style="bold #f38ba8")
+                row.append(item.text or item.title or "Error", style="#f38ba8")
+                blocks.append(Padding(row, (0, 2, 0, 2)))
+            elif kind == "assistant":
+                a_hdr = Text()
+                a_hdr.append("✦ Ask Assistant", style="bold #c4b5fd")
+                blocks.append(Padding(a_hdr, (0, 2, 0, 0)))
+                body = item.text or item.title
+                if body:
+                    blocks.append(Padding(Markdown(body), (0, 8, 0, 2)))
+            else:
+                blocks.append(Padding(Text(item.text or item.title, style="#a1a1aa"), (0, 2, 0, 2)))
+
+            if item.truncated:
+                blocks.append(
+                    Padding(Text("… (truncated)", style="dim italic #71717a"), (0, 2, 0, 4))
+                )
+
+        if self._is_ask_turn_active():
+            blocks.append(
+                Padding(
+                    self._shimmer_text(
+                        "Working", self._shimmer_frame, dots=True, palette="purple"
+                    ),
+                    (0, 2, 0, 0),
+                )
+            )
+
+        if self._ask_poll_error:
+            warn = Text()
+            warn.append("⚠ ", style="#fbbf24")
+            warn.append(f"Live poll degraded: {self._ask_poll_error}", style="#a1a1aa")
+            blocks.append(Padding(warn, (1, 2, 0, 0)))
+
+        return Group(*blocks)
+
+    async def _dispatch_ask_thread(
+        self,
+        title: str,
+        prompt_text: str,
+        *,
+        existing_thread_id: str | None = None,
+    ) -> str:
         if self._injected_t3_launcher is not None:
             return str(await self._injected_t3_launcher(self.repo_path, title, prompt_text))
         prov = self._t3_provider
@@ -10451,7 +10994,7 @@ class MachinaTUI(App[None]):
             repo_path=self.repo_path,
             title=title,
             prompt_text=prompt_text,
-            existing_thread_id=None,
+            existing_thread_id=existing_thread_id,
             provider=prov,
             model=model,
             thought_option_id=think_option_id,
@@ -10462,7 +11005,7 @@ class MachinaTUI(App[None]):
         )
         return str(result.thread_id)
 
-    async def _start_ask_thread(self, question: str) -> None:
+    async def _start_ask_thread(self, question: str, *, force_new: bool = False) -> None:
         if not question.strip():
             self._show(
                 Text(
@@ -10478,30 +11021,134 @@ class MachinaTUI(App[None]):
         self._attached_images.clear()
         await self._refresh_attachments_bar()
 
-        title = build_ask_title(question)
-        prompt_text = build_ask_prompt(
-            repo_path=str(self.repo_path),
-            question=formatted_question,
+        if force_new:
+            self._stop_ask_polling()
+            self._reset_ask_session(clear_thread_id=True)
+
+        reuse_id = None if force_new else (self._t3_ask_thread_id or None)
+        is_follow_up = bool(
+            self._injected_t3_launcher is None
+            and reuse_id is not None
+            and self._ask_session_active
         )
+        if is_follow_up:
+            title = self._ask_thread_title or build_ask_title(question)
+            prompt_text = formatted_question
+        else:
+            title = build_ask_title(question)
+            prompt_text = build_ask_prompt(
+                repo_path=str(self.repo_path),
+                question=formatted_question,
+            )
+
+        self._ask_local_seq += 1
+        next_pos = max((it.position for it in self._ask_activity_items), default=-1) + 1
+        local_user_id = f"local-user-{self._ask_local_seq}"
+        optimistic_item = T3ActivityItem(
+            item_id=local_user_id,
+            position=next_pos,
+            kind="user",
+            text=formatted_question,
+            status="sending",
+        )
+        self._ask_activity_items = merge_t3_activity_items(
+            self._ask_activity_items, [optimistic_item]
+        )
+        if not self._ask_thread_title or not is_follow_up:
+            self._ask_thread_title = title
+        self._ask_session_active = True
+        self._ask_poll_error = None
+        self._ask_thread_status = "starting"
+        self._new_run_page = False
+        self.active_tab = "conversation"
+        self._set_ask_mode(False)
+        self._sync_guided_bar()
+        self._sync_ask_tab_chrome()
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
 
         sending = Text()
         sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
-        sending.append("Starting Ask thread in T3 Code (read-only)...", style="bold #c4b5fd")
+        sending.append(
+            f"Sending follow-up to Ask thread {reuse_id}..."
+            if is_follow_up
+            else "Starting Ask thread in T3 Code (read-only)...",
+            style="bold #c4b5fd",
+        )
         self._show(sending)
 
         try:
-            thread_id = await self._dispatch_ask_thread(title, prompt_text)
+            thread_id = await self._dispatch_ask_thread(
+                title,
+                prompt_text,
+                existing_thread_id=reuse_id,
+            )
         except (FileNotFoundError, RuntimeError, OSError) as exc:
+            self._ask_thread_status = "error"
+            self._ask_active_run_id = None
+            self._ask_activity_items = [
+                T3ActivityItem(
+                    item_id=it.item_id,
+                    position=it.position,
+                    kind=it.kind,
+                    title=it.title,
+                    text=it.text,
+                    tool_name=it.tool_name,
+                    status="error",
+                    timestamp=it.timestamp,
+                    truncated=it.truncated,
+                    raw=it.raw,
+                )
+                if it.item_id == local_user_id
+                else it
+                for it in self._ask_activity_items
+            ]
             self._show(Text(f"✗ Could not start Ask thread: {exc}", style="#f38ba8"))
+            self._update_agent_thread_status()
+            self._render_live_board(force=True)
             return
 
+        self._t3_ask_thread_id = thread_id
+        self._persist_t3_thread("ask", thread_id)
+        self._ask_thread_title = title
+        self._ask_thread_status = "running"
+        self._ask_session_active = True
+        self._new_run_page = False
+        self.active_tab = "conversation"
+        self._ask_activity_items = [
+            T3ActivityItem(
+                item_id=it.item_id,
+                position=it.position,
+                kind=it.kind,
+                title=it.title,
+                text=it.text,
+                tool_name=it.tool_name,
+                status="sent",
+                timestamp=it.timestamp,
+                truncated=it.truncated,
+                raw=it.raw,
+            )
+            if it.item_id == local_user_id
+            else it
+            for it in self._ask_activity_items
+        ]
+        self._set_ask_mode(False)
+        self._sync_guided_bar()
         self._show(
             Text(
-                f"✓ Started Ask thread {thread_id} in T3 Code (read-only)",
+                f"✓ Sent follow-up to Ask thread {thread_id}"
+                if is_follow_up
+                else f"✓ Started Ask thread {thread_id} in T3 Code (read-only)",
                 style="#a6e3a1",
             )
         )
-        self._set_ask_mode(False)
+        self._update_agent_thread_status()
+        self._render_live_board(force=True)
+        self._ensure_ask_poll_timer()
+        if self._injected_ask_activity_reader is not None:
+            await self._poll_ask_activity()
+        else:
+            self.run_worker(self._poll_ask_activity(), exclusive=False)
 
     async def _start_guided_run(
         self,
@@ -10644,6 +11291,9 @@ class MachinaTUI(App[None]):
         if event.input.id == "tp-review-input":
             self._apply_t3_thread("review", event.value.strip() or None)
             return
+        if event.input.id == "tp-ask-input":
+            self._apply_t3_thread("ask", event.value.strip() or None)
+            return
         await self._handle_prompt_submitted(event.input, event.value)
 
     @staticmethod
@@ -10749,6 +11399,10 @@ class MachinaTUI(App[None]):
         ):
             self._clear_prompt_pasted(prompt_widget)
             return
+        if not self._new_run_page and self._ask_session_active:
+            self._clear_prompt_pasted(prompt_widget)
+            await self._start_ask_thread(raw, force_new=False)
+            return
         if not self._new_run_page and (active_run := self._active_run()) is not None:
             self._clear_prompt_pasted(prompt_widget)
             await self._route_active_run_prompt(active_run, raw)
@@ -10784,7 +11438,21 @@ class MachinaTUI(App[None]):
                 self._open_new_run_page()
             self._set_ask_mode(True)
             return
-        await self._start_ask_thread(" ".join(args))
+        if args[0].lower() == "new":
+            rest = " ".join(args[1:]).strip()
+            if not rest:
+                self._stop_ask_polling()
+                self._reset_ask_session(clear_thread_id=True)
+                self._ask_session_active = False
+                if not self._new_run_page:
+                    self._open_new_run_page()
+                else:
+                    self._sync_ask_tab_chrome()
+                self._set_ask_mode(True)
+                return
+            await self._start_ask_thread(rest, force_new=True)
+            return
+        await self._start_ask_thread(" ".join(args), force_new=False)
 
     def _cmd_fast(self, args: list[str]) -> None:
         sub = args[0].lower() if args else ""
@@ -10835,6 +11503,8 @@ class MachinaTUI(App[None]):
     async def _cmd_use(self, args: list[str]) -> None:
         target_id = args[0]
         if any(r.id == target_id for r in self.runs):
+            self._ask_session_active = False
+            self._stop_ask_polling()
             self._new_run_page = False
             self.active_run_id = target_id
             self._sync_guided_bar()
@@ -10902,28 +11572,47 @@ class MachinaTUI(App[None]):
         sub = args[0].lower()
         if sub in ("clear", "reset"):
             self._persist_t3_thread("plan", None)
+            self._persist_t3_thread("tester", None)
             self._persist_t3_thread("exec", None)
+            self._persist_t3_thread("review", None)
+            self._persist_t3_thread("ask", None)
             self._show(
                 Text(
-                    "✓ Cleared saved plan and exec threads — next runs start fresh.",
+                    "✓ Cleared all 5 saved threads — next runs start fresh.",
                     style="#a6e3a1",
                 )
             )
             return
-        if sub not in ("plan", "exec"):
+        if sub not in ("plan", "exec", "ask"):
             self._show(
                 Text(
-                    "Usage: /threads  |  /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads clear",
+                    "Usage: /threads  |  /threads plan <id|new|clear>  |  /threads exec <id|new|clear>  |  /threads ask <id|new|clear>  |  /threads clear",
                     style="#f38ba8",
                 )
             )
             return
         if len(args) == 1:
-            current = self._t3_plan_thread_id if sub == "plan" else self._t3_exec_thread_id
-            label = "Planning" if sub == "plan" else "Execution"
+            if sub == "plan":
+                current, label, empty_note = (
+                    self._t3_plan_thread_id,
+                    "Planning",
+                    "(none — next plan starts fresh)",
+                )
+            elif sub == "ask":
+                current, label, empty_note = (
+                    self._t3_ask_thread_id,
+                    "Ask",
+                    "(none — next ask starts fresh)",
+                )
+            else:
+                current, label, empty_note = (
+                    self._t3_exec_thread_id,
+                    "Execution",
+                    "(none — next run starts fresh)",
+                )
             self._show(
                 Text(
-                    f"{label} thread: {current or '(none — next run starts fresh)'}",
+                    f"{label} thread: {current or empty_note}",
                     style=_BRAND_PURPLE if current else "#71717a",
                 )
             )

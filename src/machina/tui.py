@@ -3957,7 +3957,7 @@ class MachinaTUI(App[None]):
         self._sidebar_git_sync_line = txt.plain.count("\n")
         git_status = self._git_sync_status
         git_label = format_git_sync_label(git_status, syncing=self._git_syncing)
-        max_git_cols = max(8, sb_width - 10)
+        max_git_cols = max(12, sb_width - 6)
         git_label = _truncate_to_cells(git_label, max_git_cols)
         git_style = self._git_sync_style(git_status)
         txt.append("● ", style=git_style)

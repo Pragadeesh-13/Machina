@@ -1670,16 +1670,24 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             self.query_one("#setup-gate-body", Static).update(out)
 
-    def _enter_setup_gate(self, checks: list[Any]) -> None:
+    def _enter_setup_gate(
+        self,
+        checks: list[Any],
+        *,
+        start_auto_tasks: bool = True,
+    ) -> None:
         self._setup_gate_active = True
         self._setup_checks = list(checks)
-        self._setup_countdown = None
+        if checks and all(c.ok for c in checks):
+            self._setup_countdown = self._setup_gate_countdown_seconds
+        else:
+            self._setup_countdown = None
         with contextlib.suppress(Exception):
             self.query_one("#main").display = False
             self.query_one("#sidebar").display = False
             self.query_one("#setup-gate").display = True
         self._render_setup_gate()
-        if not self._setup_auto_started and self._setup_prober is None:
+        if start_auto_tasks and not self._setup_auto_started and self._setup_prober is None:
             self._setup_auto_started = True
             self.run_worker(self._run_auto_setup_tasks(), exclusive=False)
         if self._setup_timer is None:
@@ -1861,14 +1869,26 @@ class MachinaTUI(App[None]):
         self._focus_prompt()
         if self._setup_prober is not None:
             checks = list(self._setup_prober())
-            if not (checks and all(c.ok for c in checks)):
-                self._enter_setup_gate(checks)
+            if checks and all(c.ok for c in checks) and self._setup_gate_countdown_seconds <= 0:
+                self._ensure_intervals_started()
+            else:
+                # Always run the startup checklist + countdown before unlocking the workspace.
+                self._enter_setup_gate(checks, start_auto_tasks=False)
                 return
-            self._ensure_intervals_started()
         elif self._injected_store is None:
-            # Render the initial frame immediately (no black screen), then run
-            # startup probes / Setup Gate / Postgres bootstrap asynchronously.
-            self._ensure_intervals_started()
+            # Always lock the workspace behind the startup checklist on every launch
+            # (1st, 2nd, 3rd run…) until every check is ticked green + 5s countdown finishes.
+            from machina.setup import StepResult
+
+            initial_checks = [
+                StepResult("Git", False, "warn", "Checking Git…"),
+                StepResult("Docker", False, "warn", "Checking Docker…"),
+                StepResult("PostgreSQL", False, "warn", "Checking PostgreSQL…"),
+                StepResult("Sandbox image", False, "warn", "Checking machina-dev:latest…"),
+                StepResult("Demo image", False, "warn", "Checking machina-demo:latest…"),
+                StepResult("T3 Code & MCP", False, "warn", "Checking T3 Code & MCP…"),
+            ]
+            self._enter_setup_gate(initial_checks, start_auto_tasks=False)
             self.run_worker(self._bootstrap_on_mount(), exclusive=False)
         else:
             await self._refresh_state()
@@ -1900,12 +1920,20 @@ class MachinaTUI(App[None]):
         checks = await asyncio.to_thread(probe_setup_checks)
         if not self.is_mounted:
             return
-        if not (checks and all(c.ok for c in checks)):
-            self._enter_setup_gate(checks)
+        self._setup_checks = checks
+        if checks and all(c.ok for c in checks):
+            if self._setup_countdown is None:
+                self._setup_countdown = self._setup_gate_countdown_seconds
+            if self._setup_countdown <= 0:
+                await self._exit_setup_gate()
+            else:
+                self._render_setup_gate()
             return
-        await self._refresh_state()
-        if not self.pg_online and self.is_mounted:
-            await self._start_postgres(auto=True)
+        self._setup_countdown = None
+        self._render_setup_gate()
+        if not self._setup_auto_started and self._setup_prober is None:
+            self._setup_auto_started = True
+            self.run_worker(self._run_auto_setup_tasks(), exclusive=False)
 
     def _reassert_t3_terminal_mouse_mode(self) -> None:
         """Keep Textual's SGR cell mouse-tracking active in T3 Code's terminal.

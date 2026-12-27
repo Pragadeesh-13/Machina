@@ -222,7 +222,7 @@ async def test_tui_setup_gate_blocks_until_all_ticks_and_counts_down(
 
 
 @pytest.mark.asyncio
-async def test_tui_setup_gate_skips_immediately_when_all_ready(
+async def test_tui_setup_gate_always_runs_checklist_and_5s_countdown_when_ready(
     tmp_path: Path,
 ) -> None:
     from machina.setup import StepResult
@@ -235,6 +235,7 @@ async def test_tui_setup_gate_skips_immediately_when_all_ready(
             StepResult("Docker", True, "ok", "Server 29"),
             StepResult("PostgreSQL", True, "ok", "Online"),
             StepResult("Sandbox image", True, "ok", "machina-dev:latest"),
+            StepResult("Demo image", True, "ok", "machina-demo:latest"),
             StepResult("T3 Code & MCP", True, "ok", "Connected"),
         ]
 
@@ -242,9 +243,17 @@ async def test_tui_setup_gate_skips_immediately_when_all_ready(
         repo_path=tmp_path,
         store=InMemoryStore(),  # type: ignore[arg-type]
         setup_prober=_all_ok,
+        setup_gate_countdown_seconds=5,
     )
     async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
+        # Even when all checks pass, the checklist stays shown for the 5s countdown.
+        assert app._setup_gate_active is True
+        assert app._setup_countdown == 5
+        assert app.query_one("#setup-gate").display is True
+        assert app.query_one("#main").display is False
+        for _ in range(5):
+            await app._tick_setup_gate()
         assert app._setup_gate_active is False
         assert app.query_one("#setup-gate").display is False
         assert app.query_one("#main").display is True

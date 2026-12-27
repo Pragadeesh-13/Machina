@@ -44,6 +44,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
+from textual.widget import Widget
 from textual.widgets import Input, Static, TextArea
 
 from machina import __version__
@@ -56,7 +57,7 @@ from machina.attachments import (
     remove_attachment,
     validate_image_path,
 )
-from machina.config import DockerConfig, detect_repo_config, load_config, save_config
+from machina.config import DockerConfig, demos_dir, detect_repo_config, load_config, save_config
 from machina.db.store import MachinaStore, get_database_url
 from machina.engine import MachinaEngine, is_orchestrator_worker_label, worker_lane
 from machina.git_sync import (
@@ -87,6 +88,14 @@ from machina.sandbox.docker_runner import (
     DockerUnavailableError,
     invalidate_db_probe_cache,
     probe_postgres_ready,
+)
+from machina.sixel_preview import (
+    LIVE_PREVIEW_FILENAME,
+    LivePreviewFrame,
+    SixelCapability,
+    compute_preview_box_size,
+    detect_sixel_support,
+    load_live_preview_frame,
 )
 from machina.t3_catalog import T3ModelOption, T3ProviderOption, load_t3_catalog
 from machina.t3_runtime import T3ThreadRuntime, T3ThreadSnapshot
@@ -471,6 +480,112 @@ class _PromptInput(TextArea):
         self._sync_height()
 
 
+class _SixelLivePreview(Widget):
+    """Strict native Sixel live PR video preview widget (no half-block fallback)."""
+
+    DEFAULT_CSS = """
+    _SixelLivePreview {
+        display: none;
+        margin: 1 0 0 2;
+        background: #08070c;
+    }
+    """
+
+    def __init__(self, *, id: str | None = None) -> None:
+        super().__init__(id=id)
+        self._frame: LivePreviewFrame | None = None
+        self._box_size: tuple[int, int] = (64, 18)
+        self._sixel_widget: Any = None
+        self._render_error: str | None = None
+
+    @property
+    def frame(self) -> LivePreviewFrame | None:
+        return self._frame
+
+    @property
+    def box_size(self) -> tuple[int, int]:
+        return self._box_size
+
+    @property
+    def render_error(self) -> str | None:
+        return self._render_error
+
+    def set_box_size(self, cols: int, rows: int) -> bool:
+        target = (max(1, int(cols)), max(1, int(rows)))
+        if target == self._box_size and self.styles.width is not None:
+            return False
+        self._box_size = target
+        self.styles.width = target[0]
+        self.styles.height = target[1]
+        if self._sixel_widget is not None:
+            self._sixel_widget.styles.width = target[0]
+            self._sixel_widget.styles.height = target[1]
+        return True
+
+    def _open_pillow_image(self, png_bytes: bytes) -> Any:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            img.load()
+            return img.copy()
+
+    def _mount_sixel_image(self, frame: LivePreviewFrame) -> None:
+        from textual_image.widget import SixelImage
+
+        pil_img = self._open_pillow_image(frame.png_bytes)
+        if self._sixel_widget is not None:
+            self._sixel_widget.image = pil_img
+            return
+        widget = SixelImage(pil_img)
+        widget.styles.width = self._box_size[0]
+        widget.styles.height = self._box_size[1]
+        self._sixel_widget = widget
+        if self.is_mounted:
+            self.mount(widget)
+
+    def set_frame(self, frame: LivePreviewFrame) -> bool:
+        """Render a validated PNG frame strictly via native Sixel."""
+        if self._frame is not None and self._frame.mtime_ns == frame.mtime_ns:
+            return False
+        self._frame = frame
+        self._render_error = None
+        try:
+            self._mount_sixel_image(frame)
+        except ImportError as exc:
+            self._render_error = (
+                f"Missing required Sixel dependency ({exc}). "
+                "Install Pillow and textual-image (half-block fallback is disabled)."
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._render_error = f"Sixel preview render failed: {exc}"
+        self.refresh()
+        return True
+
+    def clear_frame(self) -> bool:
+        """Clear cached frame and remove any mounted Sixel image to avoid ghosting."""
+        had_state = (
+            self._frame is not None
+            or self._sixel_widget is not None
+            or self._render_error is not None
+            or bool(self.display)
+        )
+        self._frame = None
+        self._render_error = None
+        if self._sixel_widget is not None:
+            with contextlib.suppress(Exception):
+                self._sixel_widget.remove()
+            self._sixel_widget = None
+        if had_state:
+            self.refresh()
+        return had_state
+
+    def render(self) -> RenderableType:
+        # Strict Sixel mode: never render half-block, quadrant, ASCII, or Braille art.
+        return Text("")
+
+
 class MachinaTUI(App[None]):
     """Clean, anchored interactive Terminal UI for Machina."""
 
@@ -718,6 +833,18 @@ class MachinaTUI(App[None]):
     }
 
     #live-board {
+        margin: 0 0 1 0;
+        background: #08070c;
+    }
+
+    #live-video-preview {
+        display: none;
+        margin: 1 0 0 2;
+        background: #08070c;
+    }
+
+    #live-board-tail {
+        display: none;
         margin: 0 0 1 0;
         background: #08070c;
     }
@@ -1360,6 +1487,12 @@ class MachinaTUI(App[None]):
         self._demo_video_enabled: bool = False
         self._resizing_sidebar: bool = False
         self._plan_decision_in_flight: set[str] = set()
+        self._live_preview_mtime_ns: int | None = None
+        self._live_preview_frame: LivePreviewFrame | None = None
+        self._live_preview_cap: SixelCapability | None = None
+        self._live_preview_error: str | None = None
+        self._live_preview_size: tuple[int, int] | None = None
+        self._live_preview_run_id: str | None = None
 
     def _init_t3_and_ask_state(self) -> None:
         self._t3_catalog: list[T3ProviderOption] = []
@@ -1401,6 +1534,7 @@ class MachinaTUI(App[None]):
         t3_runtime: Any = None,
         t3_catalog: list[T3ProviderOption] | None = None,
         ask_activity_reader: Callable[..., Any] | None = None,
+        sixel_capability_checker: Callable[[], SixelCapability] | None = None,
         setup_prober: Any = None,
         setup_gate_countdown_seconds: int = 5,
     ) -> None:
@@ -1413,6 +1547,9 @@ class MachinaTUI(App[None]):
         self._injected_t3_runtime = t3_runtime
         self._injected_t3_catalog = t3_catalog
         self._injected_ask_activity_reader: Callable[..., Any] | None = ask_activity_reader
+        self._injected_sixel_capability_checker: Callable[[], SixelCapability] | None = (
+            sixel_capability_checker
+        )
         self._init_setup_state(setup_prober, setup_gate_countdown_seconds)
         self._init_runtime_caches()
         self._init_t3_and_ask_state()
@@ -1441,6 +1578,8 @@ class MachinaTUI(App[None]):
                 yield Static("PR", id="tab-pr", classes="tab-item")
                 yield Static("Conversation", id="tab-conversation", classes="tab-item")
             yield Static("", id="live-board")
+            yield _SixelLivePreview(id="live-video-preview")
+            yield Static("", id="live-board-tail")
             yield Static("", id="command-log")
 
     def _compose_prompt_overlays(self) -> ComposeResult:
@@ -2782,6 +2921,10 @@ class MachinaTUI(App[None]):
         self._reassert_t3_terminal_mouse_mode()
         self._update_responsive_logo(total_width=event.size.width)
         self._update_sidebar()
+        self._resize_live_video_preview(
+            total_width=event.size.width,
+            total_height=event.size.height,
+        )
         if self._active_run() is not None:
             self._render_live_board(force=True)
 
@@ -2797,10 +2940,178 @@ class MachinaTUI(App[None]):
         with contextlib.suppress(Exception):
             prompt._pause_blink(visible=True)
 
+    def _is_recording_active(self, run: RunRecord | None) -> bool:
+        if run is None or self._is_completed_run(run):
+            return False
+        ind = self._activity_indicator(run)
+        return bool(ind is not None and ind[1] == "#fbbf24")
+
+    def _preview_board_width(
+        self,
+        total_width: int | None = None,
+        total_height: int | None = None,
+    ) -> int:
+        with contextlib.suppress(Exception):
+            stream = self.query_one("#stream")
+            board = self.query_one("#live-board")
+            if total_width is not None:
+                sidebar = self.query_one("#sidebar")
+                sb_w = (sidebar.size.width or 29) if sidebar.display else 0
+                chrome = sb_w + 9 if sidebar.display else 9
+                est_stream_w = max(24, int(total_width) - chrome)
+                est_rows = compute_preview_box_size(est_stream_w - 6)[1]
+                eff_h = total_height if total_height is not None else self.size.height
+                will_scroll = (est_rows + 18) > max(1, int(eff_h) - 8)
+                vbar = 2 if will_scroll else 0
+                return max(24, est_stream_w - vbar - 4)
+            if board.size.width > 0:
+                if stream.show_vertical_scrollbar:
+                    # Handle race where flag flipped True before board width shrank.
+                    effective_w = min(board.size.width, max(24, stream.size.width - 2))
+                    return max(24, effective_w - 4)
+                return max(24, board.size.width - 4)
+        return max(24, (total_width or self.size.width) - 42)
+
+    def _should_show_live_preview(self, active: RunRecord | None) -> bool:
+        return bool(
+            active is not None
+            and self.active_tab == "overview"
+            and not self._new_run_page
+            and not self._ask_session_active
+            and self._is_recording_active(active)
+            and self._live_preview_frame is not None
+            and not self._live_preview_error
+        )
+
+    def _resize_live_video_preview(
+        self,
+        *,
+        total_width: int | None = None,
+        total_height: int | None = None,
+    ) -> None:
+        if self._live_preview_frame is None or self.active_tab != "overview":
+            return
+        cols, rows = compute_preview_box_size(
+            self._preview_board_width(total_width, total_height)
+        )
+        if (cols, rows) == self._live_preview_size:
+            return
+        self._live_preview_size = (cols, rows)
+        with contextlib.suppress(Exception):
+            self.query_one("#live-video-preview", _SixelLivePreview).set_box_size(cols, rows)
+
+    def _clear_live_video_preview(self) -> bool:
+        had_state = any(
+            (
+                self._live_preview_mtime_ns is not None,
+                self._live_preview_frame is not None,
+                self._live_preview_cap is not None,
+                self._live_preview_error is not None,
+                self._live_preview_size is not None,
+                self._live_preview_run_id is not None,
+            )
+        )
+        self._live_preview_mtime_ns = None
+        self._live_preview_frame = None
+        self._live_preview_cap = None
+        self._live_preview_error = None
+        self._live_preview_size = None
+        self._live_preview_run_id = None
+        with contextlib.suppress(Exception):
+            preview = self.query_one("#live-video-preview", _SixelLivePreview)
+            if preview.clear_frame():
+                had_state = True
+            preview.display = False
+        with contextlib.suppress(Exception):
+            tail = self.query_one("#live-board-tail", Static)
+            if tail.display:
+                had_state = True
+            tail.update("")
+            tail.display = False
+        return had_state
+
+    def _hide_preview_widgets_keep_error(self, error_msg: str) -> bool:
+        changed = self._live_preview_error != error_msg
+        self._live_preview_error = error_msg
+        self._live_preview_frame = None
+        self._live_preview_mtime_ns = None
+        self._live_preview_size = None
+        with contextlib.suppress(Exception):
+            preview = self.query_one("#live-video-preview", _SixelLivePreview)
+            if preview.clear_frame():
+                changed = True
+            preview.display = False
+        with contextlib.suppress(Exception):
+            tail = self.query_one("#live-board-tail", Static)
+            if tail.display:
+                changed = True
+            tail.update("")
+            tail.display = False
+        return changed
+
+    async def _sync_live_video_preview(self, active: RunRecord | None) -> None:
+        if (
+            active is None
+            or self.active_tab != "overview"
+            or self._new_run_page
+            or self._ask_session_active
+            or not self._is_recording_active(active)
+        ):
+            if self._clear_live_video_preview():
+                self._render_live_board(force=True)
+            return
+
+        if self._live_preview_run_id != active.id:
+            self._clear_live_video_preview()
+            self._live_preview_run_id = active.id
+
+        if self._live_preview_cap is None:
+            checker = self._injected_sixel_capability_checker or detect_sixel_support
+            self._live_preview_cap = checker()
+
+        if not self._live_preview_cap.supported:
+            if self._hide_preview_widgets_keep_error(self._live_preview_cap.reason):
+                self._render_live_board(force=True)
+            return
+
+        preview_path = (
+            demos_dir(Path(active.repo_path or self.repo_path), active.id)
+            / LIVE_PREVIEW_FILENAME
+        )
+        frame = await asyncio.to_thread(
+            load_live_preview_frame,
+            preview_path,
+            last_mtime_ns=self._live_preview_mtime_ns,
+        )
+        if frame is None or not self.is_mounted or self.active_tab != "overview":
+            return
+
+        cols, rows = compute_preview_box_size(self._preview_board_width())
+        preview = self.query_one("#live-video-preview", _SixelLivePreview)
+        if (cols, rows) != self._live_preview_size:
+            self._live_preview_size = (cols, rows)
+            preview.set_box_size(cols, rows)
+        preview.set_frame(frame)
+        if preview.render_error:
+            if self._hide_preview_widgets_keep_error(preview.render_error):
+                self._render_live_board(force=True)
+            return
+
+        first_frame = self._live_preview_frame is None or not preview.display
+        self._live_preview_mtime_ns = frame.mtime_ns
+        self._live_preview_frame = frame
+        self._live_preview_error = None
+        preview.display = True
+        if first_frame:
+            self._render_live_board(force=True)
+            # Re-measure after layout settles in case a vertical scrollbar appears.
+            self.call_after_refresh(self._resize_live_video_preview)
+
     async def _poll_live(self) -> None:
         if self._setup_gate_active or not self.is_mounted:
             return
         await self._refresh_state()
+        await self._sync_live_video_preview(self._active_run())
 
     def _visible_turns_for(self, active: RunRecord) -> int:
         turns = (active.baseline_metrics or {}).get("turns") or []
@@ -3199,6 +3510,7 @@ class MachinaTUI(App[None]):
     def _open_new_run_page(self) -> None:
         self._ask_session_active = False
         self._stop_ask_polling()
+        self._clear_live_video_preview()
         self._new_run_page = True
         self.active_run_id = None
         if self.active_tab == "conversation":
@@ -4332,6 +4644,7 @@ class MachinaTUI(App[None]):
         if tab == "conversation":
             if not self._ask_session_active:
                 return
+            self._clear_live_video_preview()
             self._new_run_page = False
             self.active_tab = "conversation"
             self._sync_ask_tab_chrome()
@@ -4345,6 +4658,8 @@ class MachinaTUI(App[None]):
         self._new_run_page = False
         self._ask_session_active = False
         self._stop_ask_polling()
+        if tab != "overview":
+            self._clear_live_video_preview()
         self.active_tab = tab
         for name in self._TAB_ORDER:
             widget = self.query_one(f"#tab-{name}", Static)
@@ -4923,6 +5238,24 @@ class MachinaTUI(App[None]):
         board.update(fresh)
 
     def _render_run_tab_content(self, board: Static, active: RunRecord) -> None:
+        if self.active_tab == "overview" and self._should_show_live_preview(active):
+            top, bottom = self._build_overview_parts(active)
+            board.update(top)
+            tail_widget = self.query_one("#live-board-tail", Static)
+            if bottom is not None:
+                tail_widget.update(bottom)
+                tail_widget.display = True
+            else:
+                tail_widget.update("")
+                tail_widget.display = False
+            return
+        if self.active_tab != "overview" or not self._is_recording_active(active):
+            self._clear_live_video_preview()
+        else:
+            with contextlib.suppress(Exception):
+                tail_widget = self.query_one("#live-board-tail", Static)
+                tail_widget.update("")
+                tail_widget.display = False
         builders = {
             "stories": self._build_stories_tab,
             "gates": self._build_gates_tab,
@@ -4945,6 +5278,7 @@ class MachinaTUI(App[None]):
 
         board = self.query_one("#live-board", Static)
         if self._new_run_page:
+            self._clear_live_video_preview()
             self._hide_tab_bar()
             self._action_context = ("", None)
             self.query_one("#action-bar", Horizontal).display = False
@@ -4958,6 +5292,7 @@ class MachinaTUI(App[None]):
             )
             return
         if self._pending_handoff is not None and self._pending_handoff_run_id is None:
+            self._clear_live_video_preview()
             self._hide_tab_bar()
             self._update_action_bar(None)
             self.query_one("#act-open-pr", Static).display = False
@@ -4969,12 +5304,14 @@ class MachinaTUI(App[None]):
             )
             return
         if self._ask_session_active:
+            self._clear_live_video_preview()
             self._sync_ask_tab_chrome()
             board.update(self._build_ask_conversation_tab())
             self._update_ask_action_bar()
             return
         active = self._active_run()
         if active is None:
+            self._clear_live_video_preview()
             self._hide_tab_bar()
             board.update("")
             self._update_action_bar(None)
@@ -6903,7 +7240,35 @@ class MachinaTUI(App[None]):
         blocks.append(Group(*exec_blocks))
         return Group(*blocks)
 
+    def _build_recording_status_blocks(self, demo_caption: str) -> list[RenderableType]:
+        rec_line = Text()
+        rec_line.append("  ● ", style="bold #fbbf24")
+        rec_line.append_text(
+            self._shimmer_text("Recording video…", self._shimmer_frame, dots=False, palette="amber")
+        )
+        blocks: list[RenderableType] = [rec_line]
+        clean_caption = demo_caption.strip()
+        if clean_caption and clean_caption != "Recording video…":
+            cap_line = Text(no_wrap=True, overflow="ellipsis")
+            cap_line.append("    ╰ ", style="#3f3f46")
+            cap_line.append(clean_caption, style="#d4d4d8")
+            blocks.append(cap_line)
+        if self._live_preview_error:
+            err_line = Text()
+            err_line.append("    ✗ ", style="bold #f38ba8")
+            err_line.append(self._live_preview_error, style="#f38ba8")
+            blocks.append(err_line)
+        return blocks
+
     def _build_overview_tab(self, active: RunRecord) -> RenderableType:
+        top, bottom = self._build_overview_parts(active)
+        if bottom is None:
+            return top
+        return Group(top, bottom)
+
+    def _build_overview_parts(
+        self, active: RunRecord
+    ) -> tuple[RenderableType, RenderableType | None]:
         pct, stages = self._pipeline_stages(active)
         run_heading = active.title or active.id
         stage_secs = self._stage_seconds(active)
@@ -7204,7 +7569,7 @@ class MachinaTUI(App[None]):
 
         event_types = {str(getattr(ev, "event_type", "")) for ev in self.active_events}
         recording_active = bool(
-            activity_indicator is not None and "Recording" in activity_indicator[0]
+            activity_indicator is not None and activity_indicator[1] == "#fbbf24"
         )
         creating_pr_active = bool(
             activity_indicator is not None and "Creating PR" in activity_indicator[0]
@@ -7243,12 +7608,9 @@ class MachinaTUI(App[None]):
             )
         )
         pr_activity_lines: list[Text] = []
-        if show_video_activity:
+        if show_video_activity and not recording_active:
             video_line = Text()
-            if recording_active:
-                video_line.append("  ● ", style="bold #fbbf24")
-                video_line.append("Recording video…", style="bold #fbbf24")
-            elif demo_recorded:
+            if demo_recorded:
                 video_line.append("  ✓ ", style="#a6e3a1")
                 video_line.append("Recorded PR video".ljust(col_w), style="#d4d4d8")
             elif active.status == RunStatus.COMPLETED:
@@ -7284,6 +7646,19 @@ class MachinaTUI(App[None]):
         orchestrator_view = self._build_orchestrator_grid(active, avail_w)
         rail_tbl: RenderableType = (
             orchestrator_view if orchestrator_view is not None else Group(*pipeline_lines)
+        )
+        workers_map = metrics.get("planning_workers")
+        pr_vid_worker = (
+            str(workers_map.get("pr-video") or "").strip()
+            if isinstance(workers_map, dict)
+            else ""
+        )
+        pr_vid_active = bool(pr_vid_worker and not pr_vid_worker.startswith("✓"))
+        demo_caption = str(
+            (pr_vid_worker if pr_vid_active else "") or metrics.get("demo_status") or ""
+        ).strip()
+        recording_blocks = (
+            self._build_recording_status_blocks(demo_caption) if recording_active else []
         )
 
         if is_fast and not self.active_tasks:
@@ -7399,13 +7774,9 @@ class MachinaTUI(App[None]):
             tail_fast: list[RenderableType] = []
             if convo_blocks:
                 tail_fast.extend([Rule(style="#3f3f46"), *convo_blocks])
-            return Group(
-                header_txt,
-                Text(""),
-                rail_tbl,
-                *fast_task_blocks,
-                *tail_fast,
-            )
+            top_fast = Group(header_txt, Text(""), rail_tbl, *recording_blocks)
+            bottom_fast = Group(*fast_task_blocks, *tail_fast)
+            return top_fast, bottom_fast
 
         gate_ms_by_task: dict[str, int] = {}
         for g in self.active_gates:
@@ -7601,14 +7972,9 @@ class MachinaTUI(App[None]):
         tail: list[RenderableType] = []
         if convo_blocks:
             tail.extend([Rule(style="#3f3f46"), *convo_blocks])
-        return Group(
-            header_txt,
-            Text(""),
-            rail_tbl,
-            Rule(style="#8b5cf6"),
-            *task_blocks,
-            *tail,
-        )
+        top = Group(header_txt, Text(""), rail_tbl, *recording_blocks)
+        bottom = Group(Rule(style="#8b5cf6"), *task_blocks, *tail)
+        return top, bottom
 
     @staticmethod
     def _format_worker_label(raw_label: str) -> str:

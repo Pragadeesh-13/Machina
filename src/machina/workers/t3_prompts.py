@@ -55,8 +55,7 @@ def build_title_prompt(
         f"You are Machina's Title subagent for run `{run_id}`.\n\n"
         f"User request:\n{intent}\n\n"
         "Your ONLY job is to rephrase this request into a crisp 3-6 word title (max 45 chars) "
-        f'and immediately call `machina_set_title(run_id="{run_id}", title="<short title>")` '
-        f'(or run `machina set-title "{run_id}" "<short title>"` if MCP is unavailable).\n'
+        f'and immediately call `machina_set_title(run_id="{run_id}", title="<short title>")`.\n'
         "Do NOT inspect files, do NOT plan, and do NOT write code. Call it once and stop."
     )
 

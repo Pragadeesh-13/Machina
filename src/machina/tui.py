@@ -9269,35 +9269,21 @@ class MachinaTUI(App[None]):
 
                     await self._with_store(_reopen)
                     if is_fast:
-                        cli_status = (
-                            f'"{sys.executable}" -m machina.cli fast-status {reuse_run_id} '
-                            '"<short live status>"'
-                        )
-                        cli_done = (
-                            f'"{sys.executable}" -m machina.cli complete-fast {reuse_run_id} '
-                            '--summary "<concise result>"'
-                        )
                         prompt_text = (
                             f"{prompt_text}\n\n"
-                            f"Optional live status updates: call `machina_fast_status("
-                            f'run_id="{reuse_run_id}", message="...")` or run `{cli_status}`.\n'
+                            f"Stream live status updates via `machina_fast_status("
+                            f'run_id="{reuse_run_id}", message="...")`.\n'
                             f"When finished, report your result back to Machina by calling "
                             f'`machina_complete_fast_run(run_id="{reuse_run_id}", '
-                            f'summary="<concise result>", files_changed=[...], pr_url="<url>")` '
-                            f"via the `machina` MCP server (or run `{cli_done}` with optional "
-                            f"`--file <path>` and `--pr-url <url>` flags)."
+                            f'summary="<concise result>", files_changed=[...], pr_url="<url>")`.'
                         )
                     else:
-                        cli_out = (
-                            f'"{sys.executable}" -m machina.cli log-output {reuse_run_id} '
-                            '--summary "<concise result>"'
-                        )
                         prompt_text = (
                             f"{prompt_text}\n"
                             f"Reuse this existing run_id when calling machina_submit_plan: "
                             f'run_id="{reuse_run_id}"\n'
                             f"Also report your final model summary via `machina_log_output("
-                            f'run_id="{reuse_run_id}", summary="...")` or `{cli_out}`.'
+                            f'run_id="{reuse_run_id}", summary="...")`.'
                         )
                     self.active_run_id = reuse_run_id
                     self.active_tab = "overview"
@@ -9364,16 +9350,12 @@ class MachinaTUI(App[None]):
                             f'files_changed=[...], pr_url="<url>")` via the `machina` MCP server.'
                         )
                     else:
-                        cli_out = (
-                            f'"{sys.executable}" -m machina.cli log-output {rid} '
-                            '--summary "<concise result>"'
-                        )
                         prompt_text = (
                             f"{prompt_text}\n"
                             f"Reuse this pre-created run_id when calling machina_submit_plan: "
                             f'run_id="{rid}"\n'
                             f"Also report your final model summary via `machina_log_output("
-                            f'run_id="{rid}", summary="...")` or `{cli_out}`.'
+                            f'run_id="{rid}", summary="...")`.'
                         )
                     self.active_run_id = rid
                     self.active_tab = "overview"
@@ -9501,10 +9483,7 @@ class MachinaTUI(App[None]):
             '`worker="tester T1", message="✓ Tests passed"`).\n'
             "2. Once implementation finishes, wait for tests to be ready (if still running), run "
             "them, and fix any failures before proceeding.\n"
-            f"3. After tests pass, {demo_step} Report the PR URL back concisely.\n"
-            "Note: if Machina MCP tools are not registered in this session, use the CLI "
-            'equivalents `machina set-title <run_id> "<title>"` and '
-            '`machina fast-status <run_id> --worker "<label>" "<message>"`.'
+            f"3. After tests pass, {demo_step} Report the PR URL back concisely."
         )
 
     def _guard_docker_ready_for_run(self) -> bool:

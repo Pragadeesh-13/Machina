@@ -547,8 +547,7 @@ def _build_pr_video_thread_prompt(
         f"{stage_intro}\n\n"
         "Stream frequent, concise live progress updates to the Machina TUI throughout the entire "
         "recording and review (never go silent while setting up, recording, or inspecting) via "
-        f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")` '
-        f'(or `machina fast-status "{run.id}" --worker "pr-video" "..."` if MCP is unavailable):\n'
+        f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")`:\n'
         '- `"Launching feature for visual verification…"`\n'
         '- `"Setting up Playwright & waiting for live UI…"`\n'
         '- `"Recording: <short feature/story name>…"` (emit an update as you record each item)\n'

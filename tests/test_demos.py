@@ -98,7 +98,11 @@ def test_playwright_recorder_resolves_for_web_repos_without_vhs(
     cfg = DemoConfig(enabled=True, mode="auto", upload_strategy="none")
 
     monkeypatch.setattr(demos, "_has_playwright", lambda: True)
-    assert demos.resolve_recorder(worktree, cfg, tmp_path) == "playwright"
+    # Default use_docker=True refuses silent host Playwright fallback.
+    assert demos.resolve_recorder(worktree, cfg, tmp_path) is None
+    # Explicit use_docker=False permits host Playwright when requested.
+    cfg_host = DemoConfig(enabled=True, mode="auto", use_docker=False, upload_strategy="none")
+    assert demos.resolve_recorder(worktree, cfg_host, tmp_path) == "playwright"
     assert not hasattr(demos, "_find_vhs")
     assert not hasattr(demos, "_record_via_vhs")
 

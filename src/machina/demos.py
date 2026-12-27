@@ -111,7 +111,7 @@ def resolve_recorder(
         return "command"
     if has_exec_thread_target:
         return "exec_thread"
-    if (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
+    if not demo_cfg.use_docker and (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
         return "playwright"
     return None
 

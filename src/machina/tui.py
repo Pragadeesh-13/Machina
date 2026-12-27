@@ -9355,23 +9355,13 @@ class MachinaTUI(App[None]):
 
                     await self._with_store(_create_stub)
                     if is_fast:
-                        cli_status = (
-                            f'"{sys.executable}" -m machina.cli fast-status {rid} '
-                            '"<short live status>"'
-                        )
-                        cli_fallback = (
-                            f'"{sys.executable}" -m machina.cli complete-fast {rid} '
-                            '--summary "<concise result>"'
-                        )
                         prompt_text = (
                             f"{prompt_text}\n\n"
-                            f"Optional live status updates: call `machina_fast_status("
-                            f'run_id="{rid}", message="...")` or run `{cli_status}`.\n'
+                            f"Stream live status updates via `machina_fast_status("
+                            f'run_id="{rid}", message="...")`.\n'
                             f"When finished, report your result back to Machina by calling "
                             f'`machina_complete_fast_run(run_id="{rid}", summary="<concise result>", '
-                            f'files_changed=[...], pr_url="<url>")` via the `machina` MCP server '
-                            f"(or if the `machina` MCP server is unavailable, run `{cli_fallback}` "
-                            f"with optional `--file <path>` and `--pr-url <url>` flags)."
+                            f'files_changed=[...], pr_url="<url>")` via the `machina` MCP server.'
                         )
                     else:
                         cli_out = (
@@ -9496,7 +9486,7 @@ class MachinaTUI(App[None]):
             "Skip Machina planning, DoR, and human approval — go straight into **Exec + Tester "
             "in parallel**.\n"
             "1. Under THIS thread, orchestrate two parallel lanes using child subagents "
-            "(fall back to sequential if unavailable), and stream EVERY subagent's live status "
+            "and stream EVERY subagent's live status "
             'via `machina_fast_status(run_id="<this run_id>", message="...", worker="<label>")` '
             '(e.g. worker="holdouts T1", worker="holdouts T2", worker="task T1", worker="task T2") '
             "— do NOT report status updates for the silent Title subagent:\n"
@@ -9518,9 +9508,18 @@ class MachinaTUI(App[None]):
         )
 
     def _guard_docker_ready_for_run(self) -> bool:
-        """Block starting a run when Docker is offline or a mandatory image is still building."""
+        """Block starting any run until Setup Gate, Docker, PostgreSQL, and images are 100% ready."""
         if self._injected_store is not None:
             return True
+        if self._setup_gate_active:
+            self._show(
+                Text(
+                    "⏳ Please wait — First-Time Setup is still completing. "
+                    "Start your run once all setup checks turn green.",
+                    style="bold #fbbf24",
+                )
+            )
+            return False
         from machina.sandbox.demo_sandbox import format_build_progress_bar
 
         for name, prog in self._setup_build_progress.items():
@@ -9537,6 +9536,15 @@ class MachinaTUI(App[None]):
             self._show(
                 Text(
                     "✗ Docker is offline — start Docker Desktop and wait for it to come online "
+                    "before starting a run (no fallbacks).",
+                    style="bold #f38ba8",
+                )
+            )
+            return False
+        if not self.pg_online:
+            self._show(
+                Text(
+                    "✗ PostgreSQL is offline — wait for PostgreSQL to come online "
                     "before starting a run (no fallbacks).",
                     style="bold #f38ba8",
                 )

@@ -104,20 +104,13 @@ def dispatch_t3_prompt(
     def _run_with_optional_thought_level(
         base_cmd: list[str], *, tail: list[str] | None = None, **kwargs: object
     ) -> subprocess.CompletedProcess[str]:
-        def _build(with_option: bool) -> list[str]:
-            cmd = list(base_cmd)
-            if with_option and thought_level:
-                cmd.extend(["--option", f"{option_id}={thought_level}"])
-            cmd.append("--json")
-            if tail:
-                cmd.extend(tail)
-            return cmd
-
-        proc = runner(_build(True), **kwargs)
-        if proc.returncode != 0 and thought_level and _t3_rejected_option(proc):
-            # Model catalogs vary: fall back without the thinking option if T3 rejects it.
-            proc = runner(_build(False), **kwargs)
-        return proc
+        cmd = list(base_cmd)
+        if thought_level:
+            cmd.extend(["--option", f"{option_id}={thought_level}"])
+        cmd.append("--json")
+        if tail:
+            cmd.extend(tail)
+        return runner(cmd, **kwargs)
 
     if existing:
         # Reused threads keep their original provider/model unless reconfigured first,

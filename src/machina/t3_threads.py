@@ -452,6 +452,7 @@ def _tokenize_label(value: str) -> set[str]:
 
 
 _THINKING_KEYWORDS: tuple[str, ...] = ("thinking", "reasoning", "thought")
+_IGNORED_ACTIVITY_KINDS: frozenset[str] = frozenset({"checkpoint", "workspace_preparation"})
 _USER_KINDS: frozenset[str] = frozenset({"user", "user_message", "prompt"})
 _ASSISTANT_KINDS: frozenset[str] = frozenset(
     {"assistant", "assistant_message", "message", "reply"}
@@ -484,7 +485,7 @@ _TEXT_FIELD_KEYS: tuple[str, ...] = (
 _DICT_TEXT_KEYS: tuple[str, ...] = ("message", "text", "reasoning", "output", "content")
 _TITLE_FIELD_KEYS: tuple[str, ...] = ("title", "label", "summary")
 _TOOL_NAME_KEYS: tuple[str, ...] = ("toolName", "tool_name", "tool")
-_TIMESTAMP_KEYS: tuple[str, ...] = ("timestamp", "createdAt", "created_at")
+_TIMESTAMP_KEYS: tuple[str, ...] = ("timestamp", "updatedAt", "updated_at", "createdAt", "created_at")
 _TOOL_TITLE_KEYS: dict[str, tuple[str, ...]] = {
     "read": ("Path", "path", "file_path", "filePath", "uri"),
     "search": ("query", "Query", "pattern", "Pattern", "regex", "glob"),
@@ -625,7 +626,11 @@ def _extract_item_meta(raw_item: dict[str, Any]) -> tuple[str, str, str, str, st
     tool_name = _first_nonempty_str(raw_item, _TOOL_NAME_KEYS)
     status = _first_nonempty_str(raw_item, ("status",)).lower()
     timestamp = _first_nonempty_str(raw_item, _TIMESTAMP_KEYS)
-    truncated = bool(raw_item.get("truncated") or raw_item.get("nextTextOffset"))
+    truncated = bool(
+        raw_item.get("truncated")
+        or raw_item.get("textTruncated")
+        or raw_item.get("nextTextOffset")
+    )
     return raw_kind, raw_role, tool_name, status, timestamp, truncated
 
 
@@ -642,6 +647,10 @@ def normalize_t3_activity_item(
     position = parsed_pos if parsed_pos is not None else fallback_position
     item_id = _resolve_item_id(raw_item, position)
     raw_kind, raw_role, tool_name, status, timestamp, truncated = _extract_item_meta(raw_item)
+    if raw_kind in _IGNORED_ACTIVITY_KINDS:
+        return None
+    if raw_kind == "command_execution" and "workspace-preparation" in item_id.lower():
+        return None
     kind, matched_explicit = _classify_activity_kind(raw_kind, raw_role, tool_name, status)
     text = _extract_item_text(raw_item)
     title = (
@@ -1082,7 +1091,7 @@ def read_t3_thread_activity(
     *,
     after_position: int = -1,
     limit: int = 100,
-    max_chars_per_item: int = 4000,
+    max_chars_per_item: int = 20000,
     timeout: float = 10.0,
     which_fn: Callable[[str], str | None] = shutil.which,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,

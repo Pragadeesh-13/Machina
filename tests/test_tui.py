@@ -5207,9 +5207,10 @@ async def test_ask_conversation_tab_renders_all_kinds_truncation_and_degraded_po
         assert app.query_one("#act-stop-run").display is True
 
         # Second poll merges remaining kinds + updates cm1 without duplication + shows degraded error
+        # While active, cursor stays at settled (-1) so in-place streaming updates are never dropped.
         await app._poll_ask_activity()
         await pilot.pause()
-        assert poll_calls == [("ask-live-1", -1), ("ask-live-1", 4)]
+        assert poll_calls == [("ask-live-1", -1), ("ask-live-1", -1)]
         assert app._ask_activity_cursor == 8
         assert len([it for it in app._ask_activity_items if it.item_id == "cm1"]) == 1
 
@@ -5235,12 +5236,36 @@ async def test_ask_conversation_tab_renders_all_kinds_truncation_and_degraded_po
         assert "Working" in board_str
         assert "Live poll degraded: timeout on poll" in board_str
 
-        # Third poll marks completed and hides Stop button
+        # Third poll marks completed, advances settled cursor, hides Stop, and auto-collapses work steps
         await app._poll_ask_activity()
         await pilot.pause()
         assert app._ask_thread_status == "completed"
         assert app._ask_active_run_id is None
+        assert app._ask_settled_cursor == 8
         assert app.query_one("#act-stop-run").display is False
+
+        # After completion, thinking/tool steps auto-collapse under "▸ Worked (6 steps)" while assistant stays visible
+        done_console = Console(width=120, record=True)
+        done_console.print(app._build_ask_conversation_tab())
+        done_str = done_console.export_text()
+        assert "▸ Worked (6 steps)" in done_str
+        assert "Checking modules" not in done_str
+        assert "Ask Assistant" in done_str
+        assert "Here is how it works." in done_str
+        assert "minor read error" in done_str
+
+        # Clicking / toggling expands the collapsed work steps and toggling again re-collapses
+        app.action_toggle_ask_work(0)
+        exp_console = Console(width=120, record=True)
+        exp_console.print(app._build_ask_conversation_tab())
+        exp_str = exp_console.export_text()
+        assert "▾ Worked (6 steps)" in exp_str
+        assert "Checking modules" in exp_str
+        app.action_toggle_ask_work(0)
+        recol_console = Console(width=120, record=True)
+        recol_console.print(app._build_ask_conversation_tab())
+        assert "▸ Worked (6 steps)" in recol_console.export_text()
+        assert "Checking modules" not in recol_console.export_text()
 
 
 @pytest.mark.asyncio
@@ -5495,4 +5520,118 @@ async def test_ask_poll_guards_and_sidebar_new_run_exit(
         assert conv_tab.display is False
         assert conv_tab.has_class("-active") is False
         app._pending_handoff = None
+
+
+@pytest.mark.asyncio
+async def test_ask_conversation_strips_system_prompt_dedupes_user_and_streams_full_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ASK MODE wrapper is stripped, user message never duplicates, and in-place streaming updates complete."""
+    from rich.console import Console
+
+    import machina.tui as tui_mod
+    from machina.t3_threads import T3ActivityItem, T3ActivityPage
+    from machina.workers.t3_prompts import build_ask_prompt
+
+    monkeypatch.setattr(
+        tui_mod,
+        "dispatch_t3_prompt",
+        lambda **_kw: type("R", (), {"thread_id": "ask-clean-1", "reused": False, "fell_back": False})(),
+    )
+
+    wrapped = build_ask_prompt(repo_path=str(tmp_path), question="hi")
+    pages = [
+        # Poll 1: active turn with wrapped user prompt + partial streamed assistant message at pos 2
+        T3ActivityPage(
+            thread_id="ask-clean-1",
+            items=(
+                T3ActivityItem(
+                    item_id="u0",
+                    position=0,
+                    kind="user",
+                    text=wrapped,
+                    timestamp="2026-12-27T15:57:05.000Z",
+                ),
+                T3ActivityItem(
+                    item_id="th1",
+                    position=1,
+                    kind="thinking",
+                    text="Checking repo state",
+                    timestamp="2026-12-27T15:57:08.000Z",
+                ),
+                T3ActivityItem(
+                    item_id="as2",
+                    position=2,
+                    kind="assistant",
+                    text="First line only:",
+                    timestamp="2026-12-27T15:57:10.000Z",
+                ),
+            ),
+            next_position=2,
+            thread_status="running",
+            active_run_id="r-1",
+        ),
+        # Poll 2: completed turn with full assistant message updated IN-PLACE at position 2
+        T3ActivityPage(
+            thread_id="ask-clean-1",
+            items=(
+                T3ActivityItem(
+                    item_id="u0",
+                    position=0,
+                    kind="user",
+                    text=wrapped,
+                    timestamp="2026-12-27T15:57:05.000Z",
+                ),
+                T3ActivityItem(
+                    item_id="th1",
+                    position=1,
+                    kind="thinking",
+                    text="Checking repo state",
+                    timestamp="2026-12-27T15:57:08.000Z",
+                ),
+                T3ActivityItem(
+                    item_id="as2",
+                    position=2,
+                    kind="assistant",
+                    text="First line only:\n\n### 1. Dogfood Ask Mode\nFull detailed answer here.",
+                    timestamp="2026-12-27T15:57:28.000Z",
+                ),
+            ),
+            next_position=2,
+            thread_status="completed",
+            active_run_id=None,
+        ),
+    ]
+
+    async def fake_reader(tid: str, *, after_position: int = -1) -> T3ActivityPage:
+        return pages.pop(0) if pages else T3ActivityPage(thread_id=tid, next_position=after_position, thread_status="completed")
+
+    app = MachinaTUI(
+        repo_path=tmp_path,
+        store=InMemoryStore(),  # type: ignore[arg-type]
+        ask_activity_reader=fake_reader,
+    )
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        await app._start_ask_thread("hi")
+        await pilot.pause()
+        # Only ONE user bubble, never duplicated, and no ASK MODE wrapper text
+        user_items = [it for it in app._ask_activity_items if it.kind == "user"]
+        assert len(user_items) == 1
+        assert user_items[0].text == "hi"
+
+        # Final poll receives full updated assistant text and auto-collapses work with duration
+        await app._poll_ask_activity()
+        await pilot.pause()
+        console = Console(width=120, record=True)
+        console.print(app._build_ask_conversation_tab())
+        rendered = console.export_text()
+        assert "STRICT READ-ONLY RULES" not in rendered
+        assert "You are in **ASK MODE**" not in rendered
+        assert rendered.count("You ◂") == 1
+        assert "▸ Worked for 23s (1 step)" in rendered
+        assert "Checking repo state" not in rendered
+        assert "Dogfood Ask Mode" in rendered
+        assert "Full detailed answer here." in rendered
+
 

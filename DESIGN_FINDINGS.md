@@ -90,6 +90,14 @@ Living log of key architectural, reliability, performance, and UX design finding
   - `_build_pr_video_thread_prompt` is mode-aware (`run.mode_policy.plan_doc_files`) and stage-aware (`before` baseline vs `after` verification), mandating Playwright `assert` checks on before->after UI + persisted state, external OS temp dirs for scripts/PNGs/WebMs, opening and inspecting every extracted PNG frame, and a clean `git status --short` before exit.
   - `_record_via_exec_thread` tracks `previous_run_id` to prevent stale-terminal races, runs deterministic `_validate_demo_video` (container header, `ffprobe` resolution >= `640x360`, duration >= `1.5s`, non-blank + real inter-frame motion) and `_check_worktree_hygiene` (uncommitted edits + untracked temp files, ignoring `is_transient_cache_path`), and triggers 1 automatic targeted retry when any gate fails.
 
+## 15. T3 In-Place Streaming Items, Ask Prompt Stripping & Auto-Collapsing Work Activity
+- **Finding:** T3 Code streams `assistant_message` and `reasoning` items **in-place** at the same `position`, emits internal `checkpoint` (`text="[]"`) items, and echoes the full `You are in **ASK MODE** ... User question:` prompt wrapper on `position=0`. Advancing `after_position` while a turn was still active caused Machina to skip finalized assistant replies forever (leaving only the first chunk + `· []`), and comparing raw wrapped text against optimistic user text caused duplicate user messages.
+- **Invariant:**
+  - `t3_threads.normalize_t3_activity_item` ignores `checkpoint` and `workspace-preparation` noise, reads `updatedAt` and `textTruncated`, and defaults `max_chars_per_item=20000`.
+  - `tui.py` only advances `_ask_settled_cursor` after a turn settles (terminal + no error), strips the `ASK MODE` wrapper before optimistic reconciliation & rendering, and auto-collapses completed turns' thinking/command/tool steps under a clickable `▸ Worked for <dur> (<N> steps)` toggle right above `✦ Ask Assistant`.
+  - `mcp_server.machina_submit_plan` always forces `max_retries=0` (unlimited) so Planner cannot inject retry caps or trigger human escalation pauses.
+
+
 
 
 

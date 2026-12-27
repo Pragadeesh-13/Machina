@@ -651,3 +651,39 @@ def test_read_t3_thread_activity_boundary_and_error_cases(
     assert bad_mcp.source == "mcp"
     assert bad_mcp.items == ()
     assert bad_mcp.error is not None
+
+
+def test_normalize_ignores_checkpoint_and_workspace_prep_and_reads_updated_at() -> None:
+    """T3 checkpoint ('[]') and workspace-preparation items are ignored; updatedAt & textTruncated parse cleanly."""
+    assert (
+        t3_threads.normalize_t3_activity_item(
+            {"itemId": "cp-1", "position": 3, "type": "checkpoint", "text": "[]"}
+        )
+        is None
+    )
+    assert (
+        t3_threads.normalize_t3_activity_item(
+            {
+                "itemId": "turn-item:provider:antigravity:native-item:workspace-preparation%3Arun",
+                "position": 1,
+                "type": "command_execution",
+                "title": "Workspace ready",
+            }
+        )
+        is None
+    )
+    msg = t3_threads.normalize_t3_activity_item(
+        {
+            "itemId": "a-1",
+            "position": 12,
+            "type": "assistant_message",
+            "text": "Full answer",
+            "textTruncated": True,
+            "updatedAt": "2026-12-27T15:58:09.804Z",
+        }
+    )
+    assert msg is not None
+    assert msg.kind == "assistant"
+    assert msg.truncated is True
+    assert msg.timestamp == "2026-12-27T15:58:09.804Z"
+

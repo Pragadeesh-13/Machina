@@ -28,6 +28,7 @@ from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.rule import Rule
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -1380,6 +1381,8 @@ class MachinaTUI(App[None]):
         self._ask_thread_title: str = ""
         self._ask_activity_items: list[T3ActivityItem] = []
         self._ask_activity_cursor: int = -1
+        self._ask_settled_cursor: int = -1
+        self._ask_expanded_work_turns: set[int] = set()
         self._ask_thread_status: str = "idle"
         self._ask_active_run_id: str | None = None
         self._ask_waiting_for_input: bool = False
@@ -4890,6 +4893,7 @@ class MachinaTUI(App[None]):
                 self._ask_waiting_for_input,
                 self._ask_poll_error,
                 self._shimmer_frame if self._is_ask_turn_active() else 0,
+                tuple(sorted(self._ask_expanded_work_turns)),
                 self._ask_items_snapshot(self._ask_activity_items),
             )
         active = self._active_run()
@@ -10538,6 +10542,8 @@ class MachinaTUI(App[None]):
     def _reset_ask_session(self, *, clear_thread_id: bool = False) -> None:
         self._ask_activity_items.clear()
         self._ask_activity_cursor = -1
+        self._ask_settled_cursor = -1
+        self._ask_expanded_work_turns.clear()
         self._ask_thread_title = ""
         self._ask_thread_status = "idle"
         self._ask_active_run_id = None
@@ -10613,19 +10619,45 @@ class MachinaTUI(App[None]):
         )
 
     @staticmethod
+    def _strip_ask_prompt_wrapper(text: str) -> str:
+        """Strip Machina's read-only ASK MODE instruction prefix so only the user's question shows."""
+        raw = text or ""
+        normalized = raw.replace("\r\n", "\n").strip()
+        if normalized.startswith("You are in **ASK MODE**"):
+            marker = "\nUser question:\n"
+            idx = normalized.find(marker)
+            if idx != -1:
+                return normalized[idx + len(marker) :].strip()
+        return raw.strip()
+
+    @classmethod
+    def _clean_ask_activity_items(
+        cls, items: tuple[T3ActivityItem, ...] | list[T3ActivityItem]
+    ) -> list[T3ActivityItem]:
+        cleaned: list[T3ActivityItem] = []
+        for it in items:
+            if it.kind == "user":
+                stripped = cls._strip_ask_prompt_wrapper(it.text or it.title)
+                cleaned.append(replace(it, text=stripped, title=""))
+            else:
+                cleaned.append(it)
+        return cleaned
+
+    @classmethod
     def _reconcile_optimistic_ask_items(
+        cls,
         existing: list[T3ActivityItem],
         incoming: tuple[T3ActivityItem, ...] | list[T3ActivityItem],
     ) -> list[T3ActivityItem]:
         """Drop optimistic `local-user-*` entries once echoed back by the server."""
         existing_ids = {it.item_id for it in existing}
         new_user_texts = [
-            it.text.strip()
+            cls._strip_ask_prompt_wrapper(it.text or it.title)
             for it in incoming
             if it.kind == "user"
             and it.item_id not in existing_ids
             and not it.item_id.startswith("local-user-")
-            and it.text.strip()
+            and cls._strip_ask_prompt_wrapper(it.text or it.title)
         ]
         if not new_user_texts:
             return existing
@@ -10636,9 +10668,9 @@ class MachinaTUI(App[None]):
                 it.kind == "user"
                 and it.item_id.startswith("local-user-")
                 and it.status in ("sending", "sent")
-                and it.text.strip() in remaining
+                and cls._strip_ask_prompt_wrapper(it.text or it.title) in remaining
             ):
-                remaining.remove(it.text.strip())
+                remaining.remove(cls._strip_ask_prompt_wrapper(it.text or it.title))
                 continue
             kept.append(it)
         return kept
@@ -10652,8 +10684,9 @@ class MachinaTUI(App[None]):
 
     def _apply_ask_activity_page(self, page: T3ActivityPage) -> None:
         if page.items:
-            base = self._reconcile_optimistic_ask_items(self._ask_activity_items, page.items)
-            self._ask_activity_items = merge_t3_activity_items(base, page.items)
+            cleaned_items = self._clean_ask_activity_items(page.items)
+            base = self._reconcile_optimistic_ask_items(self._ask_activity_items, cleaned_items)
+            self._ask_activity_items = merge_t3_activity_items(base, cleaned_items)
         self._ask_activity_cursor = max(self._ask_activity_cursor, int(page.next_position))
         self._ask_poll_error = page.error
         if page.thread_status and page.thread_status != "unknown":
@@ -10661,13 +10694,21 @@ class MachinaTUI(App[None]):
         if not page.error or page.thread_status != "unknown":
             self._ask_active_run_id = page.active_run_id
             self._ask_waiting_for_input = bool(page.waiting_for_input)
+        # Only advance the settled cursor once the current turn is terminal; while running,
+        # T3 updates reasoning/command/assistant items in-place at the same position.
+        if (
+            not self._is_ask_turn_active()
+            and not page.error
+            and (page.thread_status or "").strip().lower() not in ("", "unknown")
+        ):
+            self._ask_settled_cursor = max(self._ask_settled_cursor, self._ask_activity_cursor)
 
     async def _poll_ask_activity(self) -> None:
         tid = self._t3_ask_thread_id
         if not tid or self._ask_poll_inflight or not self._is_ask_poll_current(tid):
             return
         self._ask_poll_inflight = True
-        cursor = self._ask_activity_cursor
+        cursor = self._ask_settled_cursor
         before = self._ask_state_snapshot()
         try:
             reader = self._injected_ask_activity_reader
@@ -10764,7 +10805,12 @@ class MachinaTUI(App[None]):
             )
         ]
         if item.text and item.title and item.text.strip() != item.title.strip():
-            out.append(Padding(Text(item.text, style="dim #a1a1aa"), (0, 4, 0, 4)))
+            lines = item.text.splitlines()
+            if len(lines) > 12:
+                clipped = "\n".join(lines[:12]) + f"\n… (+{len(lines) - 12} more lines)"
+            else:
+                clipped = item.text
+            out.append(Padding(Text(clipped, style="dim #a1a1aa"), (0, 4, 0, 4)))
         return out
 
     def _render_ask_tool_blocks(
@@ -10833,17 +10879,124 @@ class MachinaTUI(App[None]):
             return handler()
         return [Padding(Text(item.text or item.title, style="#a1a1aa"), (0, 2, 0, 2))]
 
+    def action_toggle_ask_work(self, turn_idx: int) -> None:
+        """Expand or collapse intermediate thinking/tool activity for an Ask turn."""
+        if turn_idx in self._ask_expanded_work_turns:
+            self._ask_expanded_work_turns.discard(turn_idx)
+        else:
+            self._ask_expanded_work_turns.add(turn_idx)
+        self._render_live_board(force=True)
+
+    @staticmethod
+    def _parse_iso_timestamp(ts: str) -> datetime | None:
+        raw = (ts or "").strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(raw)
+        return None
+
+    @classmethod
+    def _format_ask_work_duration(
+        cls,
+        user_item: T3ActivityItem | None,
+        work_items: list[T3ActivityItem],
+        assistant_items: list[T3ActivityItem],
+    ) -> str:
+        start_ts = cls._parse_iso_timestamp(
+            (user_item.timestamp if user_item else "") or (work_items[0].timestamp if work_items else "")
+        )
+        end_candidates = [
+            *(it.timestamp for it in reversed(assistant_items) if it.timestamp),
+            *(it.timestamp for it in reversed(work_items) if it.timestamp),
+        ]
+        end_ts = cls._parse_iso_timestamp(end_candidates[0]) if end_candidates else None
+        if start_ts is None or end_ts is None:
+            return ""
+        secs = max(1, round((end_ts - start_ts).total_seconds()))
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem = divmod(secs, 60)
+        return f"{mins}m {rem}s" if rem else f"{mins}m"
+
+    @staticmethod
+    def _group_ask_turns(
+        items: list[T3ActivityItem],
+    ) -> list[tuple[T3ActivityItem | None, list[T3ActivityItem], list[T3ActivityItem], list[T3ActivityItem]]]:
+        """Group flat Ask activity items into `(user, work, errors, assistant)` turns."""
+        turns: list[
+            tuple[T3ActivityItem | None, list[T3ActivityItem], list[T3ActivityItem], list[T3ActivityItem]]
+        ] = []
+        cur_user: T3ActivityItem | None = None
+        cur_work: list[T3ActivityItem] = []
+        cur_errors: list[T3ActivityItem] = []
+        cur_assistant: list[T3ActivityItem] = []
+        for item in items:
+            if item.kind == "user":
+                if cur_user is not None or cur_work or cur_errors or cur_assistant:
+                    turns.append((cur_user, cur_work, cur_errors, cur_assistant))
+                cur_user = item
+                cur_work = []
+                cur_errors = []
+                cur_assistant = []
+            elif item.kind == "assistant":
+                cur_assistant.append(item)
+            elif item.kind == "error":
+                cur_errors.append(item)
+            else:
+                cur_work.append(item)
+        if cur_user is not None or cur_work or cur_errors or cur_assistant:
+            turns.append((cur_user, cur_work, cur_errors, cur_assistant))
+        return turns
+
+    def _render_ask_item_with_trunc(self, item: T3ActivityItem) -> list[RenderableType]:
+        out = self._render_ask_item_blocks(item)
+        if item.truncated:
+            out.append(
+                Padding(Text("… (truncated)", style="dim italic #71717a"), (0, 2, 0, 4))
+            )
+        return out
+
     def _build_ask_conversation_tab(self) -> RenderableType:
         blocks: list[RenderableType] = [self._build_ask_header(), Rule(style="#2e1065")]
         if not self._ask_activity_items:
             blocks.append(Text("Waiting for response…", style="dim #71717a"))
-        for item in self._ask_activity_items:
-            blocks.extend(self._render_ask_item_blocks(item))
-            if item.truncated:
-                blocks.append(
-                    Padding(Text("… (truncated)", style="dim italic #71717a"), (0, 2, 0, 4))
+        turns = self._group_ask_turns(self._ask_activity_items)
+        turn_active = self._is_ask_turn_active()
+        for idx, (user_item, work_items, error_items, assistant_items) in enumerate(turns):
+            is_last_turn = idx == len(turns) - 1
+            if user_item is not None:
+                blocks.extend(
+                    self._render_user_turn_blocks(
+                        self._strip_ask_prompt_wrapper(user_item.text or user_item.title)
+                    )
                 )
-        if self._is_ask_turn_active():
+            if work_items:
+                # Auto-collapse thinking/command/tool steps once the assistant responds & turn settles
+                # (like T3 Code's "Worked for 23s >"), while keeping active in-progress turns expanded.
+                can_collapse = bool(assistant_items) and (not is_last_turn or not turn_active)
+                is_expanded = (not can_collapse) or (idx in self._ask_expanded_work_turns)
+                if can_collapse:
+                    dur = self._format_ask_work_duration(user_item, work_items, assistant_items)
+                    step_n = len(work_items)
+                    step_lbl = f"{step_n} step" if step_n == 1 else f"{step_n} steps"
+                    arrow = "▾" if is_expanded else "▸"
+                    title = f"{arrow} Worked for {dur} ({step_lbl})" if dur else f"{arrow} Worked ({step_lbl})"
+                    toggle_style = Style(
+                        color="#a1a1aa",
+                        meta={"@click": f"app.toggle_ask_work({idx})"},
+                    )
+                    blocks.append(Padding(Text(title, style=toggle_style), (0, 2, 0, 2)))
+                if is_expanded:
+                    for w_item in work_items:
+                        blocks.extend(self._render_ask_item_with_trunc(w_item))
+            for e_item in error_items:
+                blocks.extend(self._render_ask_item_with_trunc(e_item))
+            for a_item in assistant_items:
+                blocks.extend(self._render_ask_item_with_trunc(a_item))
+        if turn_active:
             blocks.append(
                 Padding(
                     self._shimmer_text(

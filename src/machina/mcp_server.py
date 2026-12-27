@@ -108,6 +108,8 @@ async def machina_submit_plan(
                 or td["id"]
             ).strip()
             td["title"] = fallback_t or f"Task {idx}"
+        # Never cap retries on agent-submitted plans (0 = unlimited; Beyonder handles failures).
+        td["max_retries"] = 0
         normalized_tasks.append(td)
     parsed_tasks = [TaskSpec.model_validate(t) for t in normalized_tasks]
 

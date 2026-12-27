@@ -2059,6 +2059,117 @@ def test_build_ask_prompt_rejects_blank_inputs() -> None:
             build_ask_prompt(repo_path="D:\\Machina", question=bad_q)
 
 
+def test_build_tester_prompt_instructs_parallel_subagents_for_multi_task_runs() -> None:
+    from machina.workers.t3_prompts import build_tester_prompt
+
+    multi = build_tester_prompt(
+        run_id="run-m1",
+        repo_path="D:\\Machina",
+        holdouts_dir="D:\\Machina\\.machina\\runs\\run-m1\\holdouts",
+        tasks=[
+            {"id": "T1", "title": "Task 1", "allowed_files": ["a.py"], "depends_on": []},
+            {"id": "T2", "title": "Task 2", "allowed_files": ["b.py"], "depends_on": []},
+        ],
+    )
+    assert "PARALLEL SUBAGENTS" in multi
+    assert "Holdouts T1" in multi
+
+    single = build_tester_prompt(
+        run_id="run-s1",
+        repo_path="D:\\Machina",
+        holdouts_dir="D:\\Machina\\.machina\\runs\\run-s1\\holdouts",
+        tasks=[{"id": "T1", "title": "Task 1", "allowed_files": ["a.py"], "depends_on": []}],
+    )
+    assert "PARALLEL SUBAGENTS" not in single
+
+
+@pytest.mark.asyncio
+async def test_sprint_reuses_saved_plan_tester_exec_and_beyonder_thread_slots(
+    tmp_path: Path,
+) -> None:
+    """Configured t3_*_thread_id slots are reused across Plan, Tester, sequential Exec, and Beyonder."""
+    from machina.config import DefaultsConfig, GateCommands, MachinaConfig, save_config
+
+    _init_repo(tmp_path)
+    save_config(
+        tmp_path,
+        MachinaConfig(
+            gates=GateCommands(test="pytest", holdout="pytest /holdouts"),
+            defaults=DefaultsConfig(
+                t3_plan_thread_id="saved-plan-1",
+                t3_tester_thread_id="saved-tester-1",
+                t3_exec_thread_id="saved-exec-1",
+                t3_review_thread_id="saved-beyonder-1",
+            ),
+        ),
+    )
+    store = InMemoryStore()
+    checkpointer = MemorySaver()
+    run_id = "run-slot-reuse"
+
+    class _FailOnceDocker(DockerRunner):
+        def __init__(self) -> None:
+            super().__init__(DockerConfig())
+            self.t1_test_calls = 0
+
+        def run_command(self, *, name: str, command: str, worktree_path: Path, **kwargs: Any) -> CheckResult:  # type: ignore[override]
+            if name == "test" and "T1" in str(worktree_path):
+                self.t1_test_calls += 1
+                if self.t1_test_calls == 1:
+                    return CheckResult(
+                        name=name,
+                        command=command,
+                        exit_code=1,
+                        passed=False,
+                        stdout="FAILED test_app.py::test_mul",
+                        duration_ms=5,
+                    )
+            return CheckResult(name=name, command=command, exit_code=0, passed=True, duration_ms=5)
+
+    engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=_FailOnceDocker())  # type: ignore[arg-type]
+
+    class _SlotRuntime(ScriptedT3Runtime):
+        async def wait(self, thread_id: str, **kwargs: Any) -> T3ThreadSnapshot:
+            snap = await super().wait(thread_id, **kwargs)
+            if thread_id == "saved-beyonder-1":
+                return T3ThreadSnapshot(
+                    thread_id=thread_id,
+                    status="completed",
+                    raw={
+                        "messages": [
+                            {"role": "assistant", "text": '{"verdict": "code", "hint": "Fix multiply"}'}
+                        ]
+                    },
+                )
+            return snap
+
+    rt = _SlotRuntime(engine, repo_path=tmp_path, run_id=run_id)
+    summary = await run_t3_sprint(
+        engine,
+        run_id,
+        runtime=rt,
+        repo_path=tmp_path,
+        profile="feature",
+        intent="Add multiply and square helpers",
+        auto_approve=True,
+        timeout_seconds=15,
+        poll_interval=0.01,
+        max_parallel=1,
+    )
+    assert summary["status"] == "completed", summary
+
+    plan_d = [d for d in rt.dispatches if "[plan" in d["title"]]
+    tester_d = [d for d in rt.dispatches if "[tester" in d["title"]]
+    exec_d = [d for d in rt.dispatches if "[exec" in d["title"]]
+    beyonder_d = [d for d in rt.dispatches if "[beyonder" in d["title"]]
+
+    assert plan_d and all(d["existing_thread_id"] == "saved-plan-1" for d in plan_d)
+    assert tester_d and all(d["existing_thread_id"] == "saved-tester-1" for d in tester_d)
+    assert exec_d and all(d["existing_thread_id"] == "saved-exec-1" for d in exec_d)
+    assert beyonder_d and all(d["existing_thread_id"] == "saved-beyonder-1" for d in beyonder_d)
+
+
+
 
 
 

@@ -97,6 +97,15 @@ Living log of key architectural, reliability, performance, and UX design finding
   - `tui.py` only advances `_ask_settled_cursor` after a turn settles (terminal + no error), strips the `ASK MODE` wrapper before optimistic reconciliation & rendering, and auto-collapses completed turns' thinking/command/tool steps under a clickable `▸ Worked for <dur> (<N> steps)` toggle right above `✦ Ask Assistant`.
   - `mcp_server.machina_submit_plan` always forces `max_retries=0` (unlimited) so Planner cannot inject retry caps or trigger human escalation pauses.
 
+## 16. Reuse Saved T3 Thread Slots Across Plan, Tester, Exec, and Beyonder
+- **Finding:** `sprint_graph.py` hardcoded `code_review_thread_id = ""`, `thread_id = ""`, and omitted `existing_thread_id` in `spawn_tester_node`, causing every task, failure triage, and holdout run to spawn fresh top-level T3 threads while ignoring configured `t3_*_thread_id` slots and losing prompt cache hits.
+- **Invariant:**
+  - `build_sprint_graph` resolves saved `t3_plan_thread_id`, `t3_tester_thread_id`, `t3_exec_thread_id`, and `t3_review_thread_id` via `_resolve_saved_slot`.
+  - **Beyonder** shares one run-scoped `shared_review_tids[run_id]` (seeded from `t3_review_thread_id`) protected by `beyonder_lock` across Fast Mode split, per-task failure triage, merge-conflict recovery, and post-merge anti-slop passes (zero extra Beyonder threads, warm prompt cache).
+  - **Tester** reuses `t3_tester_thread_id` (tracking `previous_run_id` across turns) and `build_tester_prompt` instructs parallel per-task holdout subagents inside that thread when `len(tasks) >= 2`.
+  - **Exec** leases `t3_exec_thread_id` via `exec_slot_lock` to the first active task (released in `finally:` so sequential tasks reuse it) and only spawns overflow threads for simultaneous sibling tasks.
+
+
 
 
 

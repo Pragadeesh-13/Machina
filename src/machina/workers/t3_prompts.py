@@ -246,6 +246,15 @@ def build_tester_prompt(
             f"depends_on={task.get('depends_on') or []})"
         )
     tasks_text = "\n".join(task_lines) or "- (all tasks in machina_status)"
+    parallel_subagent_hint = (
+        "\n**PARALLEL SUBAGENTS:** Because this run has multiple tasks, spawn one child "
+        "subagent per task in parallel (e.g. `Holdouts T1`, `Holdouts T2`, ...) inside this "
+        "Tester thread so each subagent writes its task's `test_<task_id_lower>_*.py` holdout "
+        "file concurrently. Share one small `conftest.py` if needed, wait for all subagents to "
+        "finish, and verify every task has its holdout file ready.\n\n"
+        if len(tasks) >= 2
+        else ""
+    )
     story_lines = [str(s) for s in (stories or []) if str(s).strip()]
     stories_block = (
         "User stories:\n" + "\n".join(f"- {s}" for s in story_lines) + "\n\n"
@@ -260,7 +269,8 @@ def build_tester_prompt(
         "A separate Exec worker is implementing the tasks in parallel worktrees. You must NOT "
         "edit application code, worktrees, or commits. Your only job is to write hidden, "
         "behavioral holdout tests that verify the acceptance criteria.\n\n"
-        f"Tasks in this run:\n{tasks_text}\n\n"
+        f"Tasks in this run:\n{tasks_text}\n"
+        f"{parallel_subagent_hint}\n"
         f"{stories_block}"
         f"Acceptance criteria:\n{ac_text}\n\n"
         f"Interface contract:\n{contract_block}\n\n"

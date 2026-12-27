@@ -238,6 +238,56 @@ def build_sprint_graph(
     engine = MachinaEngine(store, checkpointer=checkpointer, docker_runner=docker_runner)
     merge_gate_lock = asyncio.Lock()
     metrics_lock = asyncio.Lock()
+    beyonder_lock = asyncio.Lock()
+    exec_slot_lock = asyncio.Lock()
+    shared_review_tids: dict[str, str] = {}
+    shared_exec_tids: dict[str, str] = {}
+    exec_slot_in_use: set[str] = set()
+    tester_prev_run_ids: dict[str, str] = {}
+
+    async def _resolve_saved_slot(repo_path: Path, run_id: str, slot: str) -> str:
+        """Return the saved T3 thread ID for `slot` (`plan`, `tester`, `exec`, `review`)."""
+        metric_key = {
+            "plan": "plan_thread_id",
+            "tester": "tester_thread_id",
+            "exec": "exec_thread_id",
+            "review": "review_thread_id",
+        }.get(slot, "")
+        cfg_attr = {
+            "plan": "t3_plan_thread_id",
+            "tester": "t3_tester_thread_id",
+            "exec": "t3_exec_thread_id",
+            "review": "t3_review_thread_id",
+        }.get(slot, "")
+        if metric_key:
+            latest = await store.get_run(run_id)
+            if latest is not None:
+                val = str((latest.baseline_metrics or {}).get(metric_key) or "").strip()
+                if val:
+                    return val
+        if cfg_attr:
+            with contextlib.suppress(Exception):
+                cfg_defaults = load_config(repo_path).defaults
+                val = str(getattr(cfg_defaults, cfg_attr, None) or "").strip()
+                if val:
+                    return val
+        return ""
+
+    async def _get_beyonder_tid(repo_path: Path, run_id: str) -> str:
+        tid = shared_review_tids.get(run_id, "").strip()
+        if tid:
+            return tid
+        tid = await _resolve_saved_slot(repo_path, run_id, "review")
+        if tid:
+            shared_review_tids[run_id] = tid
+        return tid
+
+    async def _remember_beyonder_tid(run_id: str, tid: str) -> None:
+        clean = str(tid or "").strip()
+        if not clean:
+            return
+        shared_review_tids[run_id] = clean
+        await _set_metric(run_id, "review_thread_id", clean)
 
     async def _event(
         run_id: str,
@@ -474,11 +524,14 @@ def build_sprint_graph(
             if run.integration_branch and run.integration_branch not in ("pending", "fast")
             else ""
         )
-        existing_plan_tid = (
-            str(state.get("plan_thread_id") or run_metrics.get("plan_thread_id") or "").strip()
-            if (iteration > 1 or is_revision)
-            else ""
-        )
+        if policy.is_fast:
+            existing_plan_tid = await _get_beyonder_tid(repo_path, run_id)
+        else:
+            existing_plan_tid = str(
+                state.get("plan_thread_id") or run_metrics.get("plan_thread_id") or ""
+            ).strip()
+            if not existing_plan_tid:
+                existing_plan_tid = await _resolve_saved_slot(repo_path, run_id, "plan")
         prev_plan_run_id = ""
         if existing_plan_tid:
             with contextlib.suppress(Exception):
@@ -530,6 +583,8 @@ def build_sprint_graph(
         if not plan_thread_id:
             return {"status": "failed", "error": "Planner dispatch returned no thread id."}
         await _set_metric(run_id, "plan_thread_id", plan_thread_id)
+        if policy.is_fast:
+            await _remember_beyonder_tid(run_id, plan_thread_id)
         await _set_metric(run_id, "orchestrator_state", policy.lead_orchestrator_state)
         await _set_worker(
             run_id,
@@ -737,17 +792,27 @@ def build_sprint_graph(
             stories=story_lines,
             acceptance_criteria=ac_lines,
         )
+        existing_tester_tid = (
+            str(state.get("tester_thread_id") or "").strip()
+            or await _resolve_saved_slot(repo_path, run_id, "tester")
+        )
+        prev_tester_run_id = ""
+        if existing_tester_tid:
+            with contextlib.suppress(Exception):
+                prev_ts = await rt.snapshot(existing_tester_tid)
+                prev_tester_run_id = str(getattr(prev_ts, "latest_run_id", "") or "")
         try:
             dispatch = await rt.dispatch(
                 repo_path=repo_path,
                 title=f"[tester] {(run.title or run_id)[:44]}",
                 prompt_text=prompt,
+                existing_thread_id=existing_tester_tid or None,
                 provider=str(state.get("provider") or ""),
                 model=str(state.get("model") or ""),
                 thought_option_id=str(state.get("thought_option_id") or "thought_level"),
                 thought_level=state.get("thought_level"),
             )
-            tester_tid = str(dispatch.thread_id or "")
+            tester_tid = str(dispatch.thread_id or existing_tester_tid or "")
         except Exception as exc:  # noqa: BLE001
             await _event(run_id, "orchestrator_tester_dispatch_failed", {"error": str(exc)})
             await _set_metric(run_id, "orchestrator_tester_done", True)
@@ -760,6 +825,7 @@ def build_sprint_graph(
             return {"tester_done": True, "tester_ok": False, "tester_thread_id": ""}
 
         await _set_metric(run_id, "tester_thread_id", tester_tid)
+        tester_prev_run_ids[run_id] = prev_tester_run_id
         await _set_worker(
             run_id,
             "tester",
@@ -805,6 +871,7 @@ def build_sprint_graph(
                 poll_interval=poll_interval,
                 abort_check=lambda: _is_aborted(run_id),
                 reason="Machina run aborted during holdout authoring",
+                previous_run_id=tester_prev_run_ids.pop(run_id, ""),
             )
         except T3ThreadCancelled as exc:
             await _set_worker(run_id, "tester", status="cancelled")
@@ -920,6 +987,35 @@ def build_sprint_graph(
 
     async def run_task_node(args: dict[str, Any]) -> SprintGraphState:
         run_id = str(args["run_id"])
+        repo_path = Path(str(args["repo_path"])).resolve()
+        leased_exec_tid = ""
+        owns_exec_slot = False
+        async with exec_slot_lock:
+            if run_id not in exec_slot_in_use:
+                saved_exec = shared_exec_tids.get(run_id, "").strip()
+                if not saved_exec:
+                    with contextlib.suppress(Exception):
+                        saved_exec = str(
+                            getattr(load_config(repo_path).defaults, "t3_exec_thread_id", None)
+                            or ""
+                        ).strip()
+                    if saved_exec:
+                        shared_exec_tids[run_id] = saved_exec
+                if saved_exec:
+                    exec_slot_in_use.add(run_id)
+                    leased_exec_tid = saved_exec
+                    owns_exec_slot = True
+        try:
+            return await _run_task_body(args, leased_exec_tid=leased_exec_tid)
+        finally:
+            if owns_exec_slot:
+                async with exec_slot_lock:
+                    exec_slot_in_use.discard(run_id)
+
+    async def _run_task_body(
+        args: dict[str, Any], *, leased_exec_tid: str = ""
+    ) -> SprintGraphState:
+        run_id = str(args["run_id"])
         task_id = str(args["task_id"])
         repo_path = Path(str(args["repo_path"])).resolve()
         provider = str(args.get("provider") or "")
@@ -1001,9 +1097,8 @@ def build_sprint_graph(
             task_id=task_id,
         )
 
-        thread_id = ""
+        thread_id = leased_exec_tid
         thread_ids: list[str] = []
-        code_review_thread_id = ""
         trace = ""
         code_review_hint = ""
         consecutive_holdout_failures = 0
@@ -1408,54 +1503,59 @@ def build_sprint_graph(
                     sanitized_trace=trace,
                 )
                 try:
-                    prev_review_run_id = ""
-                    if code_review_thread_id:
-                        with contextlib.suppress(Exception):
-                            prev_rev = await rt.snapshot(code_review_thread_id)
-                            prev_review_run_id = str(getattr(prev_rev, "latest_run_id", "") or "")
-                    review_disp = await rt.dispatch(
-                        repo_path=repo_path,
-                        title=f"[beyonder {task_id}] {(run.title or run_id)[:32]}",
-                        prompt_text=code_review_prompt,
-                        existing_thread_id=code_review_thread_id or None,
-                        provider=provider,
-                        model=model,
-                        thought_option_id=thought_option_id,
-                        thought_level=thought_level,
-                    )
-                    review_tid = str(review_disp.thread_id or code_review_thread_id or "")
+                    async with beyonder_lock:
+                        code_review_thread_id = await _get_beyonder_tid(repo_path, run_id)
+                        prev_review_run_id = ""
+                        if code_review_thread_id:
+                            with contextlib.suppress(Exception):
+                                prev_rev = await rt.snapshot(code_review_thread_id)
+                                prev_review_run_id = str(getattr(prev_rev, "latest_run_id", "") or "")
+                        review_disp = await rt.dispatch(
+                            repo_path=repo_path,
+                            title=f"[beyonder {task_id}] {(run.title or run_id)[:32]}",
+                            prompt_text=code_review_prompt,
+                            existing_thread_id=code_review_thread_id or None,
+                            provider=provider,
+                            model=model,
+                            thought_option_id=thought_option_id,
+                            thought_level=thought_level,
+                        )
+                        review_tid = str(review_disp.thread_id or code_review_thread_id or "")
+                        if review_tid:
+                            await _remember_beyonder_tid(run_id, review_tid)
+                            await _set_worker(
+                                run_id,
+                                f"code-review:{task_id}",
+                                role="code_review",
+                                task_id=task_id,
+                                thread_id=review_tid,
+                                status="running",
+                            )
+                            await _event(
+                                run_id,
+                                "orchestrator_code_review_dispatched",
+                                {"thread_id": review_tid, "attempt": attempt},
+                                task_id=task_id,
+                            )
+                            review_snap = await rt.wait(
+                                review_tid,
+                                timeout_seconds=timeout,
+                                poll_interval=poll_interval,
+                                abort_check=lambda: _is_aborted(run_id),
+                                reason=f"Machina run aborted during code review for {task_id}",
+                                previous_run_id=prev_review_run_id,
+                            )
+                            verdict, hint = _parse_code_review_verdict(review_snap)
+                            await _set_worker(
+                                run_id,
+                                f"code-review:{task_id}",
+                                status=review_snap.status,
+                                verdict=verdict,
+                                hint=hint[:400],
+                            )
+                        else:
+                            verdict, hint = "", ""
                     if review_tid:
-                        code_review_thread_id = review_tid
-                        await _set_worker(
-                            run_id,
-                            f"code-review:{task_id}",
-                            role="code_review",
-                            task_id=task_id,
-                            thread_id=review_tid,
-                            status="running",
-                        )
-                        await _event(
-                            run_id,
-                            "orchestrator_code_review_dispatched",
-                            {"thread_id": review_tid, "attempt": attempt},
-                            task_id=task_id,
-                        )
-                        review_snap = await rt.wait(
-                            review_tid,
-                            timeout_seconds=timeout,
-                            poll_interval=poll_interval,
-                            abort_check=lambda: _is_aborted(run_id),
-                            reason=f"Machina run aborted during code review for {task_id}",
-                            previous_run_id=prev_review_run_id,
-                        )
-                        verdict, hint = _parse_code_review_verdict(review_snap)
-                        await _set_worker(
-                            run_id,
-                            f"code-review:{task_id}",
-                            status=review_snap.status,
-                            verdict=verdict,
-                            hint=hint[:400],
-                        )
                         await _event(
                             run_id,
                             "orchestrator_code_review_verdict",
@@ -1820,47 +1920,49 @@ def build_sprint_graph(
                             previous_error=conflict_retry_error,
                         )
                         try:
-                            prev_review_run_id = ""
-                            if code_review_thread_id:
-                                with contextlib.suppress(Exception):
-                                    prev_rev = await rt.snapshot(code_review_thread_id)
-                                    prev_review_run_id = str(
-                                        getattr(prev_rev, "latest_run_id", "") or ""
+                            async with beyonder_lock:
+                                code_review_thread_id = await _get_beyonder_tid(repo_path, run_id)
+                                prev_review_run_id = ""
+                                if code_review_thread_id:
+                                    with contextlib.suppress(Exception):
+                                        prev_rev = await rt.snapshot(code_review_thread_id)
+                                        prev_review_run_id = str(
+                                            getattr(prev_rev, "latest_run_id", "") or ""
+                                        )
+                                res_disp = await rt.dispatch(
+                                    repo_path=repo_path,
+                                    title=f"[beyonder {task_id}] merge conflict",
+                                    prompt_text=conflict_prompt,
+                                    existing_thread_id=code_review_thread_id or None,
+                                    provider=provider,
+                                    model=model,
+                                    thought_option_id=thought_option_id,
+                                    thought_level=thought_level,
+                                )
+                                res_tid = str(res_disp.thread_id or code_review_thread_id or "")
+                                if res_tid:
+                                    await _remember_beyonder_tid(run_id, res_tid)
+                                    await _set_worker(
+                                        run_id,
+                                        f"code-review:{task_id}",
+                                        role="code_review",
+                                        task_id=task_id,
+                                        thread_id=res_tid,
+                                        status="running",
                                     )
-                            res_disp = await rt.dispatch(
-                                repo_path=repo_path,
-                                title=f"[beyonder {task_id}] merge conflict",
-                                prompt_text=conflict_prompt,
-                                existing_thread_id=code_review_thread_id or None,
-                                provider=provider,
-                                model=model,
-                                thought_option_id=thought_option_id,
-                                thought_level=thought_level,
-                            )
-                            res_tid = str(res_disp.thread_id or code_review_thread_id or "")
-                            if res_tid:
-                                code_review_thread_id = res_tid
-                                await _set_worker(
-                                    run_id,
-                                    f"code-review:{task_id}",
-                                    role="code_review",
-                                    task_id=task_id,
-                                    thread_id=res_tid,
-                                    status="running",
-                                )
-                                res_snap = await rt.wait(
-                                    res_tid,
-                                    timeout_seconds=timeout,
-                                    poll_interval=poll_interval,
-                                    abort_check=lambda: _is_aborted(run_id),
-                                    reason=f"Machina run aborted during merge conflict resolution for {task_id}",
-                                    previous_run_id=prev_review_run_id,
-                                )
-                                await _set_worker(
-                                    run_id,
-                                    f"code-review:{task_id}",
-                                    status=res_snap.status,
-                                )
+                                    res_snap = await rt.wait(
+                                        res_tid,
+                                        timeout_seconds=timeout,
+                                        poll_interval=poll_interval,
+                                        abort_check=lambda: _is_aborted(run_id),
+                                        reason=f"Machina run aborted during merge conflict resolution for {task_id}",
+                                        previous_run_id=prev_review_run_id,
+                                    )
+                                    await _set_worker(
+                                        run_id,
+                                        f"code-review:{task_id}",
+                                        status=res_snap.status,
+                                    )
                         except Exception:
                             await asyncio.to_thread(wm.abort_merge, wt_path)
                             raise
@@ -2510,10 +2612,13 @@ def build_sprint_graph(
                                 )
 
                             latest_m = ((await store.get_run(run_id)) or run).baseline_metrics or {}
-                            exec_tid = str(latest_m.get("exec_thread_id") or "").strip()
+                            exec_tid = (
+                                str(latest_m.get("exec_thread_id") or "").strip()
+                                or await _resolve_saved_slot(repo_path, run_id, "exec")
+                            )
                             workers_m = latest_m.get("orchestrator_workers") or {}
-                            code_review_thread_id = ""
-                            if isinstance(workers_m, dict):
+                            code_review_thread_id = await _get_beyonder_tid(repo_path, run_id)
+                            if not code_review_thread_id and isinstance(workers_m, dict):
                                 for wk, wv in workers_m.items():
                                     if (
                                         str(wk).startswith("code-review:")
@@ -2561,6 +2666,7 @@ def build_sprint_graph(
                                 reviewer_feedback = ""
                                 if rev_tid:
                                     code_review_thread_id = rev_tid
+                                    await _remember_beyonder_tid(run_id, rev_tid)
                                     await _set_worker(
                                         run_id,
                                         f"code-review:{primary_tid}",

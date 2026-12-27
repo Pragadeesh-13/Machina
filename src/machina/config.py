@@ -56,6 +56,9 @@ class DemoConfig(BaseModel):
     release_tag: str = "machina-demos"
     media_branch: str = "machina-media"
     timeout_seconds: int | None = Field(default=None, gt=0)
+    use_docker: bool = True
+    docker_image: str = "machina-demo:latest"
+    beyonder_review: bool = True
 
 
 class MachinaConfig(BaseModel):

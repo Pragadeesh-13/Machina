@@ -16,6 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "CinematicPointer",
+    "TerminalDriver",
     "attach_cinematic_effects",
     "build_cinematic_overlay_script",
     "build_motion_path",
@@ -128,6 +129,28 @@ _OVERLAY_STYLE_JS = """  function ensureStyle() {
         box-shadow: 0 0 12px ${ACCENT_COLOR};
         animation: __machina_ripple_expand__ ${RIPPLE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
         will-change: transform, opacity;
+      }
+      #__machina_caption__ {
+        position: fixed;
+        left: 50%;
+        bottom: 18px;
+        transform: translateX(-50%);
+        max-width: 82%;
+        padding: 8px 18px;
+        border-radius: 9999px;
+        background: rgba(15, 23, 42, 0.90);
+        border: 1.5px solid ${ACCENT_COLOR};
+        color: #f8fafc;
+        font: 600 14px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+        letter-spacing: 0.01em;
+        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+        pointer-events: none;
+        z-index: 2147483645;
+        opacity: 0;
+        transition: opacity 180ms ease;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
     `;
     head.appendChild(styleEl);
@@ -283,6 +306,39 @@ _OVERLAY_ACTIONS_JS = """  function clampNumber(val, lo, hi) {
       cursorEl.style.display = state.enabled ? "block" : "none";
     }
     return state.enabled;
+  }
+
+  function ensureCaption() {
+    ensureStyle();
+    if (captionEl && captionEl.isConnected) return captionEl;
+    const existing = document.getElementById("__machina_caption__");
+    if (existing) {
+      captionEl = existing;
+      return captionEl;
+    }
+    if (!document.body) return null;
+    captionEl = document.createElement("div");
+    captionEl.id = "__machina_caption__";
+    document.body.appendChild(captionEl);
+    return captionEl;
+  }
+
+  function setCaption(text) {
+    const el = ensureCaption();
+    if (!el) return "";
+    const msg = String(text || "").trim();
+    if (!msg) {
+      el.style.opacity = "0";
+      el.textContent = "";
+      return "";
+    }
+    el.textContent = msg;
+    el.style.opacity = "1";
+    return msg;
+  }
+
+  function clearCaption() {
+    return setCaption("");
   }"""
 
 _OVERLAY_EVENTS_JS = """  function onMouseMove(evt) {
@@ -321,6 +377,8 @@ _OVERLAY_EVENTS_JS = """  function onMouseMove(evt) {
     zoomOut,
     getState,
     setEnabled,
+    setCaption,
+    clearCaption,
   };
   window.__machinaDemo = api;
   return api;
@@ -442,6 +500,7 @@ def build_cinematic_overlay_script(
         "    enabled: true,\n"
         "  };\n\n"
         "  let cursorEl = null;\n"
+        "  let captionEl = null;\n"
         "  let styleEl = null;\n"
         "  let lastRippleTime = 0;\n"
         "  let lastRippleX = -9999;\n"
@@ -599,6 +658,20 @@ class CinematicPointer:
             self.zoom_out()
         return (tx, ty)
 
+    def step(self, caption: str, *, hold_ms: int = 250) -> str:
+        """Display a clean step caption pill at the bottom of the viewport."""
+        clean = str(caption or "").strip()
+        self.page.evaluate(
+            f"window.__machinaDemo && window.__machinaDemo.setCaption({json.dumps(clean)})"
+        )
+        if hold_ms > 0:
+            self.page.wait_for_timeout(hold_ms)
+        return clean
+
+    def clear_step(self) -> None:
+        """Hide the step caption pill."""
+        self.page.evaluate("window.__machinaDemo && window.__machinaDemo.clearCaption()")
+
     def click_locator(
         self,
         locator: Any,
@@ -622,3 +695,218 @@ class CinematicPointer:
             hold_after_ms=hold_after_ms,
             steps=steps,
         )
+
+
+_READ_XTERM_SNAPSHOT_JS = """() => {
+  function findXtermInstance() {
+    if (window.term && window.term.buffer && window.term.buffer.active) {
+      return window.term;
+    }
+    for (const key of Object.keys(window)) {
+      try {
+        const val = window[key];
+        if (val && typeof val === "object" && val.buffer && val.buffer.active && typeof val.buffer.active.getLine === "function") {
+          return val;
+        }
+      } catch (_e) {}
+    }
+    const candidates = document.querySelectorAll(".textual-terminal, .xterm, [data-terminal]");
+    for (const el of candidates) {
+      for (const prop of Object.keys(el)) {
+        try {
+          const val = el[prop];
+          if (val && typeof val === "object" && val.buffer && val.buffer.active && typeof val.buffer.active.getLine === "function") {
+            return val;
+          }
+        } catch (_e) {}
+      }
+    }
+    return null;
+  }
+
+  const screenEl =
+    document.querySelector(".xterm-screen")
+    || document.querySelector(".xterm canvas")
+    || document.querySelector(".xterm")
+    || document.body;
+  const r = screenEl ? screenEl.getBoundingClientRect() : { x: 0, y: 0, width: window.innerWidth || 1280, height: window.innerHeight || 720 };
+  const rect = { x: r.x, y: r.y, width: r.width, height: r.height };
+
+  const term = findXtermInstance();
+  if (term) {
+    const buf = term.buffer.active;
+    const rows = Number(term.rows || 0);
+    const cols = Number(term.cols || 0);
+    const baseY = Number(buf.viewportY ?? buf.baseY ?? 0);
+    const lines = [];
+    for (let i = 0; i < rows; i += 1) {
+      const line = buf.getLine(baseY + i);
+      lines.push(line ? line.translateToString(false) : "");
+    }
+    return { lines, cols, rows, rect, source: "xterm_buffer" };
+  }
+
+  const domRows = Array.from(document.querySelectorAll(".xterm-rows > div"));
+  if (domRows.length > 0) {
+    const lines = domRows.map((d) => d.textContent || "");
+    const cols = Math.max(1, ...lines.map((l) => l.length));
+    return { lines, cols, rows: lines.length, rect, source: "xterm_dom" };
+  }
+
+  const text = (document.body && document.body.innerText) ? document.body.innerText : "";
+  const lines = text.split(/\\r?\\n/);
+  const cols = Math.max(1, ...lines.map((l) => l.length));
+  return { lines, cols, rows: Math.max(1, lines.length), rect, source: "body_text" };
+}"""
+
+
+def _locate_text_in_grid(
+    lines: list[str],
+    target: str,
+    *,
+    near: str | None = None,
+    occurrence: int = 0,
+) -> tuple[int, int] | None:
+    """Find `(col, row)` of `target` inside a terminal character grid.
+
+    When `near` is given, picks the match whose `(row, col)` is closest to the
+    first occurrence of `near` (e.g. clicking `×` on the same row as a run title).
+    """
+    if not target:
+        return None
+    matches: list[tuple[int, int]] = []
+    for row_idx, line in enumerate(lines):
+        start = 0
+        while True:
+            col = line.find(target, start)
+            if col < 0:
+                break
+            matches.append((col, row_idx))
+            start = col + 1
+    if not matches:
+        return None
+    if near:
+        anchor: tuple[int, int] | None = None
+        for row_idx, line in enumerate(lines):
+            col = line.find(near)
+            if col >= 0:
+                anchor = (col, row_idx)
+                break
+        if anchor is not None:
+            ax, ay = anchor
+            # Strongly prefer the same row as `near`, then horizontal proximity.
+            matches.sort(key=lambda m: (abs(m[1] - ay) * 1000 + abs(m[0] - ax)))
+            return matches[0]
+    idx = max(0, min(occurrence, len(matches) - 1))
+    return matches[idx]
+
+
+class TerminalDriver:
+    """Precision text-aware Playwright driver for xterm.js / textual-serve terminals.
+
+    Reads the live terminal character grid so clicks target exact visible text
+    coordinates (never guessing pixels) and assertions verify real screen output.
+    """
+
+    def __init__(
+        self,
+        page: Any,
+        *,
+        pointer: CinematicPointer | None = None,
+        viewport: tuple[int, int] = (1280, 720),
+    ) -> None:
+        self.page = page
+        self.pointer = pointer or CinematicPointer(
+            page,
+            viewport=viewport,
+            auto_zoom_on_click=False,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return `{lines, cols, rows, rect, source}` from the live terminal."""
+        data = self.page.evaluate(_READ_XTERM_SNAPSHOT_JS)
+        if not isinstance(data, dict):
+            return {"lines": [], "cols": 0, "rows": 0, "rect": {"x": 0, "y": 0, "width": 0, "height": 0}, "source": "none"}
+        return data
+
+    def screen_text(self) -> str:
+        """Return the full visible terminal screen joined by newlines."""
+        snap = self.snapshot()
+        return "\n".join(str(line) for line in snap.get("lines") or [])
+
+    def step(self, caption: str, *, hold_ms: int = 250) -> str:
+        """Show a bottom step caption pill."""
+        return self.pointer.step(caption, hold_ms=hold_ms)
+
+    def wait_for(self, text: str, *, timeout_ms: int = 15000, poll_ms: int = 200) -> str:
+        """Wait until `text` is visibly rendered in the terminal, else raise AssertionError."""
+        elapsed = 0
+        last_screen = ""
+        while elapsed <= timeout_ms:
+            last_screen = self.screen_text()
+            if text in last_screen:
+                return last_screen
+            self.page.wait_for_timeout(poll_ms)
+            elapsed += poll_ms
+        snippet = "\n".join(last_screen.splitlines()[:20])
+        raise AssertionError(f"Timed out after {timeout_ms}ms waiting for {text!r} in terminal.\nScreen:\n{snippet}")
+
+    def find_text(
+        self,
+        text: str,
+        *,
+        near: str | None = None,
+        occurrence: int = 0,
+    ) -> tuple[float, float]:
+        """Return exact viewport `(x, y)` center of `text` in the terminal grid."""
+        snap = self.snapshot()
+        lines = [str(line) for line in (snap.get("lines") or [])]
+        cols = int(snap.get("cols") or 0)
+        rows = int(snap.get("rows") or 0)
+        rect = snap.get("rect") or {}
+        width = float(rect.get("width") or 0)
+        height = float(rect.get("height") or 0)
+        if cols <= 0 or rows <= 0 or width <= 0 or height <= 0:
+            raise AssertionError(f"Terminal grid unavailable while searching for {text!r}.")
+        pos = _locate_text_in_grid(lines, text, near=near, occurrence=occurrence)
+        if pos is None:
+            raise AssertionError(f"Text {text!r} not found in live terminal screen.")
+        col, row = pos
+        cell_w = width / cols
+        cell_h = height / rows
+        x = float(rect.get("x") or 0) + (col + max(0.5, len(text) / 2.0)) * cell_w
+        y = float(rect.get("y") or 0) + (row + 0.5) * cell_h
+        return (x, y)
+
+    def click_text(
+        self,
+        text: str,
+        *,
+        near: str | None = None,
+        occurrence: int = 0,
+        caption: str | None = None,
+        hold_after_ms: int = 650,
+    ) -> tuple[float, float]:
+        """Glide cursor to exact `(x, y)` of `text` in the terminal and click it."""
+        if caption:
+            self.step(caption)
+        x, y = self.find_text(text, near=near, occurrence=occurrence)
+        return self.pointer.click_at(x, y, zoom=False, hold_after_ms=hold_after_ms)
+
+    def type_text(self, text: str, *, delay_ms: int = 25, enter: bool = False) -> None:
+        """Type text into the live terminal."""
+        self.page.keyboard.type(text, delay=delay_ms)
+        if enter:
+            self.page.keyboard.press("Enter")
+
+    def assert_text(self, text: str) -> None:
+        """Assert `text` is currently visible on the terminal screen."""
+        screen = self.screen_text()
+        if text not in screen:
+            raise AssertionError(f"Expected {text!r} to be visible in terminal screen.")
+
+    def assert_not_text(self, text: str) -> None:
+        """Assert `text` is NOT currently visible on the terminal screen."""
+        screen = self.screen_text()
+        if text in screen:
+            raise AssertionError(f"Expected {text!r} NOT to be visible in terminal screen.")

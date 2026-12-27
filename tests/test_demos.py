@@ -596,14 +596,14 @@ def test_record_via_playwright_injects_cinematic_overlay_and_motion(
     assert "zoomOut" in script
 
 
-def test_pr_video_prompt_and_retry_mandate_cinematic_effects(tmp_path: Path) -> None:
-    """Both after/before prompts and retry prompts require smooth cursor, ripple, and zoom."""
+def test_pr_video_prompt_and_retry_mandate_docker_xvfb_and_terminal_driver(tmp_path: Path) -> None:
+    """Both after/before prompts and retry prompts require Docker Xvfb, TerminalDriver, captions, and no fakes."""
     from machina.demos import _build_pr_video_retry_prompt, _build_pr_video_thread_prompt
 
     for stage, heading in [("after", "Feature Demo"), ("before", "Before (Bug Reproduction)")]:
         run = RunRecord(
             id=f"run-cine-{stage}",
-            title="Cinematic prompt check",
+            title="Docker Xvfb prompt check",
             repo_path=str(tmp_path),
             profile=RunProfile.BUGFIX,
             base_commit="base123",
@@ -617,19 +617,19 @@ def test_pr_video_prompt_and_retry_mandate_cinematic_effects(tmp_path: Path) -> 
             repo_path=tmp_path,
             out_path=tmp_path / f"{stage}.mp4",
         )
-        assert "Cinematic Cursor, Click Ripple & Smooth Zoom" in prompt
+        assert "DockerDemoSandbox" in prompt
+        assert "xvfb_recorder" in prompt
+        assert "TerminalDriver" in prompt
+        assert "NEVER FAKE THE DEMO" in prompt
         assert "attach_cinematic_effects" in prompt
         assert "CinematicPointer" in prompt
         assert "machina.demo_effects" in prompt
-        assert "build_cinematic_overlay_script" in prompt
-        assert "smooth eased cursor movement" in prompt
-        assert "circle ripple" in prompt
-        assert "zoom-in" in prompt and "zoom-out" in prompt
-        assert "do not clip or obscure asserted UI text" in prompt
+        assert "auto_zoom_on_click=False" in prompt
+        assert "step caption" in prompt.lower()
 
     retry_run = RunRecord(
         id="run-cine-retry",
-        title="Retry cinematic check",
+        title="Retry vision check",
         repo_path=str(tmp_path),
         profile=RunProfile.FEATURE,
         base_commit="base123",
@@ -642,11 +642,168 @@ def test_pr_video_prompt_and_retry_mandate_cinematic_effects(tmp_path: Path) -> 
         out_path=tmp_path / "after.mp4",
         video_errors=["Video is completely static/frozen"],
         hygiene_errors=[],
+        beyonder_feedback="Exec faked an HTML page instead of launching the real app",
     )
-    assert "cinematic cursor" in retry_prompt.lower()
-    assert "click ripple" in retry_prompt.lower()
-    assert "zoom-in/zoom-out" in retry_prompt.lower()
+    assert "DockerDemoSandbox" in retry_prompt
+    assert "TerminalDriver" in retry_prompt
+    assert "Beyonder independent vision review rejected the demo" in retry_prompt
+    assert "faked an HTML page" in retry_prompt
     assert "machina.demo_effects" in retry_prompt
+
+
+def test_docker_demo_sandbox_build_command_and_dockerfile(tmp_path: Path) -> None:
+    """DockerDemoSandbox configures Xvfb :99, truecolor env, mounts, and optional read-only workspace."""
+    from machina.sandbox.demo_sandbox import DockerDemoSandbox, find_demo_dockerfile
+
+    df = find_demo_dockerfile()
+    assert df is not None and df.name == "Dockerfile.demo"
+
+    out_dir = tmp_path / "out"
+    script = tmp_path / "walkthrough.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+
+    sb = DockerDemoSandbox(image="machina-demo:latest", width=1280, height=720)
+    cmd = sb.build_command(
+        worktree_path=tmp_path,
+        out_dir=out_dir,
+        script_path=script,
+        container_name="machina-demo-test",
+        read_only_workspace=True,
+    )
+    assert cmd[:4] == ["docker", "run", "--rm", "--init"]
+    assert "DISPLAY=:99" in cmd
+    assert "TERM=xterm-256color" in cmd
+    assert "COLORTERM=truecolor" in cmd
+    assert "FORCE_COLOR=1" in cmd
+    assert f"{tmp_path.resolve()}:/workspace:ro" in cmd
+    assert f"{out_dir.resolve()}:/demo_out" in cmd
+    assert "Xvfb :99 -screen 0 1280x720x24" in cmd[-1]
+
+
+def test_terminal_driver_locate_click_and_assertions() -> None:
+    """TerminalDriver finds exact text cells (including near-anchor disambiguation) and asserts screen state."""
+    from machina.demo_effects import TerminalDriver, _locate_text_in_grid
+
+    lines = [
+        "MACHINA v0.1.0",
+        "COMPLETED (2)",
+        "✓ Payment webhook   ×",
+        "✓ CSV export        ×",
+        "Ask   Feature   Fast",
+    ]
+    # Near-anchor picks the × on the CSV export row (row 3), not row 2.
+    assert _locate_text_in_grid(lines, "×", near="CSV export") == (20, 3)
+    assert _locate_text_in_grid(lines, "×", near="Payment webhook") == (20, 2)
+
+    clicked: list[tuple[float, float]] = []
+    captions: list[str] = []
+
+    class _FakeMouse:
+        def move(self, x: float, y: float) -> None:
+            pass
+
+        def click(self, x: float, y: float) -> None:
+            clicked.append((x, y))
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.mouse = _FakeMouse()
+
+        def evaluate(self, expr: str) -> object:
+            if "setCaption" in expr:
+                captions.append(expr)
+                return ""
+            return {
+                "lines": lines,
+                "cols": 80,
+                "rows": 25,
+                "rect": {"x": 0, "y": 0, "width": 800, "height": 500},
+                "source": "xterm_buffer",
+            }
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+    driver = TerminalDriver(_FakePage())
+    driver.assert_text("CSV export")
+    driver.assert_not_text("DELETED")
+    cx, cy = driver.click_text("×", near="CSV export", caption="Step 1 · Delete CSV export", hold_after_ms=0)
+    # col=20 + 0.5 -> 20.5 * (800/80=10) = 205.0; row=3 + 0.5 -> 3.5 * (500/25=20) = 70.0
+    assert cx == pytest.approx(205.0)
+    assert cy == pytest.approx(70.0)
+    assert clicked == [(pytest.approx(205.0), pytest.approx(70.0))]
+    assert any("Step 1" in c for c in captions)
+
+
+def test_beyonder_vision_verdict_parsing_and_retry_loop(tmp_path: Path) -> None:
+    """Beyonder vision rejection loops Exec back with critique, then approves on clean re-record."""
+    from types import SimpleNamespace
+
+    from machina import demos
+    from machina.demos import _parse_beyonder_vision_verdict, _record_via_exec_thread
+
+    assert _parse_beyonder_vision_verdict('```json\n{"verdict": "approve", "reason": "ok"}\n```') == (True, "ok", "")
+    assert _parse_beyonder_vision_verdict(
+        '{"verdict": "reject", "reason": "Fake HTML page", "fix_instructions": "Run real TUI"}'
+    ) == (False, "Fake HTML page", "Run real TUI")
+
+    out_path = tmp_path / "after.mp4"
+    run = RunRecord(
+        id="run-beyonder-vis",
+        title="Vision loop check",
+        repo_path=str(tmp_path),
+        profile=RunProfile.FEATURE,
+        base_commit="base123",
+        integration_branch="feat/vision",
+    )
+    cfg = DemoConfig(enabled=True, beyonder_review=True, upload_strategy="none")
+    prompts_seen: list[str] = []
+    review_calls = {"n": 0}
+
+    def fake_dispatch(**kwargs: object) -> SimpleNamespace:
+        prompts_seen.append(str(kwargs["prompt_text"]))
+        # Write a minimal valid-looking MP4 header so _looks_like_video_file is False? No, keep bytes simple.
+        out_path.write_bytes(b"fake-video-payload")
+        return SimpleNamespace(thread_id="mcp:exec-1")
+
+    def fake_snapshot(tid: str) -> SimpleNamespace:
+        return SimpleNamespace(is_active=False, is_terminal=True, latest_run_id=f"r-{len(prompts_seen)}")
+
+    def fake_beyonder_review(**kwargs: object) -> tuple[bool, str, str]:
+        review_calls["n"] += 1
+        if review_calls["n"] == 1:
+            return False, "Clicked wrong row", "Use TerminalDriver.click_text"
+        return True, "All ACs visibly verified", ""
+
+    # Bypass ffmpeg validation on fake payload by patching _validate_demo_video
+    orig_validate = demos._validate_demo_video
+    demos._validate_demo_video = lambda p: []  # type: ignore[assignment]
+    try:
+        recorded, err = _record_via_exec_thread(
+            worktree_path=tmp_path,
+            out_path=out_path,
+            stage="after",
+            heading="Feature Demo",
+            run=run,
+            repo_path=tmp_path,
+            demo_cfg=cfg,
+            provider="antigravity",
+            model="gemini-helium",
+            exec_thread_id="mcp:exec-1",
+            beyonder_thread_id="mcp:bynd-1",
+            dispatch_fn=fake_dispatch,
+            snapshot_fn=fake_snapshot,
+            beyonder_review_fn=fake_beyonder_review,
+        )
+    finally:
+        demos._validate_demo_video = orig_validate  # type: ignore[assignment]
+
+    assert recorded == out_path
+    assert err == ""
+    assert len(prompts_seen) == 2
+    assert review_calls["n"] == 2
+    assert "Clicked wrong row" in prompts_seen[1]
+    assert "Use TerminalDriver.click_text" in prompts_seen[1]
 
 
 

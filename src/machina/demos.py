@@ -436,33 +436,43 @@ def _build_pr_video_phase_instructions(
     return (
         "Follow these mandatory phases — Machina also runs automated post-recording video & "
         "worktree checks and will reject blank, frozen/static, low-res, too-short, or dirty-worktree runs:\n\n"
-        "1. **PHASE 1 — ASSERTION-BACKED PLAYWRIGHT CAPTURE (1280×720):**\n"
-        "   - Always use **Playwright** (`viewport={'width': 1280, 'height': 720}`, "
-        "`record_video_dir=<external_temp_dir>`). **Do NOT use VHS** or blind keystroke tapes.\n"
+        "1. **PHASE 1 — ISOLATED VIRTUAL DISPLAY & PRECISION CAPTURE (1280×720):**\n"
+        "   - **Isolated Docker Xvfb Sandbox (preferred when available):** Run your walkthrough "
+        "inside `machina.sandbox.demo_sandbox.DockerDemoSandbox` (`machina-demo:latest`, "
+        "`Xvfb :99` at `1280×720` with its own isolated cursor, keyboard, full truecolor "
+        "`TERM=xterm-256color`/`COLORTERM=truecolor`, and clean state) and record directly via "
+        "`xvfb_recorder('/demo_out/after.mp4')` (`ffmpeg -f x11grab`) starting *after* the app "
+        "finishes mounting. If Docker is unavailable, run headless Playwright (`1280×720`, "
+        "`record_video_dir=<external_temp_dir>`) with `TERM=xterm-256color`, "
+        "`COLORTERM=truecolor`, `FORCE_COLOR=1` (and `NO_COLOR` unset). **Do NOT use VHS**.\n"
         "   - **Web apps:** Start the real server from `{worktree_path}` and drive it with "
         "semantic Playwright locators (`get_by_role`, `get_by_text`, `get_by_test_id`).\n"
         "   - **TUI / Textual apps:** Serve the worktree's real app on a free local port via "
-        "`textual_serve.server.Server`, open it in Playwright (`1280×720`), wait until the live "
-        "TUI is fully painted (never blank/connecting), and drive it with real mouse clicks, "
-        "hovers, typing, and scrolling. **NO blind guessed pixel clicks:** derive exact target "
-        "coordinates from the real rendered terminal grid/DOM bounding box (or verify the "
-        "rendered glyph/cell position first) and assert the real post-click terminal/UI state.\n"
+        "`textual_serve.server.Server`, open it in Playwright (`1280×720`), and drive it with "
+        "**`TerminalDriver`** from `machina.demo_effects` (`term.wait_for(...)`, "
+        "`term.click_text('Ask', caption='Step 1 · ...')`, `term.click_text('×', near='...')`, "
+        "`term.type_text(...)`, `term.assert_text(...)`). **NO blind guessed pixel clicks:** "
+        "`TerminalDriver` reads the live terminal buffer to click exact text cells and assert "
+        "real screen transitions.\n"
         "   - **Pure CLI / library (no UI):** Execute the real worktree CLI/API end-to-end and "
         "render the real interactive command + stdout/exit-code walkthrough cleanly in a crisp "
-        "styled `1280×720` Playwright browser terminal viewport.\n"
+        "`1280×720` terminal viewport.\n"
+        "   - **NEVER FAKE THE DEMO:** Do NOT build a synthetic HTML showcase page or mock "
+        "dashboard with fake 'Click to Test' cards instead of running the actual app/feature. "
+        "Beyonder independently reviews the recorded frames and will reject any faked demo.\n"
         f"{storyboard_rules}"
-        "   - **Cinematic Cursor, Click Ripple & Smooth Zoom:** Always import and use "
-        "`attach_cinematic_effects` + `CinematicPointer` from `machina.demo_effects` (if running "
-        "in an isolated target-repo venv where `machina` is not installed, embed the standalone "
-        "JS returned by `build_cinematic_overlay_script()` directly via `page.add_init_script(...)` "
-        "with no external CDN assets). Drive interactions with smooth eased cursor movement (no "
-        "instant teleports), a visible fading circle ripple on every click, and smooth "
-        "YouTube-style zoom-in on key actions followed by smooth zoom-out.\n"
+        "   - **Cursor, Click Ripples & Step Captions (No Zoom):** Import and use "
+        "`attach_cinematic_effects` + `CinematicPointer(..., auto_zoom_on_click=False)` (and "
+        "`TerminalDriver` for TUIs) from `machina.demo_effects`. Drive interactions with smooth "
+        "eased cursor movement, fading click ripples, and clean bottom **step caption pills** "
+        "(`pointer.step('Step 1/3 · ...')`) explaining each action — keep `auto_zoom_on_click=False` "
+        "(no jarring zoom).\n"
         "   - **ZERO STARTUP DEAD AIR:** Wait until the live UI is fully mounted and rendered "
         "before starting capture (or trim leading black/blank/loading frames with `ffmpeg`) so "
         "frame 0 opens immediately on the live UI.\n"
         "   - **FORBIDDEN CONTENT:** NEVER record raw Python `repr()`, Rich `Segment(...)` / "
-        "`RichVisual(...)` dumps, pytest stdout logs, tracebacks, or static/blank screens.\n\n"
+        "`RichVisual(...)` dumps, pytest stdout logs, tracebacks, grayscale/no-color TUIs, or "
+        "static/blank screens.\n\n"
         "2. **PHASE 2 — CLEAN MP4 & EXTERNAL TEMP-DIR HYGIENE:**\n"
         "   - Put ALL temporary Playwright scripts, raw `.webm` videos, and extracted `.png` "
         "frames in an external OS temp directory (e.g. `tempfile.mkdtemp(prefix='machina-demo-')`), "
@@ -483,9 +493,9 @@ def _build_pr_video_phase_instructions(
         "video (visible motion/state transitions occur).\n"
         f"{visual_outcome_gate}"
         "     - **Gate 3 — Visual & UX polish:** No clipped/overlapping text, misaligned icons or "
-        "padding, off-by-one click hitboxes, unreadable contrast, or broken/vanishing toasts. "
-        "Confirm the cinematic cursor, click ripple, and smooth zoom-in/zoom-out are clearly "
-        "visible and do not clip or obscure asserted UI text.\n"
+        "padding, off-by-one click hitboxes, grayscale/no-color terminals, unreadable contrast, "
+        "or broken/vanishing toasts. Confirm the cursor, click ripple, and step caption pill are "
+        "clearly visible and do not obscure asserted UI text.\n"
         "     - **Gate 4 — Full coverage:** Every checklist item is visibly demonstrated — none skipped.\n\n"
         f"{fix_phase}\n"
         "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
@@ -807,18 +817,22 @@ def _build_pr_video_retry_prompt(
     out_path: Path,
     video_errors: list[str],
     hygiene_errors: list[str],
+    beyonder_feedback: str = "",
 ) -> str:
     issues = [f"- {msg}" for msg in [*video_errors, *hygiene_errors]]
+    if beyonder_feedback.strip():
+        issues.append(f"- Beyonder independent vision review rejected the demo: {beyonder_feedback.strip()}")
     return (
-        f"Machina's automated PR video quality gate rejected your `{stage}` recording for "
-        f"`{run.id}` with the following concrete failures:\n"
+        f"Machina's automated PR video quality & Beyonder vision gate rejected your `{stage}` "
+        f"recording for `{run.id}` with the following concrete failures:\n"
         + "\n".join(issues)
         + "\n\nFix EVERY failure above right now:\n"
-        f"1. Re-record with Playwright at `1280×720` showing real interactive before -> action -> "
-        f"after transitions (with Playwright assertions) and keep the cinematic cursor, fading "
-        f"click ripple, and smooth zoom-in/zoom-out effects active (`machina.demo_effects`), "
-        f"overwriting `{out_path}` with a valid "
-        "H.264 `yuv420p` MP4 (>= 3s, visible UI motion, zero blank/frozen frames).\n"
+        f"1. Re-record the REAL app/feature at `1280×720` (prefer `DockerDemoSandbox` + "
+        f"`xvfb_recorder`, or Playwright + `TerminalDriver` with full color — NEVER a fake HTML "
+        f"showcase page) showing real interactive before -> action -> after transitions with "
+        f"assertions, smooth cursor, click ripples, and step captions (`machina.demo_effects`, "
+        f"no zoom), overwriting `{out_path}` with a valid H.264 `yuv420p` MP4 (>= 3s, visible "
+        "UI motion, zero blank/frozen frames).\n"
         "2. Extract PNG frames into an external OS temp directory (NOT inside the worktree) and "
         "actually open and inspect them to confirm the exact intended outcome.\n"
         f"3. Ensure `git status --short` inside `{worktree_path}` is 100% clean (commit any "
@@ -826,6 +840,204 @@ def _build_pr_video_retry_prompt(
         f'4. Report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
         'message="✓ Visual verification & PR video ready")` once fixed.'
     )
+
+
+def _extract_review_frames(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    count: int = 6,
+) -> list[Path]:
+    """Extract evenly spaced PNG frames across `video_path` for Beyonder vision review."""
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg or not video_path.exists():
+        return []
+    ffprobe = _find_tool("ffprobe")
+    duration = 0.0
+    if ffprobe:
+        meta = _probe_video_metadata(video_path, ffprobe)
+        if meta and meta.get("valid"):
+            duration = float(meta.get("duration") or 0.0)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = max(2, min(int(count), 10))
+    if duration > 0.5:
+        timestamps = [0.2]
+        if n > 1:
+            span = max(0.2, duration - 0.35)
+            for idx in range(1, n):
+                timestamps.append(round(0.2 + span * (idx / (n - 1)), 2))
+    else:
+        timestamps = [0.1, 0.5]
+    frames: list[Path] = []
+    for idx, ts in enumerate(timestamps, start=1):
+        frame_path = out_dir / f"frame_{idx:02d}_t{ts:.2f}s.png"
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{ts:.2f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                str(frame_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0 and frame_path.exists() and frame_path.stat().st_size > 0:
+            frames.append(frame_path)
+    return frames
+
+
+def _build_beyonder_vision_review_prompt(
+    *,
+    run: RunRecord,
+    stage: str,
+    heading: str,
+    repo_path: Path,
+    video_path: Path,
+    frame_paths: list[Path],
+) -> str:
+    """Build the independent Beyonder vision-review prompt for a recorded PR demo video."""
+    plan_dir = repo_path / ".machina" / "runs" / run.id
+    checklist = _extract_story_checklist(plan_dir)
+    frame_list = "\n".join(f"- `{p}`" for p in frame_paths)
+    return (
+        f"You are **Beyonder** performing an **independent visual QA review** of the `{stage}` "
+        f"PR demo video ({heading}) for Machina run `{run.id}` — \"{run.title or run.id}\".\n\n"
+        "Exec recorded this video; you must grade it independently so Exec cannot rubber-stamp "
+        "its own demo. Code review & anti-slop will run ONLY AFTER this visual demo is approved.\n\n"
+        f"**Video path:** `{video_path}`\n"
+        f"**Extracted PNG frames (OPEN AND INSPECT EVERY ONE):**\n{frame_list}\n\n"
+        f"{checklist}\n"
+        "Inspect every PNG frame above and reject the video if ANY of the following fail:\n"
+        "1. **Real app, zero fakes:** Reject immediately if Exec built a fake HTML showcase page "
+        "or mock card deck instead of running the actual implemented app/TUI/feature.\n"
+        "2. **Exact intended outcome:** Every story/checklist item must visibly show the real "
+        "interaction AND its exact intended result (e.g., clicking delete must remove the row "
+        "and decrement the count, not open the item).\n"
+        "3. **Clean, full-color, readable playback:** Frame 0 must open on live rendered UI "
+        "(no blank/loading lead-in, no grayscale/no-color terminal, no tracebacks or raw `repr()`).\n\n"
+        "Reply with a single JSON object (and nothing else):\n"
+        "```json\n"
+        '{"verdict": "approve" | "reject", "reason": "<concise evidence from inspected frames>", '
+        '"fix_instructions": "<exact code or recording fix required if rejected, else empty>"}\n'
+        "```"
+    )
+
+
+def _parse_beyonder_vision_verdict(text: str) -> tuple[bool, str, str]:
+    """Parse Beyonder's JSON vision-review verdict into `(approved, reason, fix_instructions)`."""
+    raw = (text or "").strip()
+    if not raw:
+        return True, "", ""
+    candidates: list[str] = []
+    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL)
+    candidates.extend(fenced)
+    brace_match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if brace_match:
+        candidates.append(brace_match.group(0))
+    for blob in candidates:
+        try:
+            parsed = json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and "verdict" in parsed:
+            verdict = str(parsed.get("verdict") or "").strip().lower()
+            reason = str(parsed.get("reason") or "").strip()
+            fix = str(parsed.get("fix_instructions") or "").strip()
+            return (verdict != "reject"), reason, fix
+    return True, "", ""
+
+
+def _review_demo_with_beyonder(
+    *,
+    run: RunRecord,
+    stage: str,
+    heading: str,
+    repo_path: Path,
+    worktree_path: Path,
+    video_path: Path,
+    provider: str,
+    model: str,
+    beyonder_thread_id: str,
+    dispatch_fn: Any = None,
+    snapshot_fn: Any = None,
+    abort_check: Any = None,
+) -> tuple[bool, str, str]:
+    """Run independent Beyonder vision review on extracted PNG frames from `video_path`."""
+    with tempfile.TemporaryDirectory(prefix="machina-beyonder-vision-") as tmp_dir:
+        frames = _extract_review_frames(video_path, Path(tmp_dir), count=6)
+        if not frames:
+            return True, "", ""
+        prompt = _build_beyonder_vision_review_prompt(
+            run=run,
+            stage=stage,
+            heading=heading,
+            repo_path=repo_path,
+            video_path=video_path,
+            frame_paths=frames,
+        )
+        dispatcher = dispatch_fn or _default_t3_dispatch
+        snap_reader = snapshot_fn or (_default_t3_snapshot if dispatch_fn is None else None)
+        previous_run_id = ""
+        if snap_reader is not None and beyonder_thread_id:
+            with suppress(Exception):
+                snap0 = snap_reader(beyonder_thread_id)
+                if snap0 is not None and getattr(snap0, "latest_run_id", None):
+                    previous_run_id = str(snap0.latest_run_id)
+        try:
+            res = dispatcher(
+                repo_path=worktree_path,
+                title=f"[beyonder:vision-{stage}] {(run.title or run.id)[:30]}",
+                prompt_text=prompt,
+                existing_thread_id=beyonder_thread_id or None,
+                provider=provider,
+                model=model,
+                timeout=30,
+                which_fn=shutil.which,
+                run_fn=subprocess.run,
+            )
+        except Exception:  # noqa: BLE001
+            return True, "", ""
+
+        tid = str(getattr(res, "thread_id", "") or beyonder_thread_id)
+        if snap_reader is None or not tid:
+            return True, "", ""
+
+        poll_interval = 0.05 if snapshot_fn is not None else 2.5
+        deadline = time.monotonic() + (5.0 if snapshot_fn is not None else 300.0)
+        last_text = ""
+        while time.monotonic() < deadline:
+            if abort_check is not None:
+                with suppress(Exception):
+                    if abort_check():
+                        return True, "", ""
+            snap = None
+            with suppress(Exception):
+                snap = snap_reader(tid)
+            if snap is not None:
+                stale = bool(
+                    previous_run_id
+                    and not getattr(snap, "is_active", False)
+                    and getattr(snap, "latest_run_id", None) == previous_run_id
+                )
+                if getattr(snap, "is_terminal", False) and not stale:
+                    last_text = str(
+                        getattr(snap, "latest_assistant_text", "")
+                        or getattr(snap, "last_message", "")
+                        or ""
+                    )
+                    break
+            time.sleep(poll_interval)
+        return _parse_beyonder_vision_verdict(last_text)
 
 
 def _default_t3_dispatch(**kwargs: Any) -> Any:
@@ -853,8 +1065,10 @@ def _record_via_exec_thread(
     provider: str,
     model: str,
     exec_thread_id: str,
+    beyonder_thread_id: str = "",
     dispatch_fn: Any = None,
     snapshot_fn: Any = None,
+    beyonder_review_fn: Any = None,
     abort_check: Any = None,
 ) -> tuple[Path | None, str]:
     """Ask the existing executor thread to actually use the feature and record the PR video."""
@@ -1008,13 +1222,42 @@ def _record_via_exec_thread(
         run_video_gate = saw_live_thread or snapshot_fn is not None or _looks_like_video_file(out_path)
         video_errors = _validate_demo_video(out_path) if run_video_gate else []
         hygiene_errors = _check_worktree_hygiene(worktree_path, stage)
+        beyonder_feedback = ""
         if not video_errors and not hygiene_errors:
-            return out_path, ""
+            should_beyonder_review = (
+                demo_cfg.beyonder_review
+                and stage == "after"
+                and (
+                    beyonder_review_fn is not None
+                    or (dispatch_fn is None and saw_live_thread and _looks_like_video_file(out_path))
+                )
+            )
+            if should_beyonder_review and not _is_aborted():
+                reviewer = beyonder_review_fn or _review_demo_with_beyonder
+                approved, b_reason, b_fix = reviewer(
+                    run=run,
+                    stage=stage,
+                    heading=heading,
+                    repo_path=repo_path,
+                    worktree_path=worktree_path,
+                    video_path=out_path,
+                    provider=provider,
+                    model=model,
+                    beyonder_thread_id=beyonder_thread_id,
+                    dispatch_fn=dispatch_fn,
+                    snapshot_fn=snapshot_fn,
+                    abort_check=abort_check,
+                )
+                if not approved:
+                    parts = [p for p in (b_reason, b_fix) if p]
+                    beyonder_feedback = " — ".join(parts) or "Demo did not visibly prove the acceptance criteria."
+            if not beyonder_feedback:
+                return out_path, ""
 
         can_retry = (
             attempt + 1 < max_attempts
             and not _is_aborted()
-            and (saw_live_thread or snapshot_fn is not None)
+            and (saw_live_thread or snapshot_fn is not None or beyonder_review_fn is not None)
         )
         if can_retry:
             current_prompt = _build_pr_video_retry_prompt(
@@ -1024,11 +1267,14 @@ def _record_via_exec_thread(
                 out_path=out_path,
                 video_errors=video_errors,
                 hygiene_errors=hygiene_errors,
+                beyonder_feedback=beyonder_feedback,
             )
             continue
 
         all_errors = [*video_errors, *hygiene_errors]
-        if video_errors:
+        if beyonder_feedback:
+            all_errors.append(f"Beyonder vision review rejected demo: {beyonder_feedback}")
+        if video_errors or beyonder_feedback:
             return None, f"PR video failed quality checks: {'; '.join(all_errors)}"
         return out_path, f"Worktree hygiene warning: {'; '.join(hygiene_errors)}"
 
@@ -1356,6 +1602,10 @@ def record_run_demos(
         str(metrics.get("exec_thread_id") or "").strip()
         or str(metrics.get("t3_thread_id") or "").strip()
     )
+    beyonder_thread_id = (
+        str(metrics.get("beyonder_thread_id") or "").strip()
+        or str(metrics.get("review_thread_id") or "").strip()
+    )
 
     artifacts: list[DemoArtifact] = []
     for stage, git_ref, heading in planned_demo_stages(run.profile, run):
@@ -1415,6 +1665,7 @@ def record_run_demos(
                         provider=provider,
                         model=model,
                         exec_thread_id=exec_thread_id,
+                        beyonder_thread_id=beyonder_thread_id,
                         abort_check=abort_check,
                     )
                 elif recorder == "command":

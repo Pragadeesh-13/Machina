@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shlex
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -21,7 +24,13 @@ DEFAULT_DISPLAY = ":99"
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 720
 DEFAULT_FPS = 24
+LIVE_PREVIEW_FILENAME = "live_preview.png"
+DEFAULT_PREVIEW_WIDTH = 800
+DEFAULT_PREVIEW_HEIGHT = 450
+DEFAULT_PREVIEW_FPS = 3
 _ESTIMATED_DEMO_BUILD_SECONDS = 180.0
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -336,6 +345,114 @@ class DockerDemoSandbox:
             raise DockerUnavailableError("Docker CLI was not found on PATH.") from exc
 
 
+def publish_preview_frame_atomic(
+    src_path: str | Path,
+    dst_path: str | Path,
+    *,
+    retries: int = 3,
+    retry_delay: float = 0.02,
+) -> bool:
+    """Atomically publish a non-empty preview PNG to `dst_path` with Windows lock retries."""
+    src = Path(src_path)
+    dst = Path(dst_path)
+    try:
+        data = src.read_bytes()
+    except OSError:
+        return False
+    if not data:
+        return False
+
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    tmp_path = dst.parent / f".live_preview.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+    except OSError:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        return False
+
+    attempts = max(1, int(retries))
+    delay = max(0.0, float(retry_delay))
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp_path, dst)
+            return True
+        except (PermissionError, OSError):
+            if attempt < attempts - 1 and delay > 0:
+                time.sleep(delay)
+
+    with suppress(OSError):
+        tmp_path.unlink(missing_ok=True)
+    return False
+
+
+def cleanup_preview_files(
+    out_dir: str | Path,
+    *,
+    preview_filename: str = LIVE_PREVIEW_FILENAME,
+    retries: int = 3,
+    retry_delay: float = 0.02,
+) -> int:
+    """Delete `preview_filename` and leftover `.live_preview.*.tmp` files without raising."""
+    root = Path(out_dir)
+    if not root.exists() or not root.is_dir():
+        return 0
+
+    candidates: list[Path] = [root / preview_filename]
+    seen: set[Path] = {candidates[0]}
+    try:
+        for tmp_file in root.glob(".live_preview.*.tmp"):
+            if tmp_file not in seen:
+                candidates.append(tmp_file)
+                seen.add(tmp_file)
+    except OSError:
+        pass
+
+    attempts = max(1, int(retries))
+    delay = max(0.0, float(retry_delay))
+    removed = 0
+    for candidate in candidates:
+        for attempt in range(attempts):
+            try:
+                candidate.unlink()
+                removed += 1
+                break
+            except FileNotFoundError:
+                break
+            except (PermissionError, OSError):
+                if attempt < attempts - 1 and delay > 0:
+                    time.sleep(delay)
+    return removed
+
+
+def _stop_preview_process(proc: subprocess.Popen[bytes] | None) -> None:
+    """Terminate, wait, or kill the secondary preview ffmpeg process within bounded timeouts."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        with suppress(Exception):
+            proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            with suppress(Exception):
+                proc.kill()
+            with suppress(Exception):
+                proc.wait(timeout=3.0)
+    with suppress(Exception):
+        if proc.stdout is not None:
+            proc.stdout.close()
+    with suppress(Exception):
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
 @contextmanager
 def xvfb_recorder(
     out_path: str | Path,
@@ -345,11 +462,19 @@ def xvfb_recorder(
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
     draw_mouse: bool = False,
+    live_preview: bool = True,
+    preview_filename: str = LIVE_PREVIEW_FILENAME,
+    preview_width: int = DEFAULT_PREVIEW_WIDTH,
+    preview_height: int = DEFAULT_PREVIEW_HEIGHT,
+    preview_fps: int = DEFAULT_PREVIEW_FPS,
 ) -> Iterator[Path]:
     """Record the active Xvfb display directly to H.264 MP4 via `ffmpeg -f x11grab`.
 
     Start this context manager *after* the app is mounted so frame 0 opens
-    immediately on live rendered UI with zero startup dead air.
+    immediately on live rendered UI with zero startup dead air. When
+    `live_preview=True`, a secondary lightweight tap writes scaled PNG frames
+    to a container-local staging file and atomically publishes them into
+    `target.parent / preview_filename` without risking the primary MP4.
     """
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -389,10 +514,107 @@ def xvfb_recorder(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
-    time.sleep(0.25)
+
+    preview_enabled = (
+        bool(live_preview)
+        and int(preview_fps) > 0
+        and int(preview_width) > 0
+        and int(preview_height) > 0
+    )
+    preview_proc: subprocess.Popen[bytes] | None = None
+    staging_png: Path | None = None
+    stop_event = threading.Event()
+    publisher_thread: threading.Thread | None = None
+
     try:
+        if preview_enabled:
+            staging_png = (
+                Path(tempfile.gettempdir())
+                / f"machina_live_preview_{os.getpid()}_{uuid.uuid4().hex[:8]}.png"
+            )
+            preview_dst = target.parent / preview_filename
+            preview_argv = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "x11grab",
+                "-draw_mouse",
+                "1" if draw_mouse else "0",
+                "-video_size",
+                f"{int(width)}x{int(height)}",
+                "-framerate",
+                str(int(preview_fps)),
+                "-i",
+                active_display,
+                "-vf",
+                f"scale={int(preview_width)}:{int(preview_height)}:flags=lanczos",
+                "-update",
+                "1",
+                str(staging_png),
+            ]
+            try:
+                preview_proc = subprocess.Popen(
+                    preview_argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Failed to start live preview capture: %s", exc)
+                preview_proc = None
+            else:
+                poll_interval = 1.0 / max(1, int(preview_fps))
+                local_staging = staging_png
+
+                def _publish_loop() -> None:
+                    last_sig: tuple[int, int] | None = None
+                    while not stop_event.is_set():
+                        try:
+                            try:
+                                st = local_staging.stat()
+                                sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+                            except OSError:
+                                sig = None
+                            if (
+                                sig is not None
+                                and sig[1] > 0
+                                and sig != last_sig
+                                and publish_preview_frame_atomic(local_staging, preview_dst)
+                            ):
+                                last_sig = sig
+                        except OSError as exc:
+                            logger.debug("Live preview publish error: %s", exc)
+                        stop_event.wait(poll_interval)
+
+                publisher_thread = threading.Thread(
+                    target=_publish_loop,
+                    name="machina-preview-publisher",
+                    daemon=True,
+                )
+                try:
+                    publisher_thread.start()
+                except RuntimeError as exc:
+                    logger.warning("Failed to start live preview publisher thread: %s", exc)
+                    publisher_thread = None
+
+        time.sleep(0.25)
         yield target
     finally:
+        # 1. Stop publisher thread.
+        stop_event.set()
+        if publisher_thread is not None:
+            with suppress(Exception):
+                publisher_thread.join(timeout=2.0)
+        # 2. Stop preview ffmpeg cleanly within bounded timeout.
+        _stop_preview_process(preview_proc)
+        # 3. Unlink container-local staging PNG.
+        if staging_png is not None:
+            with suppress(OSError):
+                staging_png.unlink(missing_ok=True)
+        # 4. Flush & close primary MP4 ffmpeg cleanly.
         if proc.poll() is None:
             # Ask ffmpeg to flush and finalize the MP4 moov atom cleanly.
             with suppress(Exception):
@@ -415,3 +637,7 @@ def xvfb_recorder(
         with suppress(Exception):
             if proc.stderr is not None:
                 proc.stderr.close()
+        # 5. Remove published preview and leftover temp files.
+        if preview_enabled:
+            with suppress(Exception):
+                cleanup_preview_files(target.parent, preview_filename=preview_filename)

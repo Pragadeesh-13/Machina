@@ -1847,14 +1847,19 @@ def build_sprint_graph(
             task_id=task_id,
         )
 
-        # Defer PR/video and Beyonder's 2-pass quality/slop review to `finalize_run_node`
+        # Defer PR/video and Beyonder's quality/slop review to `finalize_run_node`
         # so Visual Verification + PR Video runs on the full merged feature first, and
         # Beyonder then reviews every line (including any visual bugfixes) before the PR opens.
-        max_merge_attempts = 3  # 1 initial merge + up to 2 Beyonder conflict-resolution retries
+        # Infinite Beyonder recovery loop: whatever merge conflict or integration-check error
+        # occurs, Beyonder steps in to fix it until merge succeeds or the user aborts.
         conflict_retry_error = ""
         merge: dict[str, Any] = {}
+        merge_attempt = 0
         try:
-            for merge_attempt in range(1, max_merge_attempts + 1):
+            while True:
+                if await _is_aborted(run_id):
+                    raise T3ThreadCancelled(f"Machina run aborted before merge for {task_id}")
+                merge_attempt += 1
                 try:
                     async with merge_gate_lock:
                         current_tasks = await store.list_tasks(run_id)
@@ -1873,7 +1878,7 @@ def build_sprint_graph(
                         )
                     break
                 except MergeConflictError as conflict_exc:
-                    if await _is_aborted(run_id) or merge_attempt >= max_merge_attempts:
+                    if await _is_aborted(run_id):
                         raise
 
                     conflict_list = list(conflict_exc.conflicting_files or [])
@@ -1883,7 +1888,7 @@ def build_sprint_graph(
                     await _update_task_status(
                         run_id,
                         task_id,
-                        f"Merge conflict ({files_label}) — Beyonder resolving (pass {merge_attempt}/{max_merge_attempts - 1})…",
+                        f"Merge conflict ({files_label}) — Beyonder resolving (pass {merge_attempt})…",
                     )
                     await _append_beyonder_status(
                         run_id,
@@ -1978,12 +1983,6 @@ def build_sprint_graph(
                                 "Unresolved conflict markers remained in: "
                                 + ", ".join(remaining)
                             )
-                            if merge_attempt >= max_merge_attempts - 1:
-                                raise MergeConflictError(
-                                    conflict_exc.branch_name,
-                                    conflict_exc.target_branch,
-                                    remaining,
-                                ) from conflict_exc
                             continue
 
                     # Re-verify the conflict-resolved worktree in Docker DoD before retrying merge.
@@ -2018,19 +2017,115 @@ def build_sprint_graph(
                         )
                         await store.record_gate_run(reverify_gate)
                         if not reverify_gate.passed:
-                            trace_snip = str(reverify_gate.sanitized_trace or "")[:600]
+                            trace_snip = str(reverify_gate.sanitized_trace or "")[:1200]
                             conflict_retry_error = (
                                 "Docker DoD failed after resolving merge conflict:\n"
                                 f"{trace_snip}"
                             )
-                            raise RuntimeError(
-                                f"DoD verification failed after merge conflict resolution: {trace_snip[:240]}"
-                            ) from conflict_exc
+                            continue
                     await _append_beyonder_status(
                         run_id,
                         f"✓ Resolved merge conflict on {task_id} and re-verified — retrying merge.",
                         task_id=task_id,
                     )
+                except T3ThreadCancelled:
+                    raise
+                except Exception as merge_exc:
+                    if await _is_aborted(run_id):
+                        raise
+                    err_text = str(merge_exc)
+                    await _update_task_status(
+                        run_id,
+                        task_id,
+                        f"Merge/integration error — Beyonder fixing (pass {merge_attempt})…",
+                    )
+                    await _append_beyonder_status(
+                        run_id,
+                        f"Merge/integration failure on {task_id} — stepping in to fix directly…",
+                        task_id=task_id,
+                    )
+                    await _event(
+                        run_id,
+                        "orchestrator_integration_recovery",
+                        {
+                            "attempt": merge_attempt,
+                            "error": err_text[:1200],
+                            "integration_branch": run.integration_branch,
+                        },
+                        task_id=task_id,
+                    )
+                    wm = WorktreeManager(repo_path)
+                    wt_path = Path(worktree_path)
+                    fix_prompt = (
+                        f"You are **Beyonder** (Supreme Orchestrator with elevated fix authority) "
+                        f"for Machina run `{run_id}`, task `{task_id}`.\n\n"
+                        f"Merging `{task_id}` into `{run.integration_branch}` failed with the "
+                        f"following error:\n```\n{err_text[:3000]}\n```\n\n"
+                        f"Worktree path: `{wt_path}` (branch `{task_id}`).\n"
+                        "Your job:\n"
+                        "1. Diagnose the exact root cause of the merge/integration failure.\n"
+                        f"2. Fix it directly inside `{wt_path}` (you have elevated authority to "
+                        "edit any needed source or test file).\n"
+                        "3. Run the failing test/lint check to confirm it passes cleanly.\n"
+                        "4. Commit your fix cleanly on the task branch (no untracked temp files) "
+                        "and stop — Machina will immediately re-run the merge and integration check."
+                    )
+                    async with beyonder_lock:
+                        code_review_thread_id = await _get_beyonder_tid(repo_path, run_id)
+                        prev_review_run_id = ""
+                        if code_review_thread_id:
+                            with contextlib.suppress(Exception):
+                                prev_rev = await rt.snapshot(code_review_thread_id)
+                                prev_review_run_id = str(
+                                    getattr(prev_rev, "latest_run_id", "") or ""
+                                )
+                        fix_disp = await rt.dispatch(
+                            repo_path=wt_path,
+                            title=f"[beyonder {task_id}] integration fix",
+                            prompt_text=fix_prompt,
+                            existing_thread_id=code_review_thread_id or None,
+                            provider=provider,
+                            model=model,
+                            thought_option_id=thought_option_id,
+                            thought_level=thought_level,
+                        )
+                        fix_tid = str(fix_disp.thread_id or code_review_thread_id or "")
+                        if fix_tid:
+                            await _remember_beyonder_tid(run_id, fix_tid)
+                            await _set_worker(
+                                run_id,
+                                f"code-review:{task_id}",
+                                role="code_review",
+                                task_id=task_id,
+                                thread_id=fix_tid,
+                                status="running",
+                            )
+                            fix_snap = await rt.wait(
+                                fix_tid,
+                                timeout_seconds=timeout,
+                                poll_interval=poll_interval,
+                                abort_check=lambda: _is_aborted(run_id),
+                                reason=f"Machina run aborted during Beyonder integration fix for {task_id}",
+                                previous_run_id=prev_review_run_id,
+                            )
+                            await _set_worker(
+                                run_id,
+                                f"code-review:{task_id}",
+                                status=fix_snap.status,
+                            )
+                    # Commit any leftover tracked fix edits if Beyonder forgot to commit.
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            wm.commit_all,
+                            wt_path,
+                            f"machina({run_id}): beyonder integration fix for {task_id} (pass {merge_attempt})",
+                        )
+                    await _append_beyonder_status(
+                        run_id,
+                        f"✓ Applied integration fix on {task_id} (pass {merge_attempt}) — retrying merge.",
+                        task_id=task_id,
+                    )
+                    continue
         except Exception as exc:  # noqa: BLE001
             if await _is_aborted(run_id):
                 await _set_worker(run_id, task_id, status="cancelled", thread_ids=thread_ids)

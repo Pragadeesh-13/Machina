@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from machina.db.store import get_database_url
+from machina.db.store import (
+    _parse_docker_port_output,
+    get_database_url,
+    set_runtime_postgres_port,
+)
 
 DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
 DEFAULT_POSTGRES_CONTAINER = "machina-postgres"
@@ -89,6 +94,29 @@ def _output_detail(proc: subprocess.CompletedProcess[str]) -> str:
     return stderr or stdout or f"exit code {proc.returncode}"
 
 
+def find_free_port(preferred: int = DEFAULT_POSTGRES_PORT) -> int:
+    """Return `preferred` if available on localhost, else an OS-assigned free TCP port."""
+    for candidate in (preferred, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", int(candidate)))
+                return int(sock.getsockname()[1])
+        except OSError:
+            continue
+    return preferred
+
+
+def _is_port_conflict(proc: subprocess.CompletedProcess[str]) -> bool:
+    output = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+    signals = (
+        "port is already allocated",
+        "address already in use",
+        "ports are not available",
+        "failed to bind host port",
+    )
+    return any(signal in output for signal in signals)
+
+
 def _is_container_conflict(proc: subprocess.CompletedProcess[str]) -> bool:
     output = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
     signals = (
@@ -135,30 +163,52 @@ def start_postgres_service(
     settings = postgres_settings_from_url(url)
     run_proc = _invoke(postgres_run_command(settings))
     if run_proc.returncode == 0:
+        if database_url is None:
+            set_runtime_postgres_port(settings.port)
         return "run"
 
     run_detail = _output_detail(run_proc)
+    if database_url is None and _is_port_conflict(run_proc) and not _is_container_conflict(run_proc):
+        free_port = find_free_port(0)
+        dyn_settings = replace(settings, port=free_port)
+        _invoke(["docker", "rm", "-f", DEFAULT_POSTGRES_CONTAINER])
+        dyn_proc = _invoke(postgres_run_command(dyn_settings))
+        if dyn_proc.returncode == 0:
+            set_runtime_postgres_port(free_port)
+            return "run"
+        raise RuntimeError(f"docker run failed: {run_detail}; dynamic port retry failed: {_output_detail(dyn_proc)}")
+
     if not _is_container_conflict(run_proc):
         raise RuntimeError(f"docker run failed: {run_detail}")
 
     start_proc = _invoke(["docker", "start", DEFAULT_POSTGRES_CONTAINER])
     if start_proc.returncode == 0:
-        # Verify the existing container is bound to the expected host port; if it
-        # was created on an older/conflicting port (e.g. 5432), recreate it cleanly
-        # while keeping the persistent `machina_pgdata` volume intact.
         port_proc = _invoke(["docker", "port", DEFAULT_POSTGRES_CONTAINER, "5432/tcp"])
-        port_out = (port_proc.stdout or "").strip()
-        port_lines = [ln.strip() for ln in port_out.splitlines() if ln.strip()]
-        if port_proc.returncode == 0 and any(
-            ln.rsplit(":", 1)[-1].strip() == str(settings.port) for ln in port_lines
-        ):
-            return "start"
+        mapped_port = _parse_docker_port_output(port_proc.stdout or "") if port_proc.returncode == 0 else None
+        if mapped_port is not None:
+            if database_url is None:
+                # Reuse whatever dynamic host port the existing container is bound to.
+                set_runtime_postgres_port(mapped_port)
+                return "start"
+            if mapped_port == settings.port:
+                return "start"
     # Existing `machina-postgres` container failed to start (e.g. bound to an
-    # occupied port like 5432) or uses a different port -> recreate on settings.port.
+    # occupied port) or uses a different port -> recreate cleanly while keeping
+    # the persistent `machina_pgdata` volume intact.
     _invoke(["docker", "rm", "-f", DEFAULT_POSTGRES_CONTAINER])
     retry_proc = _invoke(postgres_run_command(settings))
     if retry_proc.returncode == 0:
+        if database_url is None:
+            set_runtime_postgres_port(settings.port)
         return "run"
+    if _is_port_conflict(retry_proc):
+        free_port = find_free_port(0)
+        dyn_settings = replace(settings, port=free_port)
+        _invoke(["docker", "rm", "-f", DEFAULT_POSTGRES_CONTAINER])
+        dyn_proc = _invoke(postgres_run_command(dyn_settings))
+        if dyn_proc.returncode == 0:
+            set_runtime_postgres_port(free_port)
+            return "run"
     start_detail = _output_detail(start_proc)
     retry_detail = _output_detail(retry_proc)
     raise RuntimeError(

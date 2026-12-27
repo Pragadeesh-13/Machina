@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,8 +32,79 @@ from machina.models import (
 )
 
 DEFAULT_POSTGRES_PORT = 5439
+DEFAULT_POSTGRES_CONTAINER = "machina-postgres"
 DEFAULT_DATABASE_URL = f"postgresql://machina:machina@localhost:{DEFAULT_POSTGRES_PORT}/machina"
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+
+_DISCOVERED_PORT_CACHE: tuple[float, int | None] | None = None
+_DISCOVERED_PORT_TTL_SECONDS = 15.0
+
+
+def _parse_docker_port_output(stdout: str) -> int | None:
+    """Extract the host TCP port from `docker port <container> 5432/tcp` output."""
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        candidate = line.rsplit(":", 1)[-1].strip()
+        if candidate.isdigit():
+            port = int(candidate)
+            if 1 <= port <= 65535:
+                return port
+    return None
+
+
+def set_runtime_postgres_port(port: int) -> None:
+    """Record the dynamically selected/discovered PostgreSQL host port for this process."""
+    global _DISCOVERED_PORT_CACHE
+    clean = int(port)
+    if 1 <= clean <= 65535:
+        os.environ["MACHINA_PG_PORT"] = str(clean)
+        _DISCOVERED_PORT_CACHE = (time.monotonic(), clean)
+
+
+def invalidate_postgres_port_cache() -> None:
+    """Clear the cached dynamically discovered PostgreSQL port."""
+    global _DISCOVERED_PORT_CACHE
+    _DISCOVERED_PORT_CACHE = None
+
+
+def discover_running_postgres_port(
+    container: str = DEFAULT_POSTGRES_CONTAINER,
+    *,
+    force_refresh: bool = False,
+) -> int | None:
+    """Dynamically query Docker for the actual host port mapped to `machina-postgres`."""
+    global _DISCOVERED_PORT_CACHE
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and container == DEFAULT_POSTGRES_CONTAINER
+        and _DISCOVERED_PORT_CACHE is not None
+        and (now - _DISCOVERED_PORT_CACHE[0]) < _DISCOVERED_PORT_TTL_SECONDS
+    ):
+        return _DISCOVERED_PORT_CACHE[1]
+
+    port: int | None = None
+    try:
+        proc = subprocess.run(
+            ["docker", "port", container, "5432/tcp"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            port = _parse_docker_port_output(proc.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        port = None
+
+    if container == DEFAULT_POSTGRES_CONTAINER:
+        _DISCOVERED_PORT_CACHE = (now, port)
+    return port
 
 
 def get_database_url() -> str:
@@ -41,6 +114,9 @@ def get_database_url() -> str:
     env_port = os.environ.get("MACHINA_PG_PORT", "").strip()
     if env_port.isdigit():
         return f"postgresql://machina:machina@localhost:{env_port}/machina"
+    discovered = discover_running_postgres_port()
+    if discovered is not None:
+        return f"postgresql://machina:machina@localhost:{discovered}/machina"
     return DEFAULT_DATABASE_URL
 
 

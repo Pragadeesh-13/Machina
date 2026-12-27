@@ -215,3 +215,47 @@ def test_start_postgres_service_non_conflict_failure_does_not_start(tmp_path: Pa
 
     assert len(docker.calls) == 1
     assert docker.calls[0][0] == run_cmd
+
+
+def test_dynamic_postgres_port_discovery_and_conflict_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no explicit URL is set, Machina dynamically discovers or allocates a free Postgres port."""
+    from machina.db import store as store_mod
+
+    monkeypatch.delenv("MACHINA_DATABASE_URL", raising=False)
+    monkeypatch.delenv("MACHINA_PG_PORT", raising=False)
+    store_mod.invalidate_postgres_port_cache()
+
+    # 1. Dynamic discovery of a running container bound to a custom port (5447).
+    monkeypatch.setattr(
+        store_mod,
+        "discover_running_postgres_port",
+        lambda container="machina-postgres", force_refresh=False: 5447,
+    )
+    assert store_mod.get_database_url() == "postgresql://machina:machina@localhost:5447/machina"
+
+    # 2. Automatic OS-assigned free port when default port is already allocated.
+    monkeypatch.setattr(
+        store_mod,
+        "discover_running_postgres_port",
+        lambda container="machina-postgres", force_refresh=False: None,
+    )
+    from machina import postgres_bootstrap as pb
+
+    monkeypatch.setattr(pb, "find_free_port", lambda preferred=0: 56789)
+    default_cmd = postgres_run_command(postgres_settings_from_url(store_mod.DEFAULT_DATABASE_URL))
+    rm_cmd = ["docker", "rm", "-f", "machina-postgres"]
+    dyn_cmd = postgres_run_command(
+        postgres_settings_from_url("postgresql://machina:machina@localhost:56789/machina")
+    )
+    docker = FakeDocker(
+        [
+            _completed(default_cmd, 125, stderr="Bind for 0.0.0.0:5439 failed: port is already allocated"),
+            _completed(rm_cmd, 0),
+            _completed(dyn_cmd, 0),
+        ]
+    )
+    result = start_postgres_service(tmp_path, run_fn=docker)
+    assert result == "run"
+    assert store_mod.get_database_url() == "postgresql://machina:machina@localhost:56789/machina"

@@ -26,9 +26,18 @@ printf "Installing Machina...\n"
 uv tool install --force --python ">=3.11" --from "git+https://github.com/Pragadeesh-13/Machina.git" machina
 uv tool update-shell >/dev/null 2>&1 || true
 
+# 3b. Verify strict native Sixel preview dependencies (no half-block fallback)
+TOOL_PY="$HOME/.local/share/uv/tools/machina/bin/python"
+if [ -x "$TOOL_PY" ]; then
+  printf "Verifying Sixel preview dependencies (Pillow, textual-image)...\n"
+  "$TOOL_PY" -c "import PIL; from textual_image.widget import SixelImage" || {
+    printf "ERROR: Missing required Sixel dependency (Pillow / textual-image). Half-block fallback is disabled.\n" >&2
+    exit 1
+  }
+fi
+
 # 4. Install Playwright Chromium browser for PR demo video recording (best-effort)
 printf "Installing Playwright Chromium browser...\n"
-TOOL_PY="$HOME/.local/share/uv/tools/machina/bin/python"
 if [ -x "$TOOL_PY" ]; then
   "$TOOL_PY" -m playwright install chromium >/dev/null 2>&1 || true
 fi

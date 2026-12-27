@@ -451,28 +451,83 @@ def _tokenize_label(value: str) -> set[str]:
     return {tok for tok in re.split(r"[^a-z0-9]+", spaced.lower()) if tok}
 
 
+_THINKING_KEYWORDS: tuple[str, ...] = ("thinking", "reasoning", "thought")
+_USER_KINDS: frozenset[str] = frozenset({"user", "user_message", "prompt"})
+_ASSISTANT_KINDS: frozenset[str] = frozenset(
+    {"assistant", "assistant_message", "message", "reply"}
+)
+_ERROR_KINDS: frozenset[str] = frozenset({"error", "tool_error"})
+_ERROR_STATUSES: frozenset[str] = frozenset({"error", "failed"})
+_NON_ERROR_EXPLICIT_KINDS: frozenset[str] = frozenset({"assistant", "user", "command"})
+_TOOL_KIND_TOKENS: frozenset[str] = frozenset(
+    {"tool", "call", "command", "exec", "execute", "read", "search", "grep"}
+)
+_TOOL_KIND_SUBSTRINGS: tuple[str, ...] = ("tool", "call", "command", "grep", "search")
+_READ_SUBSTRINGS: tuple[str, ...] = ("list_dir", "read_file", "read_resource")
+_READ_TOKENS: frozenset[str] = frozenset({"read", "open", "view", "cat", "glob"})
+_SEARCH_SUBSTRINGS: tuple[str, ...] = ("web_search", "list_files", "grep", "search")
+_SEARCH_TOKENS: frozenset[str] = frozenset({"search", "grep", "find"})
+_COMMAND_SUBSTRINGS: tuple[str, ...] = ("run_command", "powershell", "command", "terminal")
+_COMMAND_TOKENS: frozenset[str] = frozenset(
+    {"command", "shell", "bash", "terminal", "exec", "execute", "powershell"}
+)
+_STATUS_SUBSTRINGS: tuple[str, ...] = ("status", "progress", "state", "system", "turn")
+_TEXT_FIELD_KEYS: tuple[str, ...] = (
+    "text",
+    "content",
+    "reasoning",
+    "output",
+    "message",
+    "delta",
+    "error",
+)
+_DICT_TEXT_KEYS: tuple[str, ...] = ("message", "text", "reasoning", "output", "content")
+_TITLE_FIELD_KEYS: tuple[str, ...] = ("title", "label", "summary")
+_TOOL_NAME_KEYS: tuple[str, ...] = ("toolName", "tool_name", "tool")
+_TIMESTAMP_KEYS: tuple[str, ...] = ("timestamp", "createdAt", "created_at")
+_TOOL_TITLE_KEYS: dict[str, tuple[str, ...]] = {
+    "read": ("Path", "path", "file_path", "filePath", "uri"),
+    "search": ("query", "Query", "pattern", "Pattern", "regex", "glob"),
+    "command": ("CommandLine", "command", "cmd", "script"),
+}
+
+
+def _first_nonempty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        candidate = mapping.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
+
+
+def _extract_list_activity_text(items: list[Any]) -> str:
+    parts = [
+        extracted
+        for entry in items
+        if (extracted := _extract_activity_text(entry)) and extracted.strip()
+    ]
+    return "\n".join(parts)
+
+
 def _extract_activity_text(value: Any) -> str:
-    if value is None:
-        return ""
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
-        for key in ("message", "text", "reasoning", "output", "content"):
+        for key in _DICT_TEXT_KEYS:
             candidate = value.get(key)
             if isinstance(candidate, str) and candidate.strip():
                 return candidate
         return ""
     if isinstance(value, list):
-        parts: list[str] = []
-        for entry in value:
-            if isinstance(entry, str):
-                if entry.strip():
-                    parts.append(entry)
-            elif isinstance(entry, dict):
-                extracted = _extract_activity_text(entry)
-                if extracted.strip():
-                    parts.append(extracted)
-        return "\n".join(parts)
+        return _extract_list_activity_text(value)
+    return ""
+
+
+def _extract_item_text(raw_item: dict[str, Any]) -> str:
+    for key in _TEXT_FIELD_KEYS:
+        extracted = _extract_activity_text(raw_item.get(key))
+        if extracted.strip():
+            return extracted
     return ""
 
 
@@ -488,27 +543,46 @@ def _compact_snippet(value: Any, *, max_len: int = 120) -> str:
 
 
 def _extract_tool_title_snippet(kind: str, raw_item: dict[str, Any]) -> str:
-    args_dict: dict[str, Any] | None = None
-    for key in ("arguments", "input", "params"):
-        candidate = raw_item.get(key)
-        if isinstance(candidate, dict):
-            args_dict = candidate
-            break
-    if not args_dict:
+    keys = _TOOL_TITLE_KEYS.get(kind)
+    if not keys:
         return ""
-    if kind == "read":
-        keys = ("Path", "path", "file_path", "filePath", "uri")
-    elif kind == "search":
-        keys = ("query", "Query", "pattern", "Pattern", "regex", "glob")
-    elif kind == "command":
-        keys = ("CommandLine", "command", "cmd", "script")
-    else:
+    args_dict = next(
+        (raw_item[key] for key in ("arguments", "input", "params") if isinstance(raw_item.get(key), dict)),
+        None,
+    )
+    if not args_dict:
         return ""
     for key in keys:
         snippet = _compact_snippet(args_dict.get(key))
         if snippet:
             return snippet
     return ""
+
+
+def _is_error_entry(raw_kind: str, raw_role: str, status: str) -> bool:
+    if raw_kind in _ERROR_KINDS or raw_role == "error":
+        return True
+    return status in _ERROR_STATUSES and raw_kind not in _NON_ERROR_EXPLICIT_KINDS
+
+
+def _classify_tool_kind(raw_kind: str, tool_name: str) -> str | None:
+    kind_tokens = _tokenize_label(raw_kind)
+    is_tool = (
+        bool(tool_name)
+        or bool(kind_tokens & _TOOL_KIND_TOKENS)
+        or any(sub in raw_kind for sub in _TOOL_KIND_SUBSTRINGS)
+    )
+    if not is_tool:
+        return None
+    all_tokens = kind_tokens | _tokenize_label(tool_name)
+    combined = f"{tool_name} {raw_kind}".lower()
+    if any(sub in combined for sub in _READ_SUBSTRINGS) or (all_tokens & _READ_TOKENS):
+        return "read"
+    if any(sub in combined for sub in _SEARCH_SUBSTRINGS) or (all_tokens & _SEARCH_TOKENS):
+        return "search"
+    if any(sub in combined for sub in _COMMAND_SUBSTRINGS) or (all_tokens & _COMMAND_TOKENS):
+        return "command"
+    return "tool"
 
 
 def _classify_activity_kind(
@@ -518,87 +592,18 @@ def _classify_activity_kind(
     status: str,
 ) -> tuple[str, bool]:
     """Return `(kind, matched_explicit_rule)` for a raw activity entry."""
-    # 2. Explicit error
-    if (
-        raw_kind in {"error", "tool_error"}
-        or raw_role == "error"
-        or (
-            status in {"error", "failed"}
-            and raw_kind not in {"assistant", "user", "command"}
-        )
-    ):
+    if _is_error_entry(raw_kind, raw_role, status):
         return "error", True
-
-    # 3. Reasoning / thinking
-    if any(
-        tok in raw_kind or tok in raw_role
-        for tok in ("thinking", "reasoning", "thought")
-    ):
+    if any(tok in raw_kind or tok in raw_role for tok in _THINKING_KEYWORDS):
         return "thinking", True
-
-    # 4. User message
-    if raw_role == "user" or raw_kind in {"user", "user_message", "prompt"}:
+    if raw_role == "user" or raw_kind in _USER_KINDS:
         return "user", True
-
-    # 5. Assistant message (only when no tool name)
-    if (
-        raw_role == "assistant"
-        or raw_kind in {"assistant", "assistant_message", "message", "reply"}
-    ) and not tool_name:
+    if not tool_name and (raw_role == "assistant" or raw_kind in _ASSISTANT_KINDS):
         return "assistant", True
-
-    # 6. Tool call / result
-    kind_tokens = _tokenize_label(raw_kind)
-    tool_tokens = _tokenize_label(tool_name)
-    all_tokens = kind_tokens | tool_tokens
-    combined_lower = f"{tool_name} {raw_kind}".lower()
-    is_tool = bool(tool_name) or bool(
-        kind_tokens
-        & {
-            "tool",
-            "call",
-            "command",
-            "exec",
-            "execute",
-            "read",
-            "search",
-            "grep",
-        }
-    ) or any(tok in raw_kind for tok in ("tool", "call", "command", "grep", "search"))
-    if is_tool:
-        if (
-            "list_dir" in combined_lower
-            or "read_file" in combined_lower
-            or "read_resource" in combined_lower
-            or bool(all_tokens & {"read", "open", "view", "cat", "glob"})
-        ):
-            return "read", True
-        if (
-            "web_search" in combined_lower
-            or "list_files" in combined_lower
-            or "grep" in combined_lower
-            or "search" in combined_lower
-            or bool(all_tokens & {"search", "grep", "find"})
-        ):
-            return "search", True
-        if (
-            "run_command" in combined_lower
-            or "powershell" in combined_lower
-            or "command" in combined_lower
-            or "terminal" in combined_lower
-            or bool(all_tokens & {"command", "shell", "bash", "terminal", "exec", "execute", "powershell"})
-        ):
-            return "command", True
-        return "tool", True
-
-    # 7. Status / lifecycle
-    if any(
-        tok in raw_kind
-        for tok in ("status", "progress", "state", "system", "turn")
-    ):
+    if (tool_kind := _classify_tool_kind(raw_kind, tool_name)) is not None:
+        return tool_kind, True
+    if any(tok in raw_kind for tok in _STATUS_SUBSTRINGS):
         return "status", True
-
-    # 8. Fallback
     return "status", False
 
 
@@ -613,48 +618,23 @@ def normalize_t3_activity_item(
 
     parsed_pos = _coerce_int(raw_item.get("position"))
     position = parsed_pos if parsed_pos is not None else fallback_position
-
     raw_id = raw_item.get("itemId") or raw_item.get("id")
-    item_id = str(raw_id).strip() if raw_id is not None else ""
-    if not item_id:
-        item_id = f"pos-{position}"
+    item_id = (str(raw_id).strip() if raw_id is not None else "") or f"pos-{position}"
 
     raw_kind = str(raw_item.get("kind") or raw_item.get("type") or "").strip().lower()
     raw_role = str(raw_item.get("role") or "").strip().lower()
-    tool_name = str(
-        raw_item.get("toolName")
-        or raw_item.get("tool_name")
-        or raw_item.get("tool")
-        or ""
-    ).strip()
+    tool_name = _first_nonempty_str(raw_item, _TOOL_NAME_KEYS)
     status = str(raw_item.get("status") or "").strip().lower()
-    timestamp = str(
-        raw_item.get("timestamp")
-        or raw_item.get("createdAt")
-        or raw_item.get("created_at")
-        or ""
-    ).strip()
+    timestamp = _first_nonempty_str(raw_item, _TIMESTAMP_KEYS)
     truncated = bool(raw_item.get("truncated") or raw_item.get("nextTextOffset"))
 
-    kind, matched_explicit = _classify_activity_kind(
-        raw_kind, raw_role, tool_name, status
+    kind, matched_explicit = _classify_activity_kind(raw_kind, raw_role, tool_name, status)
+    text = _extract_item_text(raw_item)
+    title = (
+        _first_nonempty_str(raw_item, _TITLE_FIELD_KEYS)
+        or _extract_tool_title_snippet(kind, raw_item)
+        or tool_name
     )
-
-    text = ""
-    for key in ("text", "content", "reasoning", "output", "message", "delta", "error"):
-        extracted = _extract_activity_text(raw_item.get(key))
-        if extracted.strip():
-            text = extracted
-            break
-
-    title = ""
-    for key in ("title", "label", "summary"):
-        candidate = raw_item.get(key)
-        if isinstance(candidate, str) and candidate.strip():
-            title = candidate.strip()
-            break
-    if not title:
-        title = _extract_tool_title_snippet(kind, raw_item) or tool_name
 
     if not matched_explicit and not (title or text or tool_name):
         return None
@@ -673,6 +653,38 @@ def normalize_t3_activity_item(
     )
 
 
+def _get_camel_or_snake(
+    primary: dict[str, Any],
+    fallback: dict[str, Any],
+    camel: str,
+    snake: str,
+) -> Any:
+    for obj in (primary, fallback):
+        if obj.get(camel) is not None:
+            return obj[camel]
+        if obj.get(snake) is not None:
+            return obj[snake]
+        if obj is fallback:
+            break
+    return None
+
+
+def _parse_activity_items(
+    raw_entries: list[Any],
+    after_position: int,
+) -> list[T3ActivityItem]:
+    items: list[T3ActivityItem] = []
+    for idx, entry in enumerate(raw_entries):
+        explicit_pos = _coerce_int(entry.get("position")) if isinstance(entry, dict) else None
+        item = normalize_t3_activity_item(entry, fallback_position=idx)
+        if item is None:
+            continue
+        if after_position >= 0 and explicit_pos is not None and explicit_pos <= after_position:
+            continue
+        items.append(item)
+    return items
+
+
 def parse_t3_activity_payload(
     thread_id: str,
     payload: dict[str, Any],
@@ -689,65 +701,29 @@ def parse_t3_activity_payload(
             source=source,
         )
 
-    thread_obj = (
-        payload.get("thread") if isinstance(payload.get("thread"), dict) else payload
-    )
+    thread_obj = payload["thread"] if isinstance(payload.get("thread"), dict) else payload
     thread_status = (
-        str(thread_obj.get("status") or payload.get("status") or "unknown")
-        .strip()
-        .lower()
+        str(thread_obj.get("status") or payload.get("status") or "unknown").strip().lower()
         or "unknown"
     )
-    raw_run_id = (
-        thread_obj.get("activeRunId")
-        if thread_obj.get("activeRunId") is not None
-        else thread_obj.get("active_run_id")
-    )
-    if raw_run_id is None and thread_obj is not payload:
-        raw_run_id = (
-            payload.get("activeRunId")
-            if payload.get("activeRunId") is not None
-            else payload.get("active_run_id")
-        )
+    raw_run_id = _get_camel_or_snake(thread_obj, payload, "activeRunId", "active_run_id")
     active_run_id = str(raw_run_id or "").strip() or None
     waiting_for_input = bool(
-        thread_obj.get("waitingForInput")
-        or thread_obj.get("waiting_for_input")
-        or payload.get("waitingForInput")
-        or payload.get("waiting_for_input")
+        _get_camel_or_snake(thread_obj, payload, "waitingForInput", "waiting_for_input")
     )
 
-    raw_entries: list[Any] = []
-    for key in ("items", "activity", "events", "messages"):
-        candidate = payload.get(key)
-        if isinstance(candidate, list):
-            raw_entries = candidate
-            break
+    raw_entries = next(
+        (payload[key] for key in ("items", "activity", "events", "messages") if isinstance(payload.get(key), list)),
+        [],
+    )
+    items = _parse_activity_items(raw_entries, after_position)
 
-    items: list[T3ActivityItem] = []
-    for idx, entry in enumerate(raw_entries):
-        explicit_pos = (
-            _coerce_int(entry.get("position")) if isinstance(entry, dict) else None
-        )
-        item = normalize_t3_activity_item(entry, fallback_position=idx)
-        if item is None:
-            continue
-        if (
-            after_position >= 0
-            and explicit_pos is not None
-            and explicit_pos <= after_position
-        ):
-            continue
-        items.append(item)
-
-    explicit_next = _coerce_int(payload.get("nextPosition"))
-    if explicit_next is None:
-        explicit_next = _coerce_int(payload.get("next_position"))
-    if explicit_next is not None:
-        next_position = explicit_next
-    else:
-        next_position = max([after_position, *(it.position for it in items)])
-
+    explicit_next = _coerce_int(_get_camel_or_snake(payload, payload, "nextPosition", "next_position"))
+    next_position = (
+        explicit_next
+        if explicit_next is not None
+        else max([after_position, *(it.position for it in items)])
+    )
     has_more = bool(payload.get("hasMore") or payload.get("has_more"))
     return T3ActivityPage(
         thread_id=clean_id,
@@ -768,14 +744,7 @@ def merge_t3_activity_items(
     """Merge activity items in place by `item_id`, ordered by `(position, insertion_index)`."""
     by_id: dict[str, tuple[int, T3ActivityItem]] = {}
     order_seq = 0
-    for item in existing:
-        if item.item_id in by_id:
-            prev_idx, _ = by_id[item.item_id]
-            by_id[item.item_id] = (prev_idx, item)
-        else:
-            by_id[item.item_id] = (order_seq, item)
-            order_seq += 1
-    for item in incoming:
+    for item in (*existing, *incoming):
         if item.item_id in by_id:
             prev_idx, _ = by_id[item.item_id]
             by_id[item.item_id] = (prev_idx, item)
@@ -784,6 +753,306 @@ def merge_t3_activity_items(
             order_seq += 1
     ordered = sorted(by_id.values(), key=lambda pair: (pair[1].position, pair[0]))
     return [pair[1] for pair in ordered]
+
+
+def _run_t3_cmd(
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+    args: list[str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    return run_fn(
+        args,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _issue_read_token(
+    t3_bin: str,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+    timeout: float,
+) -> tuple[str, str, str | None]:
+    issue = _run_t3_cmd(
+        run_fn,
+        [
+            t3_bin,
+            "auth",
+            "session",
+            "issue",
+            "--json",
+            "--scope",
+            "orchestration:read",
+            "--ttl",
+            "1m",
+            "--subject",
+            "mcp-client",
+            "--label",
+            "machina-ask-read",
+        ],
+        timeout,
+    )
+    if issue.returncode != 0:
+        err = (
+            (issue.stderr or issue.stdout or "").strip()
+            or f"t3 auth session issue exited with code {issue.returncode}"
+        )
+        return "", "", err
+    issue_data = _parse_json_object(issue.stdout or "")
+    token = str(issue_data.get("token") or "").strip()
+    session_id = str(issue_data.get("sessionId") or "").strip()
+    return token, session_id, None
+
+
+def _revoke_read_token(
+    t3_bin: str,
+    session_id: str,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+    timeout: float,
+) -> None:
+    if not session_id:
+        return
+    with suppress(Exception):
+        _run_t3_cmd(
+            run_fn,
+            [t3_bin, "auth", "session", "revoke", session_id],
+            min(timeout, 3.0),
+        )
+
+
+def _parse_mcp_activity_response(
+    clean_id: str,
+    body: str,
+    clamped_after: int,
+) -> tuple[T3ActivityPage | None, str | None]:
+    """Return `(page, fallback_error)` from an MCP `t3_thread_read` response body."""
+    payload = _parse_json_object(body)
+    if not payload and (body or "").strip():
+        return (
+            T3ActivityPage(
+                thread_id=clean_id,
+                next_position=clamped_after,
+                source="mcp",
+                error="Malformed JSON in MCP response",
+            ),
+            None,
+        )
+    res_obj = payload.get("result")
+    meta_err = (
+        isinstance(res_obj, dict)
+        and isinstance(res_obj.get("_meta"), dict)
+        and bool(res_obj["_meta"].get("website.effect/toolError"))
+    )
+    if payload.get("error") or meta_err or (isinstance(res_obj, dict) and res_obj.get("isError")):
+        return None, "MCP t3_thread_read returned an error"
+
+    parsed = _extract_tool_json(payload)
+    if not parsed and isinstance(res_obj, dict):
+        content = res_obj.get("content")
+        has_nonempty_text = isinstance(content, list) and any(
+            isinstance(entry, dict)
+            and isinstance(entry.get("text"), str)
+            and entry["text"].strip()
+            for entry in content
+        )
+        if has_nonempty_text:
+            return (
+                T3ActivityPage(
+                    thread_id=clean_id,
+                    next_position=clamped_after,
+                    source="mcp",
+                    error="Malformed JSON in MCP tool content",
+                ),
+                None,
+            )
+    return (
+        parse_t3_activity_payload(
+            clean_id,
+            parsed,
+            after_position=clamped_after,
+            source="mcp",
+        ),
+        None,
+    )
+
+
+def _mcp_call_thread_read(
+    requester: Callable[..., tuple[int, dict[str, str], str]],
+    mcp_url: str,
+    base_headers: dict[str, str],
+    *,
+    clean_id: str,
+    clamped_after: int,
+    clamped_limit: int,
+    clamped_max_chars: int,
+    timeout: float,
+    session_state: dict[str, str],
+) -> tuple[T3ActivityPage | None, str | None]:
+    """Initialize MCP session and call `t3_thread_read`.
+
+    Records `mcp_session_id` in `session_state` immediately so caller `finally`
+    cleanup always runs even when `tools/call` raises.
+    """
+    init_status, response_headers, _ = requester(
+        "POST",
+        mcp_url,
+        dict(base_headers),
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "machina", "version": "1.0"},
+            },
+        },
+        timeout=timeout,
+    )
+    if init_status >= 400:
+        return None, f"MCP initialize returned HTTP {init_status}"
+
+    mcp_session_id = response_headers.get("mcp-session-id", "")
+    session_state["mcp_session_id"] = mcp_session_id
+    session_headers = dict(base_headers)
+    if mcp_session_id:
+        session_headers["mcp-session-id"] = mcp_session_id
+    with suppress(Exception):
+        requester(
+            "POST",
+            mcp_url,
+            dict(session_headers),
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            timeout=timeout,
+        )
+    resp_status, _, body = requester(
+        "POST",
+        mcp_url,
+        dict(session_headers),
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "t3_thread_read",
+                "arguments": {
+                    "threadId": clean_id,
+                    "view": "activity",
+                    "afterPosition": clamped_after,
+                    "limit": clamped_limit,
+                    "maxCharsPerItem": clamped_max_chars,
+                },
+            },
+        },
+        timeout=timeout,
+    )
+    if resp_status >= 400:
+        return None, f"MCP t3_thread_read returned HTTP {resp_status}"
+    return _parse_mcp_activity_response(clean_id, body, clamped_after)
+
+
+def _read_t3_thread_activity_mcp(
+    origin: str,
+    t3_bin: str,
+    *,
+    clean_id: str,
+    clamped_after: int,
+    clamped_limit: int,
+    clamped_max_chars: int,
+    timeout: float,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+    request_fn: Callable[..., tuple[int, dict[str, str], str]] | None,
+) -> tuple[T3ActivityPage | None, str | None]:
+    issued_session_id = ""
+    session_state = {"mcp_session_id": ""}
+    requester = request_fn or _default_mcp_request
+    mcp_url = f"{origin}/mcp"
+    base_headers: dict[str, str] = {}
+    try:
+        token, issued_session_id, err = _issue_read_token(t3_bin, run_fn, timeout)
+        if err or not token:
+            return None, err
+        base_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {token}",
+        }
+        return _mcp_call_thread_read(
+            requester,
+            mcp_url,
+            base_headers,
+            clean_id=clean_id,
+            clamped_after=clamped_after,
+            clamped_limit=clamped_limit,
+            clamped_max_chars=clamped_max_chars,
+            timeout=timeout,
+            session_state=session_state,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc) or type(exc).__name__
+    finally:
+        mcp_session_id = session_state["mcp_session_id"]
+        if mcp_session_id:
+            with suppress(Exception):
+                close_headers = dict(base_headers)
+                close_headers["mcp-session-id"] = mcp_session_id
+                requester("DELETE", mcp_url, close_headers, None, timeout=min(timeout, 3.0))
+        _revoke_read_token(t3_bin, issued_session_id, run_fn, timeout)
+
+
+def _read_t3_thread_activity_cli(
+    t3_bin: str,
+    clean_id: str,
+    clamped_after: int,
+    timeout: float,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+    mcp_error: str | None,
+) -> T3ActivityPage:
+    try:
+        proc = _run_t3_cmd(
+            run_fn,
+            [t3_bin, "thread", "show", "--json", "--messages", "50", clean_id],
+            timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return T3ActivityPage(
+            thread_id=clean_id,
+            next_position=clamped_after,
+            source="none",
+            error=str(exc) or type(exc).__name__,
+        )
+
+    if proc.returncode != 0:
+        raw_err = (proc.stderr or proc.stdout or "").strip()
+        err_msg = raw_err or f"t3 thread show exited with code {proc.returncode}"
+        if mcp_error and not raw_err:
+            err_msg = f"{mcp_error}; {err_msg}"
+        return T3ActivityPage(
+            thread_id=clean_id,
+            next_position=clamped_after,
+            source="none",
+            error=err_msg,
+        )
+
+    stdout_text = proc.stdout or ""
+    parsed_cli = _parse_json_object(stdout_text)
+    if not parsed_cli and stdout_text.strip():
+        return T3ActivityPage(
+            thread_id=clean_id,
+            next_position=clamped_after,
+            source="cli",
+            error="Malformed JSON in CLI output",
+        )
+    return parse_t3_activity_payload(
+        clean_id,
+        parsed_cli,
+        after_position=clamped_after,
+        source="cli",
+    )
 
 
 def read_t3_thread_activity(
@@ -822,225 +1091,25 @@ def read_t3_thread_activity(
     origin = _t3_origin()
     mcp_error: str | None = None
     if origin:
-        token = ""
-        issued_session_id = ""
-        mcp_session_id = ""
-        requester = request_fn or _default_mcp_request
-        mcp_url = f"{origin}/mcp"
-        base_headers: dict[str, str] = {}
-        try:
-            issue = run_fn(
-                [
-                    t3_bin,
-                    "auth",
-                    "session",
-                    "issue",
-                    "--json",
-                    "--scope",
-                    "orchestration:read",
-                    "--ttl",
-                    "1m",
-                    "--subject",
-                    "mcp-client",
-                    "--label",
-                    "machina-ask-read",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=timeout,
-            )
-            if issue.returncode == 0:
-                issue_data = _parse_json_object(issue.stdout or "")
-                token = str(issue_data.get("token") or "").strip()
-                issued_session_id = str(issue_data.get("sessionId") or "").strip()
-            else:
-                mcp_error = (
-                    (issue.stderr or issue.stdout or "").strip()
-                    or f"t3 auth session issue exited with code {issue.returncode}"
-                )
-
-            if token:
-                base_headers = {
-                    "Content-Type": "application/json",
-                    "Accept": "application/json, text/event-stream",
-                    "Authorization": f"Bearer {token}",
-                }
-                init_status, response_headers, _ = requester(
-                    "POST",
-                    mcp_url,
-                    dict(base_headers),
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2025-06-18",
-                            "capabilities": {},
-                            "clientInfo": {"name": "machina", "version": "1.0"},
-                        },
-                    },
-                    timeout=timeout,
-                )
-                if init_status >= 400:
-                    mcp_error = f"MCP initialize returned HTTP {init_status}"
-                else:
-                    mcp_session_id = response_headers.get("mcp-session-id", "")
-                    session_headers = dict(base_headers)
-                    if mcp_session_id:
-                        session_headers["mcp-session-id"] = mcp_session_id
-                    with suppress(Exception):
-                        requester(
-                            "POST",
-                            mcp_url,
-                            dict(session_headers),
-                            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                            timeout=timeout,
-                        )
-                    resp_status, _, body = requester(
-                        "POST",
-                        mcp_url,
-                        dict(session_headers),
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 2,
-                            "method": "tools/call",
-                            "params": {
-                                "name": "t3_thread_read",
-                                "arguments": {
-                                    "threadId": clean_id,
-                                    "view": "activity",
-                                    "afterPosition": clamped_after,
-                                    "limit": clamped_limit,
-                                    "maxCharsPerItem": clamped_max_chars,
-                                },
-                            },
-                        },
-                        timeout=timeout,
-                    )
-                    if resp_status >= 400:
-                        mcp_error = f"MCP t3_thread_read returned HTTP {resp_status}"
-                    else:
-                        payload = _parse_json_object(body)
-                        if not payload and (body or "").strip():
-                            return T3ActivityPage(
-                                thread_id=clean_id,
-                                next_position=clamped_after,
-                                source="mcp",
-                                error="Malformed JSON in MCP response",
-                            )
-                        res_obj = payload.get("result")
-                        meta_err = (
-                            isinstance(res_obj, dict)
-                            and isinstance(res_obj.get("_meta"), dict)
-                            and bool(res_obj["_meta"].get("website.effect/toolError"))
-                        )
-                        is_error = bool(
-                            payload.get("error")
-                            or meta_err
-                            or (isinstance(res_obj, dict) and res_obj.get("isError"))
-                        )
-                        if is_error:
-                            mcp_error = "MCP t3_thread_read returned an error"
-                        else:
-                            parsed = _extract_tool_json(payload)
-                            if not parsed and isinstance(res_obj, dict):
-                                content = res_obj.get("content")
-                                has_nonempty_text = isinstance(content, list) and any(
-                                    isinstance(entry, dict)
-                                    and isinstance(entry.get("text"), str)
-                                    and entry["text"].strip()
-                                    for entry in content
-                                )
-                                if has_nonempty_text:
-                                    return T3ActivityPage(
-                                        thread_id=clean_id,
-                                        next_position=clamped_after,
-                                        source="mcp",
-                                        error="Malformed JSON in MCP tool content",
-                                    )
-                            return parse_t3_activity_payload(
-                                clean_id,
-                                parsed,
-                                after_position=clamped_after,
-                                source="mcp",
-                            )
-        except Exception as exc:  # noqa: BLE001
-            mcp_error = str(exc) or type(exc).__name__
-        finally:
-            if mcp_session_id:
-                with suppress(Exception):
-                    close_headers = dict(base_headers)
-                    close_headers["mcp-session-id"] = mcp_session_id
-                    requester(
-                        "DELETE",
-                        mcp_url,
-                        close_headers,
-                        None,
-                        timeout=min(timeout, 3.0),
-                    )
-            if issued_session_id:
-                with suppress(Exception):
-                    run_fn(
-                        [t3_bin, "auth", "session", "revoke", issued_session_id],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        check=False,
-                        timeout=min(timeout, 3.0),
-                    )
-
-    # CLI fallback
-    try:
-        proc = run_fn(
-            [t3_bin, "thread", "show", "--json", "--messages", "50", clean_id],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
+        page, mcp_error = _read_t3_thread_activity_mcp(
+            origin,
+            t3_bin,
+            clean_id=clean_id,
+            clamped_after=clamped_after,
+            clamped_limit=clamped_limit,
+            clamped_max_chars=clamped_max_chars,
             timeout=timeout,
+            run_fn=run_fn,
+            request_fn=request_fn,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return T3ActivityPage(
-            thread_id=clean_id,
-            next_position=clamped_after,
-            source="none",
-            error=str(exc) or type(exc).__name__,
-        )
+        if page is not None:
+            return page
 
-    if proc.returncode != 0:
-        err_msg = (
-            (proc.stderr or proc.stdout or "").strip()
-            or f"t3 thread show exited with code {proc.returncode}"
-        )
-        if mcp_error and not (proc.stderr or proc.stdout or "").strip():
-            err_msg = f"{mcp_error}; {err_msg}"
-        return T3ActivityPage(
-            thread_id=clean_id,
-            next_position=clamped_after,
-            source="none",
-            error=err_msg,
-        )
-
-    stdout_text = proc.stdout or ""
-    parsed_cli = _parse_json_object(stdout_text)
-    if not parsed_cli and stdout_text.strip():
-        return T3ActivityPage(
-            thread_id=clean_id,
-            next_position=clamped_after,
-            source="cli",
-            error="Malformed JSON in CLI output",
-        )
-    return parse_t3_activity_payload(
+    return _read_t3_thread_activity_cli(
+        t3_bin,
         clean_id,
-        parsed_cli,
-        after_position=clamped_after,
-        source="cli",
+        clamped_after,
+        timeout,
+        run_fn,
+        mcp_error,
     )

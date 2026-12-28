@@ -1,22 +1,27 @@
-"""Automated PR demo video recording (feature demo / bugfix before & after) and GitHub hosting."""
+"""Automated PR demo video recording (feature demo / bugfix before & after) and GitHub hosting.
+
+Thin orchestrator facade delegating prompt building to `machina.demo_prompts`,
+video probing/validation/trimming to `machina.demo_video`, and GitHub uploads to
+`machina.demo_upload`, while preserving all public symbols and monkeypatch hooks.
+"""
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from machina import demo_prompts, demo_upload, demo_video
 from machina.config import DemoConfig, MachinaConfig, demos_dir
 from machina.models import RunProfile, RunRecord
 from machina.sandbox.worktree import WorktreeManager, is_transient_cache_path, slugify_branch_name
@@ -33,13 +38,11 @@ class DemoArtifact(BaseModel):
     notes: str = ""
 
 
-def planned_demo_stages(profile: RunProfile, run: RunRecord) -> list[tuple[Literal["before", "after"], str, str]]:
-    """Return `(stage, git_ref, heading)` tuples for a run profile.
-
-    - Feature: records the implemented feature on `integration_branch`.
-    - Bugfix: records before (on `base_commit`) and after (on `integration_branch`).
-    - Optimize: records before (on `base_commit`) and after (on `integration_branch`).
-    """
+def planned_demo_stages(
+    profile: RunProfile,
+    run: RunRecord,
+) -> list[tuple[Literal["before", "after"], str, str]]:
+    """Return `(stage, git_ref, heading)` tuples for a run profile."""
     if profile == RunProfile.BUGFIX:
         return [
             ("before", run.base_commit, "Before (Bug Reproduction)"),
@@ -54,34 +57,21 @@ def planned_demo_stages(profile: RunProfile, run: RunRecord) -> list[tuple[Liter
 
 
 def _find_tool(name: str) -> str | None:
-    """Locate a CLI tool even when the parent environment PATH is minimal (e.g. T3 MCP)."""
-    found = shutil.which(name)
-    if found:
-        return found
-    home = Path.home()
-    local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
-    winget_globs = {
-        "ffmpeg": ("Gyan.FFmpeg*", "ffmpeg.exe"),
-        "ffprobe": ("Gyan.FFmpeg*", "ffprobe.exe"),
-    }
-    if name in winget_globs:
-        pattern, exe_name = winget_globs[name]
-        roots = local_app / "Microsoft" / "WinGet" / "Packages"
-        if roots.exists():
-            matches = sorted(roots.glob(f"{pattern}/**/{exe_name}"), reverse=True)
-            if matches:
-                return str(matches[0])
-    fallbacks = [
-        local_app / "Microsoft" / "WinGet" / "Links" / f"{name}.exe",
-        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / name / f"{name}.exe",
-        home / "scoop" / "shims" / f"{name}.exe",
-        home / "go" / "bin" / f"{name}.exe",
-        Path(r"C:\ProgramData\chocolatey\bin") / f"{name}.exe",
-    ]
-    for candidate in fallbacks:
-        if candidate.exists():
-            return str(candidate)
-    return None
+    """Locate a CLI tool even when the parent environment PATH is minimal."""
+    return demo_video.find_tool(name)
+
+
+def _has_playwright() -> bool:
+    return importlib.util.find_spec("playwright") is not None
+
+
+def _has_exec_thread_target(provider: str, model: str, exec_thread_id: str) -> bool:
+    return bool(
+        (provider or "").strip()
+        and (model or "").strip()
+        and (exec_thread_id or "").strip()
+        and shutil.which("t3")
+    )
 
 
 def resolve_recorder(
@@ -95,29 +85,159 @@ def resolve_recorder(
 ) -> str | None:
     """Choose the best available recorder for `worktree_path` based on `demo_cfg`."""
     _ = repo_path
-    mode = demo_cfg.mode
-    has_exec_thread_target = bool(
-        (provider or "").strip()
-        and (model or "").strip()
-        and (exec_thread_id or "").strip()
-        and shutil.which("t3")
-    )
-    if mode == "command":
+    if demo_cfg.mode == "command":
         return "command" if demo_cfg.command else None
-    if mode == "playwright":
+    if demo_cfg.mode == "playwright":
         return "playwright" if _has_playwright() else None
-
     if demo_cfg.command:
         return "command"
-    if has_exec_thread_target:
+    if _has_exec_thread_target(provider, model, exec_thread_id):
         return "exec_thread"
-    if not demo_cfg.use_docker and (demo_cfg.url or (worktree_path / "package.json").exists()) and _has_playwright():
-        return "playwright"
-    return None
+    can_host_pw = not demo_cfg.use_docker and (
+        bool(demo_cfg.url) or (worktree_path / "package.json").exists()
+    )
+    return "playwright" if can_host_pw and _has_playwright() else None
 
 
-def _has_playwright() -> bool:
-    return importlib.util.find_spec("playwright") is not None
+# ---------------------------------------------------------------------------
+# Prompt, video, and upload facade wrappers (preserving monkeypatch hooks)
+# ---------------------------------------------------------------------------
+
+_extract_story_checklist = demo_prompts.extract_story_checklist
+_build_pr_video_thread_prompt = demo_prompts.build_pr_video_thread_prompt
+_looks_like_video_file = demo_video.looks_like_video_file
+_frame_has_content = demo_video.frame_has_content
+_frames_differ = demo_video.frames_differ
+
+
+def _build_pr_video_retry_prompt(
+    *,
+    run: RunRecord,
+    stage: str,
+    worktree_path: Path,
+    out_path: Path,
+    video_errors: list[str] | None = None,
+    hygiene_errors: list[str] | None = None,
+    beyonder_feedback: str = "",
+    failure_reason: str = "",
+    attempt: int = 1,
+) -> str:
+    issues = [f"- {msg}" for msg in [*(video_errors or []), *(hygiene_errors or [])]]
+    if beyonder_feedback.strip():
+        issues.append(
+            f"- Beyonder independent vision review rejected the demo: {beyonder_feedback.strip()}"
+        )
+    if failure_reason.strip():
+        issues.append(failure_reason.strip())
+    return demo_prompts.build_pr_video_retry_prompt(
+        run=run,
+        stage=stage,
+        worktree_path=worktree_path,
+        out_path=out_path,
+        failure_reason="\n".join(issues),
+        attempt=attempt,
+    )
+
+
+def _build_beyonder_vision_review_prompt(
+    *,
+    run: RunRecord,
+    stage: str,
+    heading: str,
+    video_path: Path,
+    frame_paths: list[Path],
+    repo_path: Path | None = None,
+    story_checklist: str | None = None,
+) -> str:
+    checklist = story_checklist
+    if checklist is None:
+        checklist = (
+            demo_prompts.extract_story_checklist(repo_path / ".machina" / "runs" / run.id)
+            if repo_path is not None
+            else ""
+        )
+    return demo_prompts.build_beyonder_vision_review_prompt(
+        run=run,
+        stage=stage,
+        heading=heading,
+        video_path=video_path,
+        frame_paths=frame_paths,
+        story_checklist=checklist,
+    )
+
+
+def _parse_beyonder_vision_verdict(text: str) -> tuple[bool, str, str]:
+    """Parse Beyonder JSON verdict into `(approved, reason, fix_instructions)`."""
+    verdict, reason, fix = demo_prompts.parse_beyonder_vision_verdict_details(text)
+    return (verdict == "approve"), reason, fix
+
+
+def _validate_demo_video(video_path: Path) -> list[str]:
+    """Run deterministic programmatic quality gates on a recorded PR demo video."""
+    return demo_video.collect_video_validation_errors(
+        video_path,
+        min_duration_s=1.5,
+        min_width=640,
+        min_height=360,
+        find_tool=_find_tool,
+        run_fn=subprocess.run,
+    )
+
+
+def _extract_review_frames(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    count: int = 6,
+) -> list[Path]:
+    return demo_video.extract_review_frames(
+        video_path,
+        out_dir,
+        count=count,
+        find_tool=_find_tool,
+        run_fn=subprocess.run,
+    )
+
+
+def _trim_leading_blank(video_path: Path) -> Path:
+    demo_video.trim_leading_blank(video_path, find_tool=_find_tool, run_fn=subprocess.run)
+    return video_path
+
+
+def upload_demo_asset(
+    *,
+    repo_path: Path,
+    stage: str,
+    run: RunRecord | None = None,
+    video_path: Path | None = None,
+    demo_cfg: DemoConfig | None = None,
+    run_id: str | None = None,
+    local_path: Path | None = None,
+    config: DemoConfig | None = None,
+) -> str | None:
+    """Upload a recorded demo asset and return a GitHub-embeddable HTTPS URL."""
+    resolved_path = local_path if local_path is not None else video_path
+    resolved_cfg = config if config is not None else demo_cfg
+    if resolved_path is None or resolved_cfg is None:
+        return None
+    if run is not None:
+        resolved_id = slugify_branch_name(run.title or run.integration_branch) or run.id
+    else:
+        resolved_id = run_id or "demo"
+    return demo_upload.upload_demo_asset(
+        repo_path=repo_path,
+        run_id=resolved_id,
+        stage=stage,
+        local_path=resolved_path,
+        config=resolved_cfg,
+        run_fn=subprocess.run,
+        find_tool=_find_tool,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Command & Playwright recorders
+# ---------------------------------------------------------------------------
 
 
 def _record_via_command(
@@ -153,7 +273,6 @@ def _record_via_command(
         return None, f"Demo command exited {proc.returncode}: {err[:300]}"
     if out_path.exists():
         return out_path, ""
-    # Allow command to emit alternate video extensions with same stem
     for ext in (".mp4", ".webm", ".gif"):
         alt = out_path.with_suffix(ext)
         if alt.exists():
@@ -196,7 +315,17 @@ def _transcode_webm_to_mp4(src_video: Path, out_path: Path) -> Path:
     ffmpeg_bin = _find_tool("ffmpeg")
     if ffmpeg_bin and out_path.suffix.lower() == ".mp4":
         ff = subprocess.run(
-            [ffmpeg_bin, "-y", "-i", str(src_video), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)],
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_video),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(out_path),
+            ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -248,7 +377,14 @@ def _record_via_playwright(
             overlay_file = Path(tmp_dir) / "machina_overlay.js"
             overlay_file.write_text(build_cinematic_overlay_script(), encoding="utf-8")
             proc = subprocess.run(
-                [sys.executable, "-c", _build_playwright_recording_script(), url, tmp_dir, str(overlay_file)],
+                [
+                    sys.executable,
+                    "-c",
+                    _build_playwright_recording_script(),
+                    url,
+                    tmp_dir,
+                    str(overlay_file),
+                ],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
@@ -267,490 +403,9 @@ def _record_via_playwright(
         _stop_server_process(server_proc)
 
 
-def _extract_story_checklist(plan_dir: Path) -> str:
-    """Build a lossless demo verification checklist from `intent.md` + `stories.yaml` or `tasks.yaml`."""
-    import yaml
-
-    intent_txt = ""
-    intent_file = plan_dir / "intent.md"
-    if intent_file.exists():
-        raw_intent = intent_file.read_text(encoding="utf-8", errors="replace").strip()
-        intent_txt = " ".join(raw_intent.split())
-
-    lines: list[str] = []
-    stories_file = plan_dir / "stories.yaml"
-    if stories_file.exists():
-        try:
-            raw = yaml.safe_load(stories_file.read_text(encoding="utf-8", errors="replace"))
-        except Exception:  # noqa: BLE001
-            raw = None
-        items = raw.get("stories") if isinstance(raw, dict) else raw
-        if isinstance(items, list) and items:
-            for idx, st in enumerate(items, start=1):
-                if not isinstance(st, dict):
-                    continue
-                sid = str(st.get("id") or f"US-{idx}").strip()
-                title = str(st.get("title") or st.get("story_text") or "").strip()
-                if not title:
-                    continue
-                lines.append(f"  {idx}. [{sid}] {title}")
-                acs = st.get("acceptance_criteria") or []
-                if isinstance(acs, list):
-                    for ac in acs[:5]:
-                        if isinstance(ac, dict):
-                            ac_id = str(ac.get("id") or "").strip()
-                            when_txt = " ".join(str(ac.get("when") or "").split())
-                            then_txt = " ".join(str(ac.get("then") or "").split())
-                            if when_txt and then_txt:
-                                prefix = f"{ac_id}: " if ac_id else ""
-                                lines.append(
-                                    f"     - {prefix}When {when_txt[:140]} -> Then {then_txt[:160]}"
-                                )
-                            elif then_txt:
-                                prefix = f"{ac_id}: " if ac_id else ""
-                                lines.append(f"     - {prefix}{then_txt[:180]}")
-    if not lines:
-        tasks_file = plan_dir / "tasks.yaml"
-        if tasks_file.exists():
-            try:
-                raw_t = yaml.safe_load(tasks_file.read_text(encoding="utf-8", errors="replace"))
-            except Exception:  # noqa: BLE001
-                raw_t = None
-            t_items = raw_t.get("tasks") if isinstance(raw_t, dict) else raw_t
-            if isinstance(t_items, list):
-                for idx, tk in enumerate(t_items, start=1):
-                    if not isinstance(tk, dict):
-                        continue
-                    tid = str(tk.get("id") or f"T{idx}").strip()
-                    title = str(tk.get("title") or "").strip()
-                    desc = " ".join(str(tk.get("description") or "").split())
-                    if title:
-                        lines.append(f"  {idx}. [{tid}] {title}")
-                        if desc and desc.lower() != title.lower():
-                            lines.append(f"     - Detail: {desc[:220]}")
-    if not lines and intent_txt:
-        lines.append(f"  1. {intent_txt[:280]}")
-    if not lines:
-        return ""
-
-    header = (
-        "MANDATORY FEATURE CHECKLIST — your video MUST visibly demonstrate and assert EVERY item below "
-        "(do NOT stop after showing just 1 feature):\n"
-    )
-    if intent_txt and not (len(lines) == 1 and lines[0].startswith("  1. " + intent_txt[:40])):
-        header += f"Original user request: {intent_txt[:320]}\n"
-    return header + "\n".join(lines) + "\n\n"
-
-
-def _build_pr_video_stage_sections(
-    *,
-    run: RunRecord,
-    stage: str,
-    heading: str,
-    worktree_path: Path,
-    branch_name: str,
-    can_fix: bool,
-) -> tuple[str, str, str, str]:
-    """Return `(stage_intro, storyboard_rules, visual_outcome_gate, fix_phase)` for a stage."""
-    if can_fix:
-        stage_intro = (
-            f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — has "
-            f"merged all tasks. Before Machina prepares the PR, YOU must run a **live visual "
-            f"verification & demo recording** for the `{stage}` stage ({heading}) in this thread."
-        )
-        storyboard_rules = (
-            "   - **STRICT PER-STORY STORYBOARD & HARD PLAYWRIGHT ASSERTIONS:** For EVERY item in "
-            "the checklist above, you must actually launch and USE the implemented feature "
-            "end-to-end and demonstrate all 3 beats in sequence:\n"
-            "     (a) **Before state (~1s):** Show the starting UI/data clearly before acting.\n"
-            "     (b) **Real user interaction:** Hover, click the exact target control, type, or "
-            "switch views at readable human pace (never instant invisible teleports).\n"
-            "     (c) **Visible outcome (~2s hold) + MANDATORY ASSERTION:** Your Playwright script "
-            "MUST programmatically `assert` the **exact intended state transition** — both the "
-            "visible UI change (e.g., item count decremented, deleted row vanished, toast/banner "
-            "appeared, new state rendered) AND underlying persisted state where applicable "
-            "(DB/file/API). If an assertion fails, **NEVER weaken/remove the assertion and NEVER "
-            "fake the UI** — treat it as a REAL BUG in the feature code and fix it in Phase 4.\n"
-            "     NEVER stop after demonstrating only 1 feature or record a passive/static screen. "
-            "Do NOT record a generic Machina tour or fake demo unrelated to the feature.\n"
-        )
-        visual_outcome_gate = (
-            "   - **Gate 2 — Exact intended outcome (NO rubber-stamping):** Every checklist item "
-            "visibly transitioned from before-state to its **exact** intended after-state. "
-            "Do NOT pass the review just because 'something changed on screen' — e.g., if "
-            "clicking a `🗑`/delete button opened the item instead of deleting it, removing the "
-            "row, and decrementing the count, **that is a REAL BUG** that MUST be fixed in Phase 4!\n"
-        )
-        fix_phase = (
-            "4. **PHASE 4 — ROOT-CAUSE FIX, CLEAN COMMIT & RE-RECORD:** If ANY Playwright "
-            "assertion fails OR ANY inspected frame shows a bug, hitbox miss, crash, layout "
-            "glitch, clipping, missing icon/button, wrong behavior, missing checklist item, or "
-            "broken recording:\n"
-            f'   - Immediately report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
-            'message="Visual issue found — fixing & re-recording…")`.\n'
-            f"   - Fix the root cause directly inside `{worktree_path}` (checked out on "
-            f"`{branch_name}`), add or update a unit regression test for any real bug you caught, "
-            "run the relevant unit tests to confirm green, and **commit ONLY intentional "
-            "source/test files** on that branch.\n"
-            "   - Re-run your Playwright verification script, re-encode the MP4, and re-open and "
-            "inspect the new PNG frames until **ZERO issues remain**.\n"
-            f"   - **CLEAN WORKTREE CHECK:** Before replying, run `git status --short` inside "
-            f"`{worktree_path}` and confirm it is **100% empty** (no uncommitted bugfixes that "
-            "worktree teardown would discard, and no stray `.py`/`.png`/`.webm` temp files).\n"
-        )
-        return stage_intro, storyboard_rules, visual_outcome_gate, fix_phase
-
-    stage_intro = (
-        f"Machina run `{run.id}` (`{run.profile.value}`) — \"{run.title or run.id}\" — needs "
-        f"a **baseline `{stage}` recording** ({heading}) on `{branch_name}` BEFORE the fix "
-        "so reviewers can clearly compare before vs after in the PR."
-    )
-    storyboard_rules = (
-        "   - **BASELINE REPRODUCTION STORYBOARD:** You must actually launch and USE the "
-        f"baseline code on `{branch_name}` to clearly reproduce the original bug or baseline "
-        "behavior in 3 beats: (a) initial state (~1s), (b) triggering user interaction, "
-        "(c) visible bug / baseline behavior held for ~2s so a human reviewer sees the issue "
-        "clearly. Do NOT record a passive static screen or a generic Machina tour.\n"
-    )
-    visual_outcome_gate = (
-        "   - **Gate 2 — Baseline clearly reproduced:** The frames clearly show the baseline "
-        f"bug/behavior on `{branch_name}` before the fix, with readable UI state.\n"
-    )
-    fix_phase = (
-        "4. **PHASE 4 — BASELINE INTEGRITY:** Do NOT modify any tracked source files for the "
-        "`before` recording — only re-record if the capture itself is broken/blank/static, "
-        f"and verify `git status --short` inside `{worktree_path}` is **100% clean** before replying.\n"
-    )
-    return stage_intro, storyboard_rules, visual_outcome_gate, fix_phase
-
-
-def _build_pr_video_phase_instructions(
-    *,
-    worktree_path: Path,
-    out_path: Path,
-    storyboard_rules: str,
-    visual_outcome_gate: str,
-    fix_phase: str,
-) -> str:
-    """Return Phases 1–5 and the required reply template for the PR video thread prompt."""
-    return (
-        "Follow these mandatory phases — Machina also runs automated post-recording video & "
-        "worktree checks and will reject blank, frozen/static, low-res, too-short, or dirty-worktree runs:\n\n"
-        "1. **PHASE 1 — MANDATORY DOCKER XVFB SANDBOX & PRECISION CAPTURE (1280×720):**\n"
-        "   - **Isolated Docker Xvfb Sandbox (MANDATORY — NO host fallback):** Run your "
-        "walkthrough inside `machina.sandbox.demo_sandbox.DockerDemoSandbox` (`machina-demo:latest`, "
-        "`Xvfb :99` at `1280×720` with its own isolated cursor, keyboard, full truecolor "
-        "`TERM=xterm-256color`/`COLORTERM=truecolor`, and clean state) and record directly via "
-        "`xvfb_recorder('/demo_out/after.mp4')` (`ffmpeg -f x11grab`) starting *after* the app "
-        "finishes mounting. **Do NOT fall back to host Playwright if Docker is offline. Do NOT use VHS.**\n"
-        "   - **Web apps:** Start the real server from `{worktree_path}` and drive it with "
-        "semantic Playwright locators (`get_by_role`, `get_by_text`, `get_by_test_id`).\n"
-        "   - **TUI / Textual apps:** Serve the worktree's real app on a free local port via "
-        "`textual_serve.server.Server`, open it in Playwright (`1280×720`), and drive it with "
-        "**`TerminalDriver`** from `machina.demo_effects` (`term.wait_for(...)`, "
-        "`term.click_text('Ask', caption='Step 1 · ...')`, `term.click_text('×', near='...')`, "
-        "`term.type_text(...)`, `term.assert_text(...)`). **NO blind guessed pixel clicks:** "
-        "`TerminalDriver` reads the live terminal buffer to click exact text cells and assert "
-        "real screen transitions.\n"
-        "   - **Pure CLI / library (no UI):** Execute the real worktree CLI/API end-to-end and "
-        "render the real interactive command + stdout/exit-code walkthrough cleanly in a crisp "
-        "`1280×720` terminal viewport.\n"
-        "   - **NEVER FAKE THE DEMO:** Do NOT build a synthetic HTML showcase page or mock "
-        "dashboard with fake 'Click to Test' cards instead of running the actual app/feature. "
-        "Beyonder independently reviews the recorded frames and will reject any faked demo.\n"
-        f"{storyboard_rules}"
-        "   - **Cursor, Click Ripples & Step Captions (No Zoom):** Import and use "
-        "`attach_cinematic_effects` + `CinematicPointer(..., auto_zoom_on_click=False)` (and "
-        "`TerminalDriver` for TUIs) from `machina.demo_effects`. Drive interactions with smooth "
-        "eased cursor movement, fading click ripples, and clean bottom **step caption pills** "
-        "(`pointer.step('Step 1/3 · ...')`) explaining each action — keep `auto_zoom_on_click=False` "
-        "(no jarring zoom).\n"
-        "   - **ZERO STARTUP DEAD AIR:** Wait until the live UI is fully mounted and rendered "
-        "before starting capture (or trim leading black/blank/loading frames with `ffmpeg`) so "
-        "frame 0 opens immediately on the live UI.\n"
-        "   - **FORBIDDEN CONTENT:** NEVER record raw Python `repr()`, Rich `Segment(...)` / "
-        "`RichVisual(...)` dumps, pytest stdout logs, tracebacks, grayscale/no-color TUIs, or "
-        "static/blank screens.\n\n"
-        "2. **PHASE 2 — CLEAN MP4 & EXTERNAL TEMP-DIR HYGIENE:**\n"
-        "   - Put ALL temporary Playwright scripts, raw `.webm` videos, and extracted `.png` "
-        "frames in an external OS temp directory (e.g. `tempfile.mkdtemp(prefix='machina-demo-')`), "
-        f"**NEVER inside `{worktree_path}`**.\n"
-        "   - Always stop any local server (`textual_serve` / dev server) cleanly in a `finally:` block.\n"
-        "   - Convert WebM to H.264 `yuv420p` `+faststart` MP4 (`1280×720`, >= 3s and <= 45s "
-        f"depending on checklist count, no initial blank, black, or loading lead-in frames) at "
-        f"exactly: `{out_path}`.\n\n"
-        "3. **PHASE 3 — MANDATORY VISUAL FRAME AUDIT (ACTUALLY VIEW THE PIXELS):**\n"
-        "   - Extract PNG frames into your external temp directory covering `t ≈ 0.2s` (frame 0 "
-        "check) PLUS **before, interaction/hover, and after frames for EVERY checklist item**.\n"
-        "   - **ACTUALLY OPEN AND VIEW EVERY EXTRACTED PNG FRAME** with your image/file reader "
-        "tool (or inspect the MP4 directly if your tool supports video). Never claim a video "
-        "passed without looking at the frames.\n"
-        "   - Verify ALL 4 gates:\n"
-        "     - **Gate 1 — Clean playback:** Frame 0 opens immediately on live rendered UI; zero "
-        "startup dead air, zero `Segment(...)`/`repr()` dumps, zero crashes, zero frozen/static "
-        "video (visible motion/state transitions occur).\n"
-        f"{visual_outcome_gate}"
-        "     - **Gate 3 — Visual & UX polish:** No clipped/overlapping text, misaligned icons or "
-        "padding, off-by-one click hitboxes, grayscale/no-color terminals, unreadable contrast, "
-        "or broken/vanishing toasts. Confirm the cursor, click ripple, and step caption pill are "
-        "clearly visible and do not obscure asserted UI text.\n"
-        "     - **Gate 4 — Full coverage:** Every checklist item is visibly demonstrated — none skipped.\n\n"
-        f"{fix_phase}\n"
-        "5. Do NOT push to remote or open/comment on a PR — Machina pushes and prepares the "
-        "single PR immediately after your visual verification finishes with zero issues.\n\n"
-        "Reply using this exact structure:\n"
-        "- **Video:** `<path>` (`<WxH>`, `<duration>s`)\n"
-        "- **Visual Frame Audit (per checklist item):** Quote exact visible UI text/counts from "
-        "your inspected before -> interaction -> after frames (vague 'looks good' is unacceptable).\n"
-        "- **Fixes Applied:** None, OR root cause + commit SHA + unit tests run.\n"
-        "- **Worktree Clean:** Confirmed `git status --short` is empty."
-    )
-
-
-def _build_pr_video_thread_prompt(
-    *,
-    run: RunRecord,
-    stage: str,
-    heading: str,
-    worktree_path: Path,
-    repo_path: Path,
-    out_path: Path,
-) -> str:
-    plan_dir = repo_path / ".machina" / "runs" / run.id
-    branch_name = run.integration_branch if stage == "after" else run.base_commit
-    can_fix = stage == "after"
-    story_checklist = _extract_story_checklist(plan_dir)
-    plan_docs = ", ".join(f"`{name}`" for name in run.mode_policy.plan_doc_files)
-    diff_hint = (
-        f" and run `git diff --stat {run.base_commit}..HEAD` inside `{worktree_path}`"
-        if can_fix and run.base_commit
-        else ""
-    )
-    stage_intro, storyboard_rules, visual_outcome_gate, fix_phase = _build_pr_video_stage_sections(
-        run=run,
-        stage=stage,
-        heading=heading,
-        worktree_path=worktree_path,
-        branch_name=branch_name,
-        can_fix=can_fix,
-    )
-    phases = _build_pr_video_phase_instructions(
-        worktree_path=worktree_path,
-        out_path=out_path,
-        storyboard_rules=storyboard_rules,
-        visual_outcome_gate=visual_outcome_gate,
-        fix_phase=fix_phase,
-    )
-    return (
-        "Continue in this same execution thread — do NOT spawn a separate/dedicated "
-        "video-recording subagent.\n\n"
-        f"{stage_intro}\n\n"
-        "Stream frequent, concise live progress updates to the Machina TUI throughout the entire "
-        "recording and review (never go silent while setting up, recording, or inspecting) via "
-        f'`machina_fast_status(run_id="{run.id}", worker="pr-video", message="...")`:\n'
-        '- `"Launching feature for visual verification…"`\n'
-        '- `"Setting up Playwright & waiting for live UI…"`\n'
-        '- `"Recording: <short feature/story name>…"` (emit an update as you record each item)\n'
-        '- `"Encoding MP4 & extracting review frames…"`\n'
-        '- `"Inspecting recorded frames for visual issues…"`\n'
-        '- (if an issue is found) `"Visual issue found — fixing & re-recording…"`\n'
-        '- ONLY after visual inspection passes with zero issues: `"✓ Visual verification & PR video ready"`\n\n'
-        f"The code is checked out in `{worktree_path}` at `{branch_name}`. "
-        f"Read the run context in `{plan_dir}` ({plan_docs}){diff_hint} so you verify the exact "
-        f"user-facing behavior. Ensure the app/CLI you launch runs the code from `{worktree_path}` "
-        f"(NOT `{repo_path}` — set `cwd`/`PYTHONPATH` explicitly).\n\n"
-        f"{story_checklist}"
-        f"{phases}"
-    )
-
-
-def _probe_video_metadata(video_path: Path, ffprobe: str) -> dict[str, Any] | None:
-    """Return video stream width/height/duration via `ffprobe`, or `None` if `ffprobe` is unusable."""
-    try:
-        proc = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                str(video_path),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return {"valid": False, "error": (proc.stderr or proc.stdout or "").strip()[:200]}
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except ValueError:
-        return {"valid": False, "error": "ffprobe returned non-JSON output"}
-    streams = data.get("streams") or []
-    v_stream = next(
-        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
-        None,
-    )
-    if v_stream is None:
-        return {"valid": False, "error": "no video stream found"}
-    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
-    raw_dur = v_stream.get("duration") or fmt.get("duration") or 0
-    try:
-        duration = float(raw_dur)
-    except (TypeError, ValueError):
-        duration = 0.0
-    try:
-        width = int(v_stream.get("width") or 0)
-        height = int(v_stream.get("height") or 0)
-    except (TypeError, ValueError):
-        width = height = 0
-    return {
-        "valid": True,
-        "width": width,
-        "height": height,
-        "duration": duration,
-    }
-
-
-def _frames_differ(frame_a: bytes, frame_b: bytes, width: int, height: int) -> bool:
-    """Return True when two low-res RGB frames show meaningful visible UI change."""
-    total = width * height
-    if total <= 0 or len(frame_a) < total * 3 or len(frame_b) < total * 3:
-        return False
-    changed = 0
-    for idx in range(0, total * 3, 3):
-        diff = (
-            abs(frame_a[idx] - frame_b[idx])
-            + abs(frame_a[idx + 1] - frame_b[idx + 1])
-            + abs(frame_a[idx + 2] - frame_b[idx + 2])
-        )
-        if diff > 40:
-            changed += 1
-    return changed >= max(10, int(total * 0.003))
-
-
-def _check_video_motion(video_path: Path, ffmpeg: str) -> tuple[bool, bool] | None:
-    """Sample frames across `video_path` and return `(has_content, has_motion)` or `None`."""
-    width, height = 96, 54
-    frame_bytes = width * height * 3
-    try:
-        proc = subprocess.Popen(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-i",
-                str(video_path),
-                "-vf",
-                f"fps=2,scale={width}:{height}",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        return None
-    has_content = False
-    has_motion = False
-    first_frame: bytes | None = None
-    prev_frame: bytes | None = None
-    frame_count = 0
-    try:
-        assert proc.stdout is not None
-        while frame_count < 120:
-            frame = proc.stdout.read(frame_bytes)
-            if len(frame) < frame_bytes:
-                break
-            frame_count += 1
-            if not has_content and _frame_has_content(frame, width, height):
-                has_content = True
-            if first_frame is None:
-                first_frame = frame
-            elif not has_motion and (
-                _frames_differ(prev_frame or first_frame, frame, width, height)
-                or _frames_differ(first_frame, frame, width, height)
-            ):
-                has_motion = True
-            prev_frame = frame
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-        with suppress(Exception):
-            proc.wait(timeout=5)
-        if proc.stdout is not None:
-            proc.stdout.close()
-    if frame_count == 0:
-        return None
-    return has_content, has_motion
-
-
-def _validate_demo_video(video_path: Path) -> list[str]:
-    """Run deterministic programmatic quality gates on a recorded PR demo video.
-
-    Returns a list of failure descriptions (empty list means all checks passed).
-    """
-    if not video_path.exists():
-        return [f"Video file does not exist: {video_path.name}"]
-    try:
-        size = video_path.stat().st_size
-    except OSError as exc:
-        return [f"Could not stat video file: {exc}"]
-    if size <= 0:
-        return [f"Video file {video_path.name} is empty (0 bytes)."]
-    if not _looks_like_video_file(video_path):
-        return [
-            (
-                f"Output file {video_path.name} is not a valid MP4/WebM video container "
-                "(missing container header)."
-            )
-        ]
-
-    errors: list[str] = []
-    ffprobe = _find_tool("ffprobe")
-    if ffprobe:
-        meta = _probe_video_metadata(video_path, ffprobe)
-        if meta is not None:
-            if not meta.get("valid"):
-                detail = str(meta.get("error") or "unreadable stream")
-                errors.append(f"Invalid or corrupt video file ({detail}).")
-                return errors
-            width = int(meta.get("width") or 0)
-            height = int(meta.get("height") or 0)
-            duration = float(meta.get("duration") or 0.0)
-            if width < 640 or height < 360:
-                errors.append(
-                    f"Video resolution {width}x{height} is below minimum 640x360 (expected 1280x720)."
-                )
-            if duration < 1.5:
-                errors.append(
-                    f"Video duration {duration:.2f}s is too short (< 1.5s) to clearly show before, interaction, and outcome."
-                )
-
-    ffmpeg = _find_tool("ffmpeg")
-    if ffmpeg and _looks_like_video_file(video_path):
-        motion = _check_video_motion(video_path, ffmpeg)
-        if motion is not None:
-            has_content, has_motion = motion
-            if not has_content:
-                errors.append("Video contains only blank/uniform frames (no visible UI content).")
-            elif not has_motion:
-                errors.append(
-                    "Video is completely static/frozen (no visible interaction or UI change detected across frames)."
-                )
-    return errors
+# ---------------------------------------------------------------------------
+# Worktree hygiene & T3 Exec / Beyonder vision orchestration
+# ---------------------------------------------------------------------------
 
 
 def _check_worktree_hygiene(worktree_path: Path, stage: str) -> list[str]:
@@ -771,19 +426,17 @@ def _check_worktree_hygiene(worktree_path: Path, stage: str) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
+
     tracked_dirty: list[str] = []
     untracked: list[str] = []
     for raw_line in (proc.stdout or "").splitlines():
         if len(raw_line) < 4:
             continue
-        code = raw_line[:2]
-        rel = raw_line[3:].strip()
+        code, rel = raw_line[:2], raw_line[3:].strip()
         if is_transient_cache_path(rel):
             continue
-        if code == "??":
-            untracked.append(rel)
-        else:
-            tracked_dirty.append(rel)
+        (untracked if code == "??" else tracked_dirty).append(rel)
+
     errors: list[str] = []
     if tracked_dirty:
         sample = ", ".join(tracked_dirty[:5])
@@ -806,152 +459,128 @@ def _check_worktree_hygiene(worktree_path: Path, stage: str) -> list[str]:
     return errors
 
 
-def _build_pr_video_retry_prompt(
-    *,
-    run: RunRecord,
-    stage: str,
-    worktree_path: Path,
-    out_path: Path,
-    video_errors: list[str],
-    hygiene_errors: list[str],
-    beyonder_feedback: str = "",
-) -> str:
-    issues = [f"- {msg}" for msg in [*video_errors, *hygiene_errors]]
-    if beyonder_feedback.strip():
-        issues.append(f"- Beyonder independent vision review rejected the demo: {beyonder_feedback.strip()}")
-    return (
-        f"Machina's automated PR video quality & Beyonder vision gate rejected your `{stage}` "
-        f"recording for `{run.id}` with the following concrete failures:\n"
-        + "\n".join(issues)
-        + "\n\nFix EVERY failure above right now:\n"
-        f"1. Re-record the REAL app/feature at `1280×720` inside `DockerDemoSandbox` + "
-        f"`xvfb_recorder` (using `TerminalDriver` for TUIs/CLIs — NEVER a fake HTML showcase "
-        f"page and NEVER falling back to host Playwright) showing real interactive before -> "
-        f"action -> after transitions with assertions, smooth cursor, click ripples, and step "
-        f"captions (`machina.demo_effects`, no zoom), overwriting `{out_path}` with a valid "
-        "H.264 `yuv420p` MP4 (>= 3s, visible UI motion, zero blank/frozen frames).\n"
-        "2. Extract PNG frames into an external OS temp directory (NOT inside the worktree) and "
-        "actually open and inspect them to confirm the exact intended outcome.\n"
-        f"3. Ensure `git status --short` inside `{worktree_path}` is 100% clean (commit any "
-        "intentional bugfix on the branch and remove any untracked temp scripts/PNGs/WebMs).\n"
-        f'4. Report `machina_fast_status(run_id="{run.id}", worker="pr-video", '
-        'message="✓ Visual verification & PR video ready")` once fixed.'
+def _default_t3_dispatch(**kwargs: Any) -> Any:
+    # Imported lazily to avoid the workers -> engine -> graphs -> demos import cycle.
+    from machina.workers.planner import dispatch_t3_prompt
+
+    return dispatch_t3_prompt(**kwargs)
+
+
+_ORIG_DEFAULT_T3_DISPATCH = _default_t3_dispatch
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _default_t3_snapshot(thread_id: str) -> Any:
+    from machina.t3_runtime import show_t3_thread_snapshot
+
+    return show_t3_thread_snapshot(thread_id)
+
+
+def _is_custom_dispatch(dispatch_fn: Any) -> bool:
+    return dispatch_fn is not None or _default_t3_dispatch is not _ORIG_DEFAULT_T3_DISPATCH
+
+
+def _read_prev_run_id(snap_reader: Any, thread_id: str) -> str:
+    if snap_reader is None or not thread_id:
+        return ""
+    with suppress(Exception):
+        snap = snap_reader(thread_id)
+        if snap is not None and getattr(snap, "latest_run_id", None):
+            return str(snap.latest_run_id)
+    return ""
+
+
+def _is_aborted(abort_check: Any) -> bool:
+    if abort_check is None:
+        return False
+    with suppress(Exception):
+        return bool(abort_check())
+    return False
+
+
+def _is_meaningful_snapshot(snap: Any) -> bool:
+    if getattr(snap, "is_terminal", False) or getattr(snap, "is_active", False):
+        return True
+    status = str(getattr(snap, "status", "") or "").strip().lower()
+    return bool(status and status != "unknown")
+
+
+def _is_fresh_terminal_snapshot(snap: Any, previous_run_id: str) -> bool:
+    stale = bool(
+        previous_run_id
+        and not getattr(snap, "is_active", False)
+        and getattr(snap, "latest_run_id", None) == previous_run_id
     )
+    return bool(getattr(snap, "is_terminal", False)) and not stale
 
 
-def _extract_review_frames(
-    video_path: Path,
-    out_dir: Path,
+def _read_snapshot_poll(snap_reader: Any, thread_id: str) -> tuple[Any | None, bool]:
+    """Read a snapshot; returns `(snapshot_or_None, exhausted)`."""
+    try:
+        return snap_reader(thread_id), False
+    except StopIteration:
+        return None, True
+    except Exception:  # noqa: BLE001
+        return None, False
+
+
+def _wait_for_beyonder_response(
     *,
-    count: int = 6,
-) -> list[Path]:
-    """Extract evenly spaced PNG frames across `video_path` for Beyonder vision review."""
-    ffmpeg = _find_tool("ffmpeg")
-    if not ffmpeg or not video_path.exists():
-        return []
-    ffprobe = _find_tool("ffprobe")
-    duration = 0.0
-    if ffprobe:
-        meta = _probe_video_metadata(video_path, ffprobe)
-        if meta and meta.get("valid"):
-            duration = float(meta.get("duration") or 0.0)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    n = max(2, min(int(count), 10))
-    if duration > 0.5:
-        timestamps = [0.2]
-        if n > 1:
-            span = max(0.2, duration - 0.35)
-            for idx in range(1, n):
-                timestamps.append(round(0.2 + span * (idx / (n - 1)), 2))
+    thread_id: str,
+    previous_run_id: str,
+    snap_reader: Any,
+    has_custom_snapshot: bool,
+    abort_check: Any,
+    timeout_seconds: float | None,
+) -> str:
+    mocked_io = has_custom_snapshot or subprocess.run is not _ORIG_SUBPROCESS_RUN
+    poll_interval = 0.05 if mocked_io else 2.5
+    if timeout_seconds is not None:
+        deadline: float | None = time.monotonic() + max(0.05, float(timeout_seconds))
     else:
-        timestamps = [0.1, 0.5]
-    frames: list[Path] = []
-    for idx, ts in enumerate(timestamps, start=1):
-        frame_path = out_dir / f"frame_{idx:02d}_t{ts:.2f}s.png"
-        proc = subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{ts:.2f}",
-                "-i",
-                str(video_path),
-                "-frames:v",
-                "1",
-                str(frame_path),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode == 0 and frame_path.exists() and frame_path.stat().st_size > 0:
-            frames.append(frame_path)
-    return frames
+        deadline = time.monotonic() + 5.0 if mocked_io else None
+
+    while deadline is None or time.monotonic() < deadline:
+        if _is_aborted(abort_check):
+            return ""
+        snap, exhausted = _read_snapshot_poll(snap_reader, thread_id)
+        if exhausted:
+            return ""
+        if snap is not None and _is_fresh_terminal_snapshot(snap, previous_run_id):
+            return str(
+                getattr(snap, "latest_assistant_text", "")
+                or getattr(snap, "last_message", "")
+                or ""
+            )
+        time.sleep(poll_interval)
+    return ""
 
 
-def _build_beyonder_vision_review_prompt(
+def _dispatch_t3_prompt_safe(
+    dispatcher: Any,
     *,
-    run: RunRecord,
-    stage: str,
-    heading: str,
-    repo_path: Path,
-    video_path: Path,
-    frame_paths: list[Path],
-) -> str:
-    """Build the independent Beyonder vision-review prompt for a recorded PR demo video."""
-    plan_dir = repo_path / ".machina" / "runs" / run.id
-    checklist = _extract_story_checklist(plan_dir)
-    frame_list = "\n".join(f"- `{p}`" for p in frame_paths)
-    return (
-        f"You are **Beyonder** performing an **independent visual QA review** of the `{stage}` "
-        f"PR demo video ({heading}) for Machina run `{run.id}` — \"{run.title or run.id}\".\n\n"
-        "Exec recorded this video; you must grade it independently so Exec cannot rubber-stamp "
-        "its own demo. Code review & anti-slop will run ONLY AFTER this visual demo is approved.\n\n"
-        f"**Video path:** `{video_path}`\n"
-        f"**Extracted PNG frames (OPEN AND INSPECT EVERY ONE):**\n{frame_list}\n\n"
-        f"{checklist}\n"
-        "Inspect every PNG frame above and reject the video if ANY of the following fail:\n"
-        "1. **Real app, zero fakes:** Reject immediately if Exec built a fake HTML showcase page "
-        "or mock card deck instead of running the actual implemented app/TUI/feature.\n"
-        "2. **Exact intended outcome:** Every story/checklist item must visibly show the real "
-        "interaction AND its exact intended result (e.g., clicking delete must remove the row "
-        "and decrement the count, not open the item).\n"
-        "3. **Clean, full-color, readable playback:** Frame 0 must open on live rendered UI "
-        "(no blank/loading lead-in, no grayscale/no-color terminal, no tracebacks or raw `repr()`).\n\n"
-        "Reply with a single JSON object (and nothing else):\n"
-        "```json\n"
-        '{"verdict": "approve" | "reject", "reason": "<concise evidence from inspected frames>", '
-        '"fix_instructions": "<exact code or recording fix required if rejected, else empty>"}\n'
-        "```"
-    )
-
-
-def _parse_beyonder_vision_verdict(text: str) -> tuple[bool, str, str]:
-    """Parse Beyonder's JSON vision-review verdict into `(approved, reason, fix_instructions)`."""
-    raw = (text or "").strip()
-    if not raw:
-        return True, "", ""
-    candidates: list[str] = []
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL)
-    candidates.extend(fenced)
-    brace_match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-    if brace_match:
-        candidates.append(brace_match.group(0))
-    for blob in candidates:
-        try:
-            parsed = json.loads(blob)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict) and "verdict" in parsed:
-            verdict = str(parsed.get("verdict") or "").strip().lower()
-            reason = str(parsed.get("reason") or "").strip()
-            fix = str(parsed.get("fix_instructions") or "").strip()
-            return (verdict != "reject"), reason, fix
-    return True, "", ""
+    worktree_path: Path,
+    title: str,
+    prompt_text: str,
+    existing_thread_id: str | None,
+    provider: str,
+    model: str,
+) -> tuple[Any | None, str]:
+    try:
+        res = dispatcher(
+            repo_path=worktree_path,
+            title=title,
+            prompt_text=prompt_text,
+            existing_thread_id=existing_thread_id,
+            provider=provider,
+            model=model,
+            timeout=30,
+            which_fn=shutil.which,
+            run_fn=subprocess.run,
+        )
+        return res, ""
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
 
 
 def _review_demo_with_beyonder(
@@ -968,6 +597,7 @@ def _review_demo_with_beyonder(
     dispatch_fn: Any = None,
     snapshot_fn: Any = None,
     abort_check: Any = None,
+    timeout_seconds: float | None = None,
 ) -> tuple[bool, str, str]:
     """Run independent Beyonder vision review on extracted PNG frames from `video_path`."""
     with tempfile.TemporaryDirectory(prefix="machina-beyonder-vision-") as tmp_dir:
@@ -982,72 +612,401 @@ def _review_demo_with_beyonder(
             video_path=video_path,
             frame_paths=frames,
         )
+        custom_dispatch = _is_custom_dispatch(dispatch_fn)
         dispatcher = dispatch_fn or _default_t3_dispatch
-        snap_reader = snapshot_fn or (_default_t3_snapshot if dispatch_fn is None else None)
-        previous_run_id = ""
-        if snap_reader is not None and beyonder_thread_id:
-            with suppress(Exception):
-                snap0 = snap_reader(beyonder_thread_id)
-                if snap0 is not None and getattr(snap0, "latest_run_id", None):
-                    previous_run_id = str(snap0.latest_run_id)
-        try:
-            res = dispatcher(
-                repo_path=worktree_path,
-                title=f"[beyonder:vision-{stage}] {(run.title or run.id)[:30]}",
-                prompt_text=prompt,
-                existing_thread_id=beyonder_thread_id or None,
-                provider=provider,
-                model=model,
-                timeout=30,
-                which_fn=shutil.which,
-                run_fn=subprocess.run,
-            )
-        except Exception:  # noqa: BLE001
+        snap_reader = snapshot_fn or (None if custom_dispatch else _default_t3_snapshot)
+        previous_run_id = _read_prev_run_id(snap_reader, beyonder_thread_id)
+        res, err = _dispatch_t3_prompt_safe(
+            dispatcher,
+            worktree_path=worktree_path,
+            title=f"[beyonder:vision-{stage}] {(run.title or run.id)[:30]}",
+            prompt_text=prompt,
+            existing_thread_id=beyonder_thread_id or None,
+            provider=provider,
+            model=model,
+        )
+        if err or res is None:
             return True, "", ""
-
         tid = str(getattr(res, "thread_id", "") or beyonder_thread_id)
         if snap_reader is None or not tid:
             return True, "", ""
-
-        poll_interval = 0.05 if snapshot_fn is not None else 2.5
-        deadline = time.monotonic() + 5.0 if snapshot_fn is not None else None
-        last_text = ""
-        while deadline is None or time.monotonic() < deadline:
-            if abort_check is not None:
-                with suppress(Exception):
-                    if abort_check():
-                        return True, "", ""
-            snap = None
-            with suppress(Exception):
-                snap = snap_reader(tid)
-            if snap is not None:
-                stale = bool(
-                    previous_run_id
-                    and not getattr(snap, "is_active", False)
-                    and getattr(snap, "latest_run_id", None) == previous_run_id
-                )
-                if getattr(snap, "is_terminal", False) and not stale:
-                    last_text = str(
-                        getattr(snap, "latest_assistant_text", "")
-                        or getattr(snap, "last_message", "")
-                        or ""
-                    )
-                    break
-            time.sleep(poll_interval)
-        return _parse_beyonder_vision_verdict(last_text)
+        last_text = _wait_for_beyonder_response(
+            thread_id=tid,
+            previous_run_id=previous_run_id,
+            snap_reader=snap_reader,
+            has_custom_snapshot=snapshot_fn is not None,
+            abort_check=abort_check,
+            timeout_seconds=timeout_seconds,
+        )
+        return _parse_beyonder_vision_verdict(last_text) if last_text.strip() else (True, "", "")
 
 
-def _default_t3_dispatch(**kwargs: Any) -> Any:
-    # Imported lazily to avoid the workers -> engine -> graphs -> demos import cycle.
-    from machina.workers.planner import dispatch_t3_prompt
+def _file_size_positive(path: Path) -> int:
+    if not path.exists():
+        return 0
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
-    return dispatch_t3_prompt(**kwargs)
+
+def _check_thread_snapshot(
+    snap_reader: Any,
+    thread_id: str,
+    previous_run_id: str,
+) -> tuple[bool, bool, bool, bool]:
+    """Return `(saw_live, is_terminal, is_stale_terminal, exhausted)` for one snapshot poll."""
+    if snap_reader is None or not thread_id:
+        return False, False, False, False
+    snap, exhausted = _read_snapshot_poll(snap_reader, thread_id)
+    if exhausted:
+        return False, False, False, True
+    if snap is None or not _is_meaningful_snapshot(snap):
+        return False, False, False, False
+    fresh = _is_fresh_terminal_snapshot(snap, previous_run_id)
+    stale_terminal = bool(getattr(snap, "is_terminal", False)) and not fresh
+    return True, fresh, stale_terminal, False
 
 
-def _default_t3_snapshot(thread_id: str) -> Any:
-    from machina.t3_runtime import show_t3_thread_snapshot
+def _check_output_stability(
+    out_path: Path,
+    *,
+    custom_dispatch: bool,
+    snapshot_fn: Any,
+    saw_live_thread: bool,
+    last_seen_size: int,
+    stable_ticks: int,
+) -> tuple[bool, int, int]:
+    cur_size = _file_size_positive(out_path)
+    if cur_size <= 0:
+        return False, last_seen_size, stable_ticks
+    if custom_dispatch and snapshot_fn is None:
+        return True, cur_size, stable_ticks
+    if saw_live_thread:
+        return False, last_seen_size, stable_ticks
+    next_ticks = stable_ticks + 1 if cur_size == last_seen_size else 0
+    return next_ticks >= 4, cur_size, next_ticks
 
-    return show_t3_thread_snapshot(thread_id)
+
+def _deadline_expired(
+    now: float,
+    *,
+    saw_live_thread: bool,
+    hard_deadline: float | None,
+    fallback_deadline: float | None,
+) -> bool:
+    if hard_deadline is not None and now >= hard_deadline:
+        return True
+    return not saw_live_thread and fallback_deadline is not None and now >= fallback_deadline
+
+
+def _poll_snapshot_step(
+    *,
+    snap_reader: Any,
+    thread_id: str,
+    previous_run_id: str,
+    out_path: Path,
+    has_snapshot_fn: bool,
+    saw_live: bool,
+    stale_polls: int,
+) -> tuple[bool | None, bool, int]:
+    """Advance snapshot polling once; returns `(done_flag_or_None, saw_live, stale_polls)`."""
+    live, finished, stale_terminal, exhausted = _check_thread_snapshot(
+        snap_reader, thread_id, previous_run_id
+    )
+    saw_live = saw_live or live
+    if finished or exhausted:
+        return finished, saw_live, stale_polls
+    next_stale = stale_polls + 1 if stale_terminal else 0
+    if has_snapshot_fn and next_stale >= 10 and _file_size_positive(out_path) > 0:
+        return True, saw_live, next_stale
+    return None, saw_live, next_stale
+
+
+def _poll_exec_thread_turn(
+    *,
+    thread_id: str,
+    previous_run_id: str,
+    out_path: Path,
+    snap_reader: Any,
+    custom_dispatch: bool,
+    snapshot_fn: Any,
+    hard_deadline: float | None,
+    fallback_deadline: float | None,
+    abort_check: Any,
+) -> tuple[bool, bool, bool]:
+    """Wait for an Exec recording turn to finish; returns `(aborted, turn_finished, saw_live)`."""
+    last_thread_check = 0.0
+    last_seen_size = -1
+    stable_ticks = 0
+    stale_polls = 0
+    saw_live = False
+    fast_poll = snapshot_fn is not None or custom_dispatch or subprocess.run is not _ORIG_SUBPROCESS_RUN
+    poll_interval = 0.05 if fast_poll else 3.0
+    sleep_step = 0.02 if fast_poll else 0.5
+
+    while True:
+        if _is_aborted(abort_check):
+            return True, False, saw_live
+        now = time.monotonic()
+        if _deadline_expired(
+            now, saw_live_thread=saw_live, hard_deadline=hard_deadline, fallback_deadline=fallback_deadline
+        ):
+            return False, False, saw_live
+        if (now - last_thread_check) >= poll_interval:
+            last_thread_check = now
+            done, saw_live, stale_polls = _poll_snapshot_step(
+                snap_reader=snap_reader,
+                thread_id=thread_id,
+                previous_run_id=previous_run_id,
+                out_path=out_path,
+                has_snapshot_fn=snapshot_fn is not None,
+                saw_live=saw_live,
+                stale_polls=stale_polls,
+            )
+            if done is not None:
+                return False, done, saw_live
+        ready, last_seen_size, stable_ticks = _check_output_stability(
+            out_path,
+            custom_dispatch=custom_dispatch,
+            snapshot_fn=snapshot_fn,
+            saw_live_thread=saw_live,
+            last_seen_size=last_seen_size,
+            stable_ticks=stable_ticks,
+        )
+        if ready:
+            return False, True, saw_live
+        time.sleep(sleep_step)
+
+
+def _missing_output_error(
+    out_path: Path,
+    thread_id: str,
+    turn_finished: bool,
+    fallback_timeout: float | None,
+) -> str:
+    if turn_finished:
+        return f"Exec agent (thread {thread_id}) finished without producing {out_path.name}."
+    detail = f" (thread {thread_id})" if thread_id else ""
+    return (
+        f"Exec agent{detail} did not produce the PR video {out_path.name} within "
+        f"{fallback_timeout}s."
+    )
+
+
+@dataclass(frozen=True)
+class _ExecRecordContext:
+    worktree_path: Path
+    out_path: Path
+    stage: str
+    heading: str
+    run: RunRecord
+    repo_path: Path
+    demo_cfg: DemoConfig
+    provider: str
+    model: str
+    beyonder_thread_id: str
+    dispatcher: Any
+    snap_reader: Any
+    custom_dispatch: bool
+    dispatch_fn: Any
+    snapshot_fn: Any
+    beyonder_review_fn: Any
+    abort_check: Any
+    title: str
+    fallback_timeout: float | None
+    hard_deadline: float | None
+    fallback_deadline: float | None
+
+
+def _maybe_run_beyonder_review(ctx: _ExecRecordContext, *, saw_live_thread: bool) -> str:
+    should_review = (
+        ctx.demo_cfg.beyonder_review
+        and ctx.stage == "after"
+        and (
+            ctx.beyonder_review_fn is not None
+            or (
+                not ctx.custom_dispatch
+                and saw_live_thread
+                and _looks_like_video_file(ctx.out_path)
+            )
+        )
+    )
+    if not should_review or _is_aborted(ctx.abort_check):
+        return ""
+    reviewer = ctx.beyonder_review_fn or _review_demo_with_beyonder
+    approved, b_reason, b_fix = reviewer(
+        run=ctx.run,
+        stage=ctx.stage,
+        heading=ctx.heading,
+        repo_path=ctx.repo_path,
+        worktree_path=ctx.worktree_path,
+        video_path=ctx.out_path,
+        provider=ctx.provider,
+        model=ctx.model,
+        beyonder_thread_id=ctx.beyonder_thread_id,
+        dispatch_fn=ctx.dispatch_fn,
+        snapshot_fn=ctx.snapshot_fn,
+        abort_check=ctx.abort_check,
+    )
+    if approved:
+        return ""
+    parts = [p for p in (b_reason, b_fix) if p]
+    return " — ".join(parts) or "Demo did not visibly prove the acceptance criteria."
+
+
+def _evaluate_recording_gates(
+    ctx: _ExecRecordContext,
+    *,
+    saw_live_thread: bool,
+) -> tuple[list[str], list[str], str]:
+    if _looks_like_video_file(ctx.out_path):
+        _trim_leading_blank(ctx.out_path)
+    run_video_gate = (
+        saw_live_thread or ctx.snapshot_fn is not None or _looks_like_video_file(ctx.out_path)
+    )
+    video_errors = _validate_demo_video(ctx.out_path) if run_video_gate else []
+    hygiene_errors = _check_worktree_hygiene(ctx.worktree_path, ctx.stage)
+    beyonder_feedback = (
+        ""
+        if video_errors or hygiene_errors
+        else _maybe_run_beyonder_review(ctx, saw_live_thread=saw_live_thread)
+    )
+    return video_errors, hygiene_errors, beyonder_feedback
+
+
+def _format_final_gate_failure(
+    out_path: Path,
+    video_errors: list[str],
+    hygiene_errors: list[str],
+    beyonder_feedback: str,
+) -> tuple[Path | None, str]:
+    all_errors = [*video_errors, *hygiene_errors]
+    if beyonder_feedback:
+        all_errors.append(f"Beyonder vision review rejected demo: {beyonder_feedback}")
+    if video_errors or beyonder_feedback:
+        return None, f"PR video failed quality checks: {'; '.join(all_errors)}"
+    return out_path, f"Worktree hygiene warning: {'; '.join(hygiene_errors)}"
+
+
+def _run_exec_recording_attempt(
+    ctx: _ExecRecordContext,
+    *,
+    attempt: int,
+    prompt_text: str,
+    target_thread_id: str,
+) -> tuple[str, bool, str | None]:
+    """Dispatch one recording attempt and wait for completion."""
+    if _is_aborted(ctx.abort_check):
+        return target_thread_id, False, "PR video recording cancelled because run was aborted."
+    previous_run_id = _read_prev_run_id(ctx.snap_reader, target_thread_id)
+    res, dispatch_err = _dispatch_t3_prompt_safe(
+        ctx.dispatcher,
+        worktree_path=ctx.worktree_path,
+        title=ctx.title if attempt == 0 else f"{ctx.title} (retry)",
+        prompt_text=prompt_text,
+        existing_thread_id=target_thread_id,
+        provider=ctx.provider,
+        model=ctx.model,
+    )
+    if dispatch_err or res is None:
+        return target_thread_id, False, f"PR video request to exec thread failed: {dispatch_err}"
+
+    next_tid = str(getattr(res, "thread_id", "") or target_thread_id)
+    if attempt > 0:
+        time.sleep(0.2 if ctx.snapshot_fn is not None else 1.0)
+    aborted, turn_finished, saw_live = _poll_exec_thread_turn(
+        thread_id=next_tid,
+        previous_run_id=previous_run_id,
+        out_path=ctx.out_path,
+        snap_reader=ctx.snap_reader,
+        custom_dispatch=ctx.custom_dispatch,
+        snapshot_fn=ctx.snapshot_fn,
+        hard_deadline=ctx.hard_deadline,
+        fallback_deadline=ctx.fallback_deadline,
+        abort_check=ctx.abort_check,
+    )
+    if aborted:
+        return next_tid, saw_live, "PR video recording cancelled because run was aborted."
+    if _file_size_positive(ctx.out_path) <= 0:
+        return next_tid, saw_live, _missing_output_error(
+            ctx.out_path, next_tid, turn_finished, ctx.fallback_timeout
+        )
+    return next_tid, saw_live, None
+
+
+def _run_exec_retry_loop(
+    ctx: _ExecRecordContext,
+    *,
+    initial_prompt: str,
+    exec_thread_id: str,
+    max_attempts: int = 2,
+) -> tuple[Path | None, str]:
+    current_prompt = initial_prompt
+    target_thread_id = exec_thread_id
+    for attempt in range(max_attempts):
+        target_thread_id, saw_live, fatal_err = _run_exec_recording_attempt(
+            ctx, attempt=attempt, prompt_text=current_prompt, target_thread_id=target_thread_id
+        )
+        if fatal_err is not None:
+            return None, fatal_err
+        video_errors, hygiene_errors, beyonder_feedback = _evaluate_recording_gates(
+            ctx, saw_live_thread=saw_live
+        )
+        if not video_errors and not hygiene_errors and not beyonder_feedback:
+            return ctx.out_path, ""
+        can_retry = (
+            attempt + 1 < max_attempts
+            and not _is_aborted(ctx.abort_check)
+            and (saw_live or ctx.snapshot_fn is not None or ctx.beyonder_review_fn is not None)
+        )
+        if not can_retry:
+            return _format_final_gate_failure(
+                ctx.out_path, video_errors, hygiene_errors, beyonder_feedback
+            )
+        current_prompt = _build_pr_video_retry_prompt(
+            run=ctx.run,
+            stage=ctx.stage,
+            worktree_path=ctx.worktree_path,
+            out_path=ctx.out_path,
+            video_errors=video_errors,
+            hygiene_errors=hygiene_errors,
+            beyonder_feedback=beyonder_feedback,
+            attempt=attempt + 2,
+        )
+    return None, f"PR video recording exhausted retries for {ctx.out_path.name}."
+
+
+def _resolve_exec_deadlines(
+    *,
+    timeout_seconds: float | None,
+    cfg_timeout: int | None,
+    custom_dispatch: bool,
+    has_snapshot_fn: bool,
+) -> tuple[float | None, float | None, float | None]:
+    """Return `(display_timeout, hard_deadline, fallback_deadline)`.
+
+    Live production threads with `timeout_seconds=None` keep `hard_deadline=None`
+    (no artificial timer); explicit timeouts and test mocks get bounded deadlines.
+    """
+    now = time.monotonic()
+    if timeout_seconds is not None:
+        secs = max(0.05, float(timeout_seconds))
+        dl = now + secs
+        return secs, dl, dl
+
+    mocked_io = custom_dispatch or has_snapshot_fn or subprocess.run is not _ORIG_SUBPROCESS_RUN
+    if cfg_timeout is not None:
+        secs = max(0.05, float(cfg_timeout))
+        dl = now + secs
+        return secs, (dl if mocked_io else None), dl
+    if has_snapshot_fn:
+        dl = now + 5.0
+        return 5.0, dl, dl
+    if mocked_io:
+        dl = now + 2.0
+        return 2.0, dl, dl
+    return None, None, None
 
 
 def _record_via_exec_thread(
@@ -1067,510 +1026,221 @@ def _record_via_exec_thread(
     snapshot_fn: Any = None,
     beyonder_review_fn: Any = None,
     abort_check: Any = None,
+    timeout_seconds: float | None = None,
 ) -> tuple[Path | None, str]:
-    """Ask the existing executor thread to actually use the feature and record the PR video."""
+    """Ask the existing executor thread to use the feature and record the PR video."""
     if dispatch_fn is None and _find_tool("ffmpeg") is None:
         return None, "PR video skipped: ffmpeg is not installed on PATH."
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.unlink(missing_ok=True)
-    prompt = _build_pr_video_thread_prompt(
-        run=run,
+
+    custom_dispatch = _is_custom_dispatch(dispatch_fn)
+    fallback_timeout, hard_deadline, fallback_deadline = _resolve_exec_deadlines(
+        timeout_seconds=timeout_seconds,
+        cfg_timeout=demo_cfg.timeout_seconds,
+        custom_dispatch=custom_dispatch,
+        has_snapshot_fn=snapshot_fn is not None,
+    )
+    ctx = _ExecRecordContext(
+        worktree_path=worktree_path,
+        out_path=out_path,
         stage=stage,
         heading=heading,
-        worktree_path=worktree_path,
+        run=run,
         repo_path=repo_path,
-        out_path=out_path,
+        demo_cfg=demo_cfg,
+        provider=provider,
+        model=model,
+        beyonder_thread_id=beyonder_thread_id,
+        dispatcher=dispatch_fn or _default_t3_dispatch,
+        snap_reader=snapshot_fn or (None if custom_dispatch else _default_t3_snapshot),
+        custom_dispatch=custom_dispatch,
+        dispatch_fn=dispatch_fn,
+        snapshot_fn=snapshot_fn,
+        beyonder_review_fn=beyonder_review_fn,
+        abort_check=abort_check,
+        title=f"[pr-video:{stage}] {(run.title or run.id)[:36]}",
+        fallback_timeout=fallback_timeout,
+        hard_deadline=hard_deadline,
+        fallback_deadline=fallback_deadline,
     )
-    dispatcher = dispatch_fn or _default_t3_dispatch
-    snap_reader = snapshot_fn or (_default_t3_snapshot if dispatch_fn is None else None)
-    title = f"[pr-video:{stage}] {(run.title or run.id)[:36]}"
-
-    def _read_prev_run_id(tid: str) -> str:
-        if snap_reader is None or not tid:
-            return ""
-        with suppress(Exception):
-            snap = snap_reader(tid)
-            if snap is not None and getattr(snap, "latest_run_id", None):
-                return str(snap.latest_run_id)
-        return ""
-
-    def _is_aborted() -> bool:
-        if abort_check is None:
-            return False
-        with suppress(Exception):
-            return bool(abort_check())
-        return False
-
-    # No artificial timeout cap while a live Exec thread is actively recording & inspecting.
-    # Only fall back to `demo_cfg.timeout_seconds` when no live thread snapshot is available.
-    fallback_timeout = (
-        max(1, int(demo_cfg.timeout_seconds))
-        if demo_cfg.timeout_seconds is not None
-        else None
+    prompt = _build_pr_video_thread_prompt(
+        run=run, stage=stage, heading=heading, worktree_path=worktree_path, repo_path=repo_path, out_path=out_path
     )
-    fallback_deadline = (
-        time.monotonic() + fallback_timeout if fallback_timeout is not None else None
-    )
-    current_prompt = prompt
-    target_thread_id = exec_thread_id
-    max_attempts = 2
-
-    for attempt in range(max_attempts):
-        if _is_aborted():
-            return None, "PR video recording cancelled because run was aborted."
-        previous_run_id = _read_prev_run_id(target_thread_id)
-        try:
-            result = dispatcher(
-                repo_path=worktree_path,
-                title=title if attempt == 0 else f"{title} (retry)",
-                prompt_text=current_prompt,
-                existing_thread_id=target_thread_id,
-                provider=provider,
-                model=model,
-                timeout=30,
-                which_fn=shutil.which,
-                run_fn=subprocess.run,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return None, f"PR video request to exec thread failed: {exc}"
-
-        thread_id = str(getattr(result, "thread_id", "") or target_thread_id)
-        target_thread_id = thread_id
-        if attempt > 0:
-            # On retry, give T3 a brief beat to pick up the new prompt before polling.
-            time.sleep(0.2 if snapshot_fn is not None else 1.0)
-
-        last_thread_check = 0.0
-        last_seen_size = -1
-        stable_ticks = 0
-        saw_live_thread = False
-        poll_interval = 0.05 if snapshot_fn is not None else 3.0
-        sleep_step = 0.02 if snapshot_fn is not None else 0.5
-        turn_finished = False
-
-        while True:
-            if _is_aborted():
-                return None, "PR video recording cancelled because run was aborted."
-            now = time.monotonic()
-            if (
-                not saw_live_thread
-                and fallback_deadline is not None
-                and now >= fallback_deadline
-            ):
-                break
-            if snap_reader is not None and thread_id and (now - last_thread_check) >= poll_interval:
-                last_thread_check = now
-                snap = None
-                with suppress(Exception):
-                    snap = snap_reader(thread_id)
-                if snap is not None:
-                    saw_live_thread = True
-                    stale_reused = bool(
-                        previous_run_id
-                        and not getattr(snap, "is_active", False)
-                        and getattr(snap, "latest_run_id", None) == previous_run_id
-                    )
-                    if getattr(snap, "is_terminal", False) and not stale_reused:
-                        turn_finished = True
-                        break
-            if out_path.exists():
-                try:
-                    cur_size = out_path.stat().st_size
-                except OSError:
-                    cur_size = 0
-                if cur_size > 0:
-                    if dispatch_fn is not None and snapshot_fn is None:
-                        turn_finished = True
-                        break
-                    # Only fall back to file-size stability when no live T3 thread snapshot
-                    # is available (e.g. mocked unit tests); for real T3 threads, wait for
-                    # `snap.is_terminal` so Exec finishes visual inspection & any self-fix.
-                    if not saw_live_thread:
-                        if cur_size == last_seen_size:
-                            stable_ticks += 1
-                        else:
-                            last_seen_size = cur_size
-                            stable_ticks = 0
-                        if stable_ticks >= 4:
-                            turn_finished = True
-                            break
-            time.sleep(sleep_step)
-
-        if not out_path.exists() or out_path.stat().st_size <= 0:
-            if turn_finished:
-                return (
-                    None,
-                    f"Exec agent (thread {thread_id}) finished without producing {out_path.name}.",
-                )
-            detail = f" (thread {thread_id})" if thread_id else ""
-            return (
-                None,
-                (
-                    f"Exec agent{detail} did not produce the PR video {out_path.name} within "
-                    f"{fallback_timeout}s."
-                ),
-            )
-
-        # Trim leading blank intro before running deterministic quality gates.
-        if _looks_like_video_file(out_path):
-            _trim_leading_blank(out_path)
-
-        # Validate recorded video quality and worktree hygiene.
-        run_video_gate = saw_live_thread or snapshot_fn is not None or _looks_like_video_file(out_path)
-        video_errors = _validate_demo_video(out_path) if run_video_gate else []
-        hygiene_errors = _check_worktree_hygiene(worktree_path, stage)
-        beyonder_feedback = ""
-        if not video_errors and not hygiene_errors:
-            should_beyonder_review = (
-                demo_cfg.beyonder_review
-                and stage == "after"
-                and (
-                    beyonder_review_fn is not None
-                    or (dispatch_fn is None and saw_live_thread and _looks_like_video_file(out_path))
-                )
-            )
-            if should_beyonder_review and not _is_aborted():
-                reviewer = beyonder_review_fn or _review_demo_with_beyonder
-                approved, b_reason, b_fix = reviewer(
-                    run=run,
-                    stage=stage,
-                    heading=heading,
-                    repo_path=repo_path,
-                    worktree_path=worktree_path,
-                    video_path=out_path,
-                    provider=provider,
-                    model=model,
-                    beyonder_thread_id=beyonder_thread_id,
-                    dispatch_fn=dispatch_fn,
-                    snapshot_fn=snapshot_fn,
-                    abort_check=abort_check,
-                )
-                if not approved:
-                    parts = [p for p in (b_reason, b_fix) if p]
-                    beyonder_feedback = " — ".join(parts) or "Demo did not visibly prove the acceptance criteria."
-            if not beyonder_feedback:
-                return out_path, ""
-
-        can_retry = (
-            attempt + 1 < max_attempts
-            and not _is_aborted()
-            and (saw_live_thread or snapshot_fn is not None or beyonder_review_fn is not None)
-        )
-        if can_retry:
-            current_prompt = _build_pr_video_retry_prompt(
-                run=run,
-                stage=stage,
-                worktree_path=worktree_path,
-                out_path=out_path,
-                video_errors=video_errors,
-                hygiene_errors=hygiene_errors,
-                beyonder_feedback=beyonder_feedback,
-            )
-            continue
-
-        all_errors = [*video_errors, *hygiene_errors]
-        if beyonder_feedback:
-            all_errors.append(f"Beyonder vision review rejected demo: {beyonder_feedback}")
-        if video_errors or beyonder_feedback:
-            return None, f"PR video failed quality checks: {'; '.join(all_errors)}"
-        return out_path, f"Worktree hygiene warning: {'; '.join(hygiene_errors)}"
-
-    return None, f"PR video recording exhausted retries for {out_path.name}."
+    return _run_exec_retry_loop(ctx, initial_prompt=prompt, exec_thread_id=exec_thread_id)
 
 
-def _looks_like_video_file(video_path: Path) -> bool:
-    try:
-        with video_path.open("rb") as fh:
-            head = fh.read(16)
-    except OSError:
-        return False
-    if len(head) < 8:
-        return False
-    return (
-        b"ftyp" in head
-        or head.startswith(b"\x1a\x45\xdf\xa3")  # WebM/Matroska
-        or (head[:4] == b"RIFF" and head[8:12] == b"AVI ")
-    )
+# ---------------------------------------------------------------------------
+# Top-level run demo orchestration
+# ---------------------------------------------------------------------------
 
 
-def _frame_has_content(frame: bytes, width: int, height: int) -> bool:
-    """Return True when a low-res RGB frame has more than a blank/flat background."""
-    total = width * height
-    if total <= 0 or len(frame) < total * 3:
-        return False
-    # Estimate the dominant background from the frame's average colour.
-    red = green = blue = 0
-    for idx in range(0, total * 3, 3):
-        red += frame[idx]
-        green += frame[idx + 1]
-        blue += frame[idx + 2]
-    avg_r = red / total
-    avg_g = green / total
-    avg_b = blue / total
-    changed = 0
-    for idx in range(0, total * 3, 3):
-        diff = (
-            abs(frame[idx] - avg_r)
-            + abs(frame[idx + 1] - avg_g)
-            + abs(frame[idx + 2] - avg_b)
-        )
-        if diff > 55:
-            changed += 1
-    # A blank terminal/demo intro is flat background; real UI/text has many contrasting pixels.
-    return changed >= max(12, int(total * 0.004))
-
-
-def _find_first_content_time(video_path: Path, ffmpeg: str) -> float:
-    """Scan low-res frames from ffmpeg and return when visible content first appears."""
-    scan_fps = 10
-    width, height = 96, 54
-    frame_bytes = width * height * 3
-    proc = subprocess.Popen(
-        [
-            ffmpeg,
-            "-v",
-            "error",
-            "-i",
-            str(video_path),
-            "-vf",
-            f"fps={scan_fps},scale={width}:{height}",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        assert proc.stdout is not None
-        index = 0
-        while True:
-            frame = proc.stdout.read(frame_bytes)
-            if len(frame) < frame_bytes:
-                break
-            if _frame_has_content(frame, width, height):
-                return index / scan_fps
-            index += 1
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-        with suppress(Exception):
-            proc.wait(timeout=5)
-        if proc.stdout is not None:
-            proc.stdout.close()
-    return 0.0
-
-
-def _trim_leading_blank(video_path: Path) -> Path:
-    """Trim leading blank/uniform frames so PR demo videos start on visible content."""
-    if video_path.suffix.lower() not in {".mp4", ".webm", ".mov", ".m4v", ".mkv"}:
-        return video_path
-    ffmpeg = _find_tool("ffmpeg")
-    if not ffmpeg or not video_path.exists() or not _looks_like_video_file(video_path):
-        return video_path
-
-    try:
-        content_time = _find_first_content_time(video_path, ffmpeg)
-    except (OSError, subprocess.SubprocessError):
-        return video_path
-    if content_time <= 0.15:
-        return video_path
-
-    suffix = video_path.suffix.lower()
-    if suffix == ".webm":
-        codec_args = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "34"]
-    else:
-        codec_args = [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ]
-    trimmed = video_path.with_name(f".{video_path.stem}.trimmed{video_path.suffix}")
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{max(0.0, content_time - 0.05):.3f}",
-                "-i",
-                str(video_path),
-                "-an",
-                *codec_args,
-                str(trimmed),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            check=False,
-        )
-        if proc.returncode == 0 and trimmed.exists() and trimmed.stat().st_size > 0:
-            os.replace(trimmed, video_path)
-        else:
-            trimmed.unlink(missing_ok=True)
-    except (OSError, subprocess.SubprocessError):
-        trimmed.unlink(missing_ok=True)
-    return video_path
-
-
-def _parse_github_repo(repo_path: Path) -> str | None:
-    """Return `owner/repo` from `origin` remote URL, or `None`."""
-    proc = subprocess.run(
-        ["git", "remote", "get-url", "origin"],
-        cwd=repo_path,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    url = proc.stdout.strip()
-    match = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
-    return match.group(1) if match else None
-
-
-def upload_demo_asset(
-    *,
+def _prepare_demo_worktree(
+    wm: WorktreeManager,
     repo_path: Path,
-    run: RunRecord,
+    run_id: str,
     stage: str,
-    video_path: Path,
-    demo_cfg: DemoConfig,
-) -> str | None:
-    """Upload `video_path` using the configured strategy and return a GitHub-embeddable HTTPS URL."""
-    if demo_cfg.upload_strategy == "none":
+    git_ref: str,
+) -> Path:
+    if stage == "after" and wm.branch_exists(git_ref):
+        from machina.config import worktrees_dir
+
+        branch_wt = worktrees_dir(repo_path, run_id) / f"_demo_{stage}"
+        branch_wt.parent.mkdir(parents=True, exist_ok=True)
+        if branch_wt.exists():
+            wm.remove_worktree(branch_wt)
+        proc = wm._git(["worktree", "add", str(branch_wt), git_ref], check=False)
+        if proc.returncode == 0 and branch_wt.exists():
+            return branch_wt
+    return wm.create_detached_worktree(run_id, f"_demo_{stage}", git_ref)
+
+
+def _ensure_docker_demo_ready(config: MachinaConfig) -> str | None:
+    if not config.demo.use_docker:
         return None
+    from machina.sandbox.demo_sandbox import ensure_demo_image
+    from machina.sandbox.docker_runner import DockerRunner, DockerUnavailableError
 
-    gh_repo = _parse_github_repo(repo_path)
-    if not gh_repo:
-        return None
-
-    slug = slugify_branch_name(run.title or run.integration_branch) or "demo"
-    asset_name = f"{slug}-{stage}{video_path.suffix}"
-
-    if demo_cfg.upload_strategy == "release":
-        if not shutil.which("gh"):
-            return None
-        tag = demo_cfg.release_tag
-        try:
-            view_proc = subprocess.run(
-                ["gh", "release", "view", tag],
-                cwd=repo_path,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-            )
-            if view_proc.returncode != 0:
-                create_proc = subprocess.run(
-                    [
-                        "gh",
-                        "release",
-                        "create",
-                        tag,
-                        "--prerelease",
-                        "--title",
-                        "Machina PR Demo Videos",
-                        "--notes",
-                        "Automated demo video assets attached to Machina pull requests.",
-                    ],
-                    cwd=repo_path,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=30,
-                    check=False,
-                )
-                if create_proc.returncode != 0:
-                    return None
-
-            with tempfile.TemporaryDirectory(prefix="machina-asset-") as tmp_dir:
-                named_asset = Path(tmp_dir) / asset_name
-                shutil.copy2(video_path, named_asset)
-                up_proc = subprocess.run(
-                    ["gh", "release", "upload", tag, str(named_asset), "--clobber"],
-                    cwd=repo_path,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=90,
-                    check=False,
-                )
-                if up_proc.returncode != 0:
-                    return None
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return f"https://github.com/{gh_repo}/releases/download/{tag}/{asset_name}"
-
-    if demo_cfg.upload_strategy == "media_branch":
-        return _upload_to_media_branch(
-            repo_path=repo_path,
-            gh_repo=gh_repo,
-            branch=demo_cfg.media_branch,
-            asset_name=asset_name,
-            video_path=video_path,
+    try:
+        DockerRunner(config.docker).ensure_available(force_refresh=True)
+    except DockerUnavailableError:
+        return (
+            "Docker is offline — start Docker Desktop and restart the run "
+            "to record PR demo videos (host Playwright fallback is disabled)."
         )
-
+    if not ensure_demo_image(image=config.demo.docker_image):
+        return (
+            f"Mandatory Docker demo image `{config.demo.docker_image}` "
+            "failed to build — fix Docker and restart the run "
+            "(host Playwright fallback is disabled)."
+        )
     return None
 
 
-def _upload_to_media_branch(
+def _execute_stage_recorder(
     *,
+    recorder: str,
+    wt_path: Path,
+    out_path: Path,
+    stage: str,
+    heading: str,
+    run: RunRecord,
     repo_path: Path,
-    gh_repo: str,
-    branch: str,
-    asset_name: str,
-    video_path: Path,
-) -> str | None:
-    wm = WorktreeManager(repo_path)
-    wm._git(["fetch", "origin", branch], check=False)
-    rel_dest = Path("demos") / asset_name
-    with tempfile.TemporaryDirectory(prefix="machina-media-") as tmp_dir:
-        wt_path = Path(tmp_dir) / "wt"
-        if wm.remote_branch_exists(branch):
-            wm._git(["worktree", "add", "-B", branch, str(wt_path), f"origin/{branch}"], check=False)
-        elif wm.branch_exists(branch):
-            wm._git(["worktree", "add", str(wt_path), branch], check=False)
-        else:
-            wm._git(["worktree", "add", "--orphan", "-b", branch, str(wt_path)], check=False)
-        if not wt_path.exists():
-            return None
+    config: MachinaConfig,
+    thread_ctx: tuple[str, str, str, str],
+    abort_check: Any,
+) -> tuple[Path | None, str]:
+    provider, model, exec_thread_id, beyonder_thread_id = thread_ctx
+    if recorder == "exec_thread":
+        docker_err = _ensure_docker_demo_ready(config)
+        if docker_err is not None:
+            return None, docker_err
+        return _record_via_exec_thread(
+            worktree_path=wt_path,
+            out_path=out_path,
+            stage=stage,
+            heading=heading,
+            run=run,
+            repo_path=repo_path,
+            demo_cfg=config.demo,
+            provider=provider,
+            model=model,
+            exec_thread_id=exec_thread_id,
+            beyonder_thread_id=beyonder_thread_id,
+            abort_check=abort_check,
+        )
+    if recorder == "command":
+        return _record_via_command(
+            worktree_path=wt_path,
+            out_path=out_path,
+            stage=stage,
+            run=run,
+            demo_cfg=config.demo,
+        )
+    if recorder == "playwright":
+        return _record_via_playwright(
+            worktree_path=wt_path,
+            out_path=out_path,
+            demo_cfg=config.demo,
+        )
+    return None, ""
+
+
+def _extract_run_thread_context(
+    run: RunRecord,
+    config: MachinaConfig,
+) -> tuple[str, str, str, str]:
+    metrics = run.baseline_metrics or {}
+    provider = (config.defaults.t3_provider or "").strip() or str(metrics.get("provider") or "").strip()
+    model = (config.defaults.t3_model or "").strip() or str(metrics.get("model") or "").strip()
+    exec_tid = str(metrics.get("exec_thread_id") or "").strip() or str(metrics.get("t3_thread_id") or "").strip()
+    beyonder_tid = str(metrics.get("beyonder_thread_id") or "").strip() or str(metrics.get("review_thread_id") or "").strip()
+    return provider, model, exec_tid, beyonder_tid
+
+
+_NO_RECORDER_NOTE = (
+    "No video recorder configured or installed. "
+    "Set `demo.command` in `.machina/config.yaml` (writing to `$MACHINA_DEMO_OUT`), "
+    "keep a selected T3 provider/model plus active exec thread for in-thread "
+    "recording, or install Playwright (`playwright install chromium`)."
+)
+
+
+def _record_single_stage(
+    *,
+    wm: WorktreeManager,
+    repo_path: Path,
+    out_dir: Path,
+    run: RunRecord,
+    config: MachinaConfig,
+    stage: Literal["before", "after"],
+    git_ref: str,
+    heading: str,
+    thread_ctx: tuple[str, str, str, str],
+    abort_check: Any,
+) -> DemoArtifact:
+    provider, model, exec_tid, _ = thread_ctx
+    wt_path = _prepare_demo_worktree(wm, repo_path, run.id, stage, git_ref)
+    try:
+        recorder = resolve_recorder(
+            wt_path, config.demo, repo_path, provider=provider, model=model, exec_thread_id=exec_tid
+        )
+        if recorder is None:
+            return DemoArtifact(stage=stage, title=heading, recorder="none", notes=_NO_RECORDER_NOTE)
+
+        out_path = out_dir / f"{stage}.mp4"
         try:
-            dest = wt_path / rel_dest
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(video_path, dest)
-            wm._git(["add", str(rel_dest)], cwd=wt_path)
-            wm._git(["commit", "-m", f"chore(demos): add {asset_name}"], cwd=wt_path, check=False)
-            push = wm._git(["push", "-u", "origin", branch], cwd=wt_path, check=False)
-            if push.returncode != 0:
-                return None
-            return f"https://github.com/{gh_repo}/raw/{branch}/demos/{asset_name}"
-        finally:
-            wm.remove_worktree(wt_path)
+            recorded, err = _execute_stage_recorder(
+                recorder=recorder,
+                wt_path=wt_path,
+                out_path=out_path,
+                stage=stage,
+                heading=heading,
+                run=run,
+                repo_path=repo_path,
+                config=config,
+                thread_ctx=thread_ctx,
+                abort_check=abort_check,
+            )
+        except subprocess.TimeoutExpired:
+            recorded, err = None, f"Demo recorder timed out after {config.demo.timeout_seconds}s."
+
+        remote_url: str | None = None
+        if recorded is not None and recorded.exists():
+            recorded = _trim_leading_blank(recorded)
+            remote_url = upload_demo_asset(
+                repo_path=repo_path, run=run, stage=stage, video_path=recorded, demo_cfg=config.demo
+            )
+        return DemoArtifact(
+            stage=stage,
+            title=heading,
+            local_path=str(recorded) if recorded else None,
+            remote_url=remote_url,
+            recorder=recorder,
+            notes=err,
+        )
+    finally:
+        wm.remove_worktree(wt_path)
 
 
 def record_run_demos(
@@ -1589,160 +1259,20 @@ def record_run_demos(
     wm = worktree_manager or WorktreeManager(repo_path)
     out_dir = demos_dir(repo_path, run.id)
     out_dir.mkdir(parents=True, exist_ok=True)
+    thread_ctx = _extract_run_thread_context(run, config)
 
-    metrics = run.baseline_metrics or {}
-    provider = (config.defaults.t3_provider or "").strip() or str(
-        metrics.get("provider") or ""
-    ).strip()
-    model = (config.defaults.t3_model or "").strip() or str(metrics.get("model") or "").strip()
-    exec_thread_id = (
-        str(metrics.get("exec_thread_id") or "").strip()
-        or str(metrics.get("t3_thread_id") or "").strip()
-    )
-    beyonder_thread_id = (
-        str(metrics.get("beyonder_thread_id") or "").strip()
-        or str(metrics.get("review_thread_id") or "").strip()
-    )
-
-    artifacts: list[DemoArtifact] = []
-    for stage, git_ref, heading in planned_demo_stages(run.profile, run):
-        wt_path: Path | None = None
-        if stage == "after" and wm.branch_exists(git_ref):
-            # Check out the actual integration branch so Exec can commit any visual
-            # bugfix discovered while recording/inspecting the demo video.
-            from machina.config import worktrees_dir
-
-            branch_wt = worktrees_dir(repo_path, run.id) / f"_demo_{stage}"
-            branch_wt.parent.mkdir(parents=True, exist_ok=True)
-            if branch_wt.exists():
-                wm.remove_worktree(branch_wt)
-            proc = wm._git(["worktree", "add", str(branch_wt), git_ref], check=False)
-            if proc.returncode == 0 and branch_wt.exists():
-                wt_path = branch_wt
-        if wt_path is None:
-            wt_path = wm.create_detached_worktree(run.id, f"_demo_{stage}", git_ref)
-        try:
-            recorder = resolve_recorder(
-                wt_path,
-                config.demo,
-                repo_path,
-                provider=provider,
-                model=model,
-                exec_thread_id=exec_thread_id,
-            )
-            if recorder is None:
-                artifacts.append(
-                    DemoArtifact(
-                        stage=stage,
-                        title=heading,
-                        recorder="none",
-                        notes=(
-                            "No video recorder configured or installed. "
-                            "Set `demo.command` in `.machina/config.yaml` (writing to `$MACHINA_DEMO_OUT`), "
-                            "keep a selected T3 provider/model plus active exec thread for in-thread "
-                            "recording, or install Playwright (`playwright install chromium`)."
-                        ),
-                    )
-                )
-                continue
-
-            out_path = out_dir / f"{stage}.mp4"
-            recorded: Path | None = None
-            err = ""
-            try:
-                if recorder == "exec_thread":
-                    if config.demo.use_docker:
-                        from machina.sandbox.demo_sandbox import ensure_demo_image
-                        from machina.sandbox.docker_runner import (
-                            DockerRunner,
-                            DockerUnavailableError,
-                        )
-
-                        try:
-                            DockerRunner(config.docker).ensure_available(force_refresh=True)
-                        except DockerUnavailableError:
-                            err = (
-                                "Docker is offline — start Docker Desktop and restart the run "
-                                "to record PR demo videos (host Playwright fallback is disabled)."
-                            )
-                            recorded = None
-                        else:
-                            if not ensure_demo_image(image=config.demo.docker_image):
-                                err = (
-                                    f"Mandatory Docker demo image `{config.demo.docker_image}` "
-                                    "failed to build — fix Docker and restart the run "
-                                    "(host Playwright fallback is disabled)."
-                                )
-                                recorded = None
-                            else:
-                                recorded, err = _record_via_exec_thread(
-                                    worktree_path=wt_path,
-                                    out_path=out_path,
-                                    stage=stage,
-                                    heading=heading,
-                                    run=run,
-                                    repo_path=repo_path,
-                                    demo_cfg=config.demo,
-                                    provider=provider,
-                                    model=model,
-                                    exec_thread_id=exec_thread_id,
-                                    beyonder_thread_id=beyonder_thread_id,
-                                    abort_check=abort_check,
-                                )
-                    else:
-                        recorded, err = _record_via_exec_thread(
-                            worktree_path=wt_path,
-                            out_path=out_path,
-                            stage=stage,
-                            heading=heading,
-                            run=run,
-                            repo_path=repo_path,
-                            demo_cfg=config.demo,
-                            provider=provider,
-                            model=model,
-                            exec_thread_id=exec_thread_id,
-                            beyonder_thread_id=beyonder_thread_id,
-                            abort_check=abort_check,
-                        )
-                elif recorder == "command":
-                    recorded, err = _record_via_command(
-                        worktree_path=wt_path,
-                        out_path=out_path,
-                        stage=stage,
-                        run=run,
-                        demo_cfg=config.demo,
-                    )
-                elif recorder == "playwright":
-                    recorded, err = _record_via_playwright(
-                        worktree_path=wt_path,
-                        out_path=out_path,
-                        demo_cfg=config.demo,
-                    )
-            except subprocess.TimeoutExpired:
-                err = f"Demo recorder timed out after {config.demo.timeout_seconds}s."
-
-            remote_url: str | None = None
-            if recorded is not None and recorded.exists():
-                recorded = _trim_leading_blank(recorded)
-                remote_url = upload_demo_asset(
-                    repo_path=repo_path,
-                    run=run,
-                    stage=stage,
-                    video_path=recorded,
-                    demo_cfg=config.demo,
-                )
-
-            artifacts.append(
-                DemoArtifact(
-                    stage=stage,
-                    title=heading,
-                    local_path=str(recorded) if recorded else None,
-                    remote_url=remote_url,
-                    recorder=recorder,
-                    notes=err,
-                )
-            )
-        finally:
-            wm.remove_worktree(wt_path)
-
-    return artifacts
+    return [
+        _record_single_stage(
+            wm=wm,
+            repo_path=repo_path,
+            out_dir=out_dir,
+            run=run,
+            config=config,
+            stage=stage,
+            git_ref=git_ref,
+            heading=heading,
+            thread_ctx=thread_ctx,
+            abort_check=abort_check,
+        )
+        for stage, git_ref, heading in planned_demo_stages(run.profile, run)
+    ]

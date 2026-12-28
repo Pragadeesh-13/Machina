@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
+import fnmatch
 from collections import defaultdict
 from collections.abc import Sequence
 
 from machina.models import TaskRecord, TaskSpec, TaskStatus
+from machina.utils import normalize_rel_path
 
 
 class DAGValidationError(ValueError):
     """Raised when a Task DAG has cycles, duplicate IDs, or missing dependencies."""
 
 
-def validate_dag(tasks: Sequence[TaskSpec]) -> list[str]:
-    """Validate task DAG acyclicity and return a deterministic topological order.
-
-    Uses Kahn's algorithm with lexicographical tie-breaking on task IDs.
-    """
-    if not tasks:
-        raise DAGValidationError("Task DAG cannot be empty.")
-
+def _build_dag_graph(
+    tasks: Sequence[TaskSpec],
+) -> tuple[dict[str, int], dict[str, list[str]]]:
     seen: set[str] = set()
     for task in tasks:
         if task.id in seen:
@@ -28,7 +25,6 @@ def validate_dag(tasks: Sequence[TaskSpec]) -> list[str]:
 
     in_degree: dict[str, int] = {t.id: 0 for t in tasks}
     dependents: dict[str, list[str]] = defaultdict(list)
-
     for task in tasks:
         for dep in task.depends_on:
             if dep == task.id:
@@ -39,7 +35,18 @@ def validate_dag(tasks: Sequence[TaskSpec]) -> list[str]:
                 )
             dependents[dep].append(task.id)
             in_degree[task.id] += 1
+    return in_degree, dependents
 
+
+def validate_dag(tasks: Sequence[TaskSpec]) -> list[str]:
+    """Validate task DAG acyclicity and return a deterministic topological order.
+
+    Uses Kahn's algorithm with lexicographical tie-breaking on task IDs.
+    """
+    if not tasks:
+        raise DAGValidationError("Task DAG cannot be empty.")
+
+    in_degree, dependents = _build_dag_graph(tasks)
     ready = sorted(tid for tid, deg in in_degree.items() if deg == 0)
     order: list[str] = []
 
@@ -84,12 +91,12 @@ def compute_waves(tasks: Sequence[TaskSpec]) -> list[list[str]]:
 def get_ready_tasks(tasks: Sequence[TaskRecord]) -> list[TaskRecord]:
     """Return PENDING tasks whose upstream dependencies are all MERGED."""
     status_by_id = {t.id: t.status for t in tasks}
-    ready: list[TaskRecord] = []
-    for task in tasks:
-        if task.status != TaskStatus.PENDING:
-            continue
-        if all(status_by_id.get(dep) == TaskStatus.MERGED for dep in task.depends_on):
-            ready.append(task)
+    ready = [
+        task
+        for task in tasks
+        if task.status == TaskStatus.PENDING
+        and all(status_by_id.get(dep) == TaskStatus.MERGED for dep in task.depends_on)
+    ]
     return sorted(ready, key=lambda t: t.id)
 
 
@@ -98,16 +105,9 @@ def is_dag_complete(tasks: Sequence[TaskRecord]) -> bool:
     return bool(tasks) and all(t.status == TaskStatus.MERGED for t in tasks)
 
 
-def _normalize_pattern(pattern: str) -> str:
-    clean = pattern.strip().replace("\\", "/")
-    while clean.startswith("./"):
-        clean = clean[2:]
-    return clean.lstrip("/")
-
-
 def _patterns_overlap(a: str, b: str) -> bool:
-    na = _normalize_pattern(a)
-    nb = _normalize_pattern(b)
+    na = normalize_rel_path(a)
+    nb = normalize_rel_path(b)
     if not na or not nb:
         return False
     if na == nb:
@@ -116,23 +116,14 @@ def _patterns_overlap(a: str, b: str) -> bool:
         return True
     if nb.endswith("/") and na.startswith(nb):
         return True
-    import fnmatch
-
     return fnmatch.fnmatch(na, nb) or fnmatch.fnmatch(nb, na)
 
 
-def find_parallel_file_overlaps(
-    tasks: Sequence[TaskSpec],
-) -> list[tuple[str, str, list[str]]]:
-    """Find pairs of parallelizable tasks whose `allowed_files` overlap.
-
-    Two tasks are parallelizable when neither is a transitive dependency of the other.
-    Returns `(task_a_id, task_b_id, overlapping_patterns)` sorted deterministically.
-    """
+def _compute_ancestors_map(tasks: Sequence[TaskSpec]) -> dict[str, set[str]]:
     by_id = {t.id: t for t in tasks}
     ancestors: dict[str, set[str]] = {}
 
-    def get_ancestors(tid: str, visiting: set[str] | None = None) -> set[str]:
+    def _walk(tid: str, visiting: set[str] | None = None) -> set[str]:
         if tid in ancestors:
             return ancestors[tid]
         seen = set() if visiting is None else visiting
@@ -144,30 +135,49 @@ def find_parallel_file_overlaps(
         if task is not None:
             for dep in task.depends_on:
                 res.add(dep)
-                res.update(get_ancestors(dep, next_seen))
+                res.update(_walk(dep, next_seen))
         if visiting is None:
             ancestors[tid] = res
         return res
 
+    for task in tasks:
+        _walk(task.id)
+    return ancestors
+
+
+def _overlapping_patterns(files_a: Sequence[str], files_b: Sequence[str]) -> list[str]:
+    matched: list[str] = []
+    for p1 in files_a:
+        for p2 in files_b:
+            if not _patterns_overlap(p1, p2):
+                continue
+            label = p1 if p1 == p2 else f"{p1} <-> {p2}"
+            if label not in matched:
+                matched.append(label)
+    return matched
+
+
+def find_parallel_file_overlaps(
+    tasks: Sequence[TaskSpec],
+) -> list[tuple[str, str, list[str]]]:
+    """Find pairs of parallelizable tasks whose `allowed_files` overlap.
+
+    Two tasks are parallelizable when neither is a transitive dependency of the other.
+    Returns `(task_a_id, task_b_id, overlapping_patterns)` sorted deterministically.
+    """
+    ancestors = _compute_ancestors_map(tasks)
     ordered = sorted(tasks, key=lambda t: t.id)
     overlaps: list[tuple[str, str, list[str]]] = []
     for i, t1 in enumerate(ordered):
         if not t1.allowed_files:
             continue
-        anc1 = get_ancestors(t1.id)
+        anc1 = ancestors.get(t1.id, set())
         for t2 in ordered[i + 1 :]:
             if not t2.allowed_files:
                 continue
-            anc2 = get_ancestors(t2.id)
-            if t1.id in anc2 or t2.id in anc1:
+            if t1.id in ancestors.get(t2.id, set()) or t2.id in anc1:
                 continue
-            matched: list[str] = []
-            for p1 in t1.allowed_files:
-                for p2 in t2.allowed_files:
-                    if _patterns_overlap(p1, p2):
-                        label = p1 if p1 == p2 else f"{p1} <-> {p2}"
-                        if label not in matched:
-                            matched.append(label)
+            matched = _overlapping_patterns(t1.allowed_files, t2.allowed_files)
             if matched:
                 overlaps.append((t1.id, t2.id, matched))
     return overlaps

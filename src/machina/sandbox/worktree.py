@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 from machina.config import worktrees_dir
+from machina.utils import normalize_rel_path
 
 _PROFILE_BRANCH_PREFIX: dict[str, str] = {
     "feature": "feat",
@@ -65,12 +66,12 @@ class WorktreeManager:
         proc = subprocess.run(
             ["git", *args],
             cwd=cwd or self.repo_path,
+            check=False,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            check=False,
         )
         if check and proc.returncode != 0:
             raise WorktreeError(
@@ -141,6 +142,41 @@ class WorktreeManager:
         self._git(["worktree", "add", "--detach", str(wt_path), ref])
         return wt_path
 
+    def _resolve_sync_target(
+        self, base_branch: str, *, remote: str, fetch: bool
+    ) -> str | None:
+        if self.has_remote(remote):
+            if fetch:
+                self._git(["fetch", remote, base_branch], check=False)
+            remote_ref = f"{remote}/{base_branch}"
+            verified = self._git(
+                ["rev-parse", "--verify", f"refs/remotes/{remote_ref}"], check=False
+            )
+            return remote_ref if verified.returncode == 0 else None
+        return base_branch if self.branch_exists(base_branch) else None
+
+    def _merge_into_worktree(
+        self,
+        merge_wt: Path,
+        source_ref: str,
+        target_branch: str,
+        message: str,
+    ) -> str:
+        proc = self._git(
+            ["merge", "--no-ff", "-m", message, source_ref],
+            cwd=merge_wt,
+            check=False,
+        )
+        if proc.returncode != 0:
+            conflicts = self.unresolved_conflict_files(merge_wt)
+            self.abort_merge(merge_wt)
+            combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            if conflicts or "CONFLICT" in combined_err:
+                raise MergeConflictError(source_ref, target_branch, conflicts)
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise WorktreeError(f"git merge {source_ref} into {target_branch} failed: {detail}")
+        return self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
+
     def sync_integration_branch(
         self,
         run_id: str,
@@ -150,20 +186,8 @@ class WorktreeManager:
         remote: str = "origin",
         fetch: bool = True,
     ) -> tuple[bool, str]:
-        """Sync `integration_branch` with the latest `<remote>/<base_branch>` before opening a PR.
-
-        Returns `(merged, head_sha)`. Raises `MergeConflictError` if syncing hits a conflict.
-        """
-        target_ref: str | None = None
-        if self.has_remote(remote):
-            if fetch:
-                self._git(["fetch", remote, base_branch], check=False)
-            remote_ref = f"{remote}/{base_branch}"
-            if self._git(["rev-parse", "--verify", f"refs/remotes/{remote_ref}"], check=False).returncode == 0:
-                target_ref = remote_ref
-        elif self.branch_exists(base_branch):
-            target_ref = base_branch
-
+        """Sync `integration_branch` with the latest `<remote>/<base_branch>` before opening a PR."""
+        target_ref = self._resolve_sync_target(base_branch, remote=remote, fetch=fetch)
         current_sha = self._git(["rev-parse", integration_branch]).stdout.strip()
         if not target_ref or self.is_ancestor(target_ref, integration_branch):
             return False, current_sha
@@ -171,42 +195,15 @@ class WorktreeManager:
         merge_wt = worktrees_dir(self.repo_path, run_id) / "_pr_sync"
         if merge_wt.exists():
             self.remove_worktree(merge_wt)
-
         merge_wt.parent.mkdir(parents=True, exist_ok=True)
         self._git(["worktree", "add", str(merge_wt), integration_branch])
         try:
-            proc = self._git(
-                [
-                    "merge",
-                    "--no-ff",
-                    "-m",
-                    f"chore: sync {integration_branch} with {target_ref}",
-                    target_ref,
-                ],
-                cwd=merge_wt,
-                check=False,
+            new_sha = self._merge_into_worktree(
+                merge_wt,
+                target_ref,
+                integration_branch,
+                f"chore: sync {integration_branch} with {target_ref}",
             )
-            if proc.returncode != 0:
-                conflicts_proc = self._git(
-                    ["diff", "--name-only", "--diff-filter=U"],
-                    cwd=merge_wt,
-                    check=False,
-                )
-                conflicts = [
-                    line.strip()
-                    for line in conflicts_proc.stdout.splitlines()
-                    if line.strip()
-                ]
-                self._git(["merge", "--abort"], cwd=merge_wt, check=False)
-                combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-                if conflicts or "CONFLICT" in combined_err:
-                    raise MergeConflictError(target_ref, integration_branch, conflicts)
-                raise WorktreeError(
-                    f"git merge {target_ref} into {integration_branch} failed: "
-                    f"{(proc.stderr or proc.stdout or '').strip()}"
-                )
-
-            new_sha = self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
             return True, new_sha
         finally:
             self.remove_worktree(merge_wt)
@@ -300,27 +297,15 @@ class WorktreeManager:
 
     def changed_files(self, worktree_path: Path, base_ref: str) -> list[str]:
         """Return all files changed relative to `base_ref`, including untracked files."""
-        files: set[str] = set()
-
-        diff_proc = self._git(
-            ["diff", "--name-only", base_ref],
-            cwd=worktree_path,
-        )
-        for line in diff_proc.stdout.splitlines():
-            line = line.strip()
-            if line:
-                files.add(line)
-
+        diff_proc = self._git(["diff", "--name-only", base_ref], cwd=worktree_path)
         untracked_proc = self._git(
-            ["ls-files", "--others", "--exclude-standard"],
-            cwd=worktree_path,
+            ["ls-files", "--others", "--exclude-standard"], cwd=worktree_path
         )
-        for line in untracked_proc.stdout.splitlines():
-            line = line.strip()
-            if line:
-                files.add(line)
-
-        return sorted(f for f in files if not _is_transient_cache_path(f))
+        files = {
+            *_non_empty_lines(diff_proc.stdout),
+            *_non_empty_lines(untracked_proc.stdout),
+        }
+        return sorted(f for f in files if not is_transient_cache_path(f))
 
     def check_scope_warnings(
         self,
@@ -347,22 +332,23 @@ class WorktreeManager:
         """Move `refs/heads/<branch_name>` back to `sha` (used to roll back failed merges)."""
         self._git(["update-ref", f"refs/heads/{branch_name}", sha])
 
+    def _stage_non_transient(self, worktree_path: Path) -> list[str]:
+        self._git(["add", "-A"], cwd=worktree_path)
+        staged_proc = self._git(
+            ["diff", "--cached", "--name-only"], cwd=worktree_path, check=False
+        )
+        staged_names = _non_empty_lines(staged_proc.stdout)
+        excluded = [p for p in staged_names if is_transient_cache_path(p)]
+        if excluded:
+            self._git(["reset", "-q", "HEAD", "--", *excluded], cwd=worktree_path, check=False)
+        return [p for p in staged_names if not is_transient_cache_path(p)]
+
     def commit_all(self, worktree_path: Path, message: str) -> bool:
         """Stage and commit working tree changes in a worktree (excluding `.machina/` and transient caches)."""
         status = self._git(["status", "--porcelain"], cwd=worktree_path).stdout.strip()
         if not status:
             return False
-        self._git(["add", "-A"], cwd=worktree_path)
-        staged_names = self._git(
-            ["diff", "--cached", "--name-only"], cwd=worktree_path, check=False
-        ).stdout.splitlines()
-        excluded = [
-            p.strip()
-            for p in staged_names
-            if p.strip() and _is_transient_cache_path(p.strip())
-        ]
-        if excluded:
-            self._git(["reset", "-q", "HEAD", "--", *excluded], cwd=worktree_path, check=False)
+        self._stage_non_transient(worktree_path)
         staged = self._git(["diff", "--cached", "--quiet"], cwd=worktree_path, check=False)
         if staged.returncode == 0:
             return False
@@ -376,11 +362,7 @@ class WorktreeManager:
         branch_name: str,
         integration_branch: str,
     ) -> str:
-        """Merge a task branch into the integration branch using a dedicated merge worktree.
-
-        This avoids touching the user's primary repository checkout.
-        Returns the resulting commit SHA on `integration_branch`.
-        """
+        """Merge a task branch into the integration branch using a dedicated merge worktree."""
         merge_root = worktrees_dir(self.repo_path, run_id)
         legacy_merge_wt = merge_root / "_integration"
         if legacy_merge_wt.exists():
@@ -390,38 +372,12 @@ class WorktreeManager:
         merge_wt.parent.mkdir(parents=True, exist_ok=True)
         self._git(["worktree", "add", str(merge_wt), integration_branch])
         try:
-            proc = self._git(
-                [
-                    "merge",
-                    "--no-ff",
-                    "-m",
-                    f"machina({run_id}): merge task {task_id}",
-                    branch_name,
-                ],
-                cwd=merge_wt,
-                check=False,
+            return self._merge_into_worktree(
+                merge_wt,
+                branch_name,
+                integration_branch,
+                f"machina({run_id}): merge task {task_id}",
             )
-            if proc.returncode != 0:
-                conflicts_proc = self._git(
-                    ["diff", "--name-only", "--diff-filter=U"],
-                    cwd=merge_wt,
-                    check=False,
-                )
-                conflicts = [
-                    line.strip()
-                    for line in conflicts_proc.stdout.splitlines()
-                    if line.strip()
-                ]
-                self._git(["merge", "--abort"], cwd=merge_wt, check=False)
-                combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-                if conflicts or "CONFLICT" in combined_err:
-                    raise MergeConflictError(branch_name, integration_branch, conflicts)
-                raise WorktreeError(
-                    f"git merge {branch_name} into {integration_branch} failed: "
-                    f"{(proc.stderr or proc.stdout or '').strip()}"
-                )
-
-            return self._git(["rev-parse", "HEAD"], cwd=merge_wt).stdout.strip()
         finally:
             self.remove_worktree(merge_wt)
 
@@ -432,11 +388,7 @@ class WorktreeManager:
             cwd=worktree_path,
             check=False,
         )
-        return sorted(
-            line.strip()
-            for line in proc.stdout.splitlines()
-            if line.strip()
-        )
+        return sorted(_non_empty_lines(proc.stdout))
 
     def abort_merge(self, worktree_path: Path) -> None:
         """Safely abort an in-progress git merge in `worktree_path` (no-op if none)."""
@@ -447,11 +399,7 @@ class WorktreeManager:
         worktree_path: Path,
         integration_branch: str,
     ) -> list[str]:
-        """Merge `integration_branch` into `worktree_path`, leaving conflict markers in place.
-
-        Returns the sorted list of conflicted file paths (empty list if the merge
-        completed cleanly without conflicts).
-        """
+        """Merge `integration_branch` into `worktree_path`, leaving conflict markers in place."""
         self.commit_all(worktree_path, "machina: checkpoint before conflict resolution")
         proc = self._git(
             ["merge", "--no-edit", integration_branch],
@@ -477,49 +425,15 @@ class WorktreeManager:
         worktree_path: Path,
         message: str,
     ) -> list[str]:
-        """Verify conflicts are resolved and commit the merge in `worktree_path`.
-
-        Returns any remaining unresolved file paths (or files that still contain
-        conflict markers). Returns an empty list when the resolution commit succeeds.
-        """
-        # Stage all non-transient edits first so git clears resolved index entries.
-        self._git(["add", "-A"], cwd=worktree_path)
-        staged_names = self._git(
-            ["diff", "--cached", "--name-only"], cwd=worktree_path, check=False
-        ).stdout.splitlines()
-        excluded = [
-            p.strip()
-            for p in staged_names
-            if p.strip() and _is_transient_cache_path(p.strip())
-        ]
-        if excluded:
-            self._git(["reset", "-q", "HEAD", "--", *excluded], cwd=worktree_path, check=False)
-
+        """Verify conflicts are resolved and commit the merge in `worktree_path`."""
+        staged_names = self._stage_non_transient(worktree_path)
         remaining = self.unresolved_conflict_files(worktree_path)
         if remaining:
             return remaining
 
-        # Guard against agents accidentally staging files with raw conflict markers.
-        marker_files: list[str] = []
-        for raw_rel in staged_names:
-            rel = raw_rel.strip()
-            if not rel or _is_transient_cache_path(rel):
-                continue
-            fpath = worktree_path / rel
-            if not fpath.is_file():
-                continue
-            try:
-                content = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if (
-                "\n<<<<<<< " in f"\n{content}"
-                and "\n=======\n" in f"\n{content}"
-                and "\n>>>>>>> " in f"\n{content}"
-            ):
-                marker_files.append(rel)
+        marker_files = _find_conflict_marker_files(worktree_path, staged_names)
         if marker_files:
-            return sorted(set(marker_files))
+            return marker_files
 
         merge_head = self._git(
             ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
@@ -548,9 +462,29 @@ _TRANSIENT_CACHE_SUFFIXES = (".pyc", ".pyo", ".pyd")
 _TRANSIENT_CACHE_FILES = frozenset({".coverage"})
 
 
+def _non_empty_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _has_conflict_markers(fpath: Path) -> bool:
+    if not fpath.is_file():
+        return False
+    try:
+        content = f"\n{fpath.read_text(encoding='utf-8', errors='ignore')}"
+    except OSError:
+        return False
+    return "\n<<<<<<< " in content and "\n=======\n" in content and "\n>>>>>>> " in content
+
+
+def _find_conflict_marker_files(worktree_path: Path, rel_paths: list[str]) -> list[str]:
+    return sorted(
+        {rel for rel in rel_paths if _has_conflict_markers(worktree_path / rel)}
+    )
+
+
 def is_transient_cache_path(raw: str) -> bool:
     """Return True for build/test cache artifacts that must never be committed by Machina."""
-    clean = _strip_leading_rel_prefix(raw)
+    clean = normalize_rel_path(raw)
     if not clean:
         return False
     parts = clean.split("/")
@@ -564,17 +498,12 @@ def is_transient_cache_path(raw: str) -> bool:
 _is_transient_cache_path = is_transient_cache_path
 
 
-def _strip_leading_rel_prefix(raw: str) -> str:
-    clean = raw.strip().replace("\\", "/")
-    while clean.startswith("./"):
-        clean = clean[2:]
-    return clean.lstrip("/")
-
-
 def _matches_scope(path: str, pattern: str) -> bool:
     """Match a relative repo file path against an exact path, directory prefix, or glob."""
-    normalized_path = _strip_leading_rel_prefix(path)
-    normalized_pattern = _strip_leading_rel_prefix(pattern)
+    normalized_path = normalize_rel_path(path)
+    normalized_pattern = normalize_rel_path(pattern)
+    if not normalized_path or not normalized_pattern:
+        return False
     if normalized_pattern.endswith("/"):
         return normalized_path.startswith(normalized_pattern)
     if normalized_path == normalized_pattern:

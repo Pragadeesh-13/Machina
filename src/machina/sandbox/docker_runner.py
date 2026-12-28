@@ -12,8 +12,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlparse
 
 from machina.config import DockerConfig
@@ -183,6 +184,12 @@ class DockerRunner:
             or (isinstance(k, tuple) and bool(k) and k[0] == "docker_info")
         )
 
+    def _raise_missing_docker_cli(self, exc: FileNotFoundError) -> NoReturn:
+        self.invalidate_availability_cache()
+        raise DockerUnavailableError(
+            "Docker CLI was not found on PATH. Machina requires Docker for sandboxed verification."
+        ) from exc
+
     def ensure_available(self, *, force_refresh: bool = False) -> str:
         """Fail fast if Docker CLI or daemon is not reachable (with bounded TTL caching)."""
         cache_key = self._availability_cache_key()
@@ -192,21 +199,12 @@ class DockerRunner:
                 return str(cached_version)
 
         try:
-            proc = subprocess.run(
+            proc = self._execute_docker_argv(
                 ["docker", "info", "--format", "{{.ServerVersion}}"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=10,
-                check=False,
             )
         except FileNotFoundError as exc:
-            self.invalidate_availability_cache()
-            raise DockerUnavailableError(
-                "Docker CLI was not found on PATH. Machina requires Docker for sandboxed verification."
-            ) from exc
+            self._raise_missing_docker_cli(exc)
         except subprocess.TimeoutExpired as exc:
             self.invalidate_availability_cache()
             raise DockerUnavailableError(
@@ -361,21 +359,100 @@ class DockerRunner:
                         f"Failed to auto-build machina-dev:latest: {build_res.detail}"
                     )
 
-    def _ensure_python_repo_image(self, worktree_path: Path) -> str:
-        """Build/reuse a cached Docker image with the target Python repo's dependencies."""
-        manifests = self._find_python_manifests(worktree_path)
-        if not manifests:
-            self._ensure_dev_image_built()
-            return "machina-dev:latest"
+    @staticmethod
+    def _decode_stream(data: bytes | str | None) -> str:
+        if isinstance(data, bytes):
+            return data.decode("utf-8", errors="replace")
+        return data or ""
 
+    @staticmethod
+    def _hash_image_inputs(
+        files: list[tuple[str, Path]],
+        *,
+        prefix: str | None = None,
+    ) -> str:
+        """Compute the 12-char SHA-256 digest used to key cached repo Docker images."""
         hasher = hashlib.sha256()
-        for rel, mf in manifests:
-            hasher.update(rel.encode("utf-8"))
+        if prefix is not None:
+            hasher.update(prefix.encode("utf-8"))
+            hasher.update(b"\0")
+        for label, mf in files:
+            hasher.update(label.encode("utf-8"))
             hasher.update(b"\0")
             hasher.update(mf.read_bytes())
             hasher.update(b"\0")
-        tag = f"machina-env-{hasher.hexdigest()[:12]}:latest"
+        return hasher.hexdigest()[:12]
 
+    @staticmethod
+    def _write_python_repo_context(
+        tmp_dir: Path,
+        manifests: list[tuple[str, Path]],
+        py_env_path: str,
+    ) -> None:
+        for rel, mf in manifests:
+            dest = tmp_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(mf, dest)
+        dockerfile = (
+            "FROM machina-dev:latest\n"
+            "WORKDIR /workspace\n"
+            f"ENV PYTHONPATH={py_env_path}\n"
+            "COPY . /tmp/machina-deps/\n"
+            "RUN python - <<'PY'\n"
+            "import pathlib, subprocess, sys, tomllib\n"
+            "deps_dir = pathlib.Path('/tmp/machina-deps')\n"
+            "pkgs = []\n"
+            "for pyp in sorted(deps_dir.rglob('pyproject.toml')):\n"
+            "    data = tomllib.loads(pyp.read_text(encoding='utf-8'))\n"
+            "    proj = data.get('project') or {}\n"
+            "    pkgs.extend(proj.get('dependencies') or [])\n"
+            "    opt = proj.get('optional-dependencies') or {}\n"
+            "    for grp in ('dev', 'test', 'tests'):\n"
+            "        pkgs.extend(opt.get(grp) or [])\n"
+            "if pkgs:\n"
+            "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *pkgs])\n"
+            "for req_name in ('requirements.txt', 'requirements-dev.txt'):\n"
+            "    for req in sorted(deps_dir.rglob(req_name)):\n"
+            "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', str(req)])\n"
+            "PY\n"
+            "RUN rm -rf /tmp/machina-deps\n"
+        )
+        (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+
+    @staticmethod
+    def _write_node_repo_context(
+        tmp_dir: Path,
+        lock_candidates: list[Path],
+        base_image: str,
+    ) -> None:
+        copied_names: list[str] = []
+        for mf in lock_candidates:
+            shutil.copy2(mf, tmp_dir / mf.name)
+            copied_names.append(mf.name)
+        copy_lines = "\n".join(f"COPY {name} ./" for name in copied_names)
+        dockerfile = (
+            f"FROM {base_image}\n"
+            "WORKDIR /opt/machina-node\n"
+            f"{copy_lines}\n"
+            "RUN if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; "
+            "then npm ci --no-audit --no-fund; "
+            "else npm install --no-audit --no-fund; fi\n"
+            "ENV NODE_PATH=/opt/machina-node/node_modules\n"
+            "ENV PATH=/opt/machina-node/node_modules/.bin:$PATH\n"
+            "WORKDIR /workspace\n"
+        )
+        (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+
+    def _ensure_repo_image(
+        self,
+        *,
+        tag: str,
+        fallback_image: str,
+        tmp_prefix: str,
+        prepare_context: Callable[[Path], None],
+        pre_build: Callable[[], None] | None = None,
+    ) -> str:
+        """Build or reuse a content-addressed Docker image with per-tag serialization."""
         with _BUILT_REPO_IMAGES_LOCK:
             if tag in _BUILT_REPO_IMAGES:
                 return tag
@@ -392,58 +469,44 @@ class DockerRunner:
                     _BUILT_REPO_IMAGES.add(tag)
                 return tag
 
-            self._ensure_dev_image_built()
-            tmp_dir = Path(tempfile.mkdtemp(prefix="machina-env-build-"))
+            if pre_build is not None:
+                pre_build()
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix=tmp_prefix))
             try:
-                for rel, mf in manifests:
-                    dest = tmp_dir / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(mf, dest)
-                py_env_path = ":".join(self._python_paths_for_worktree(worktree_path))
-                dockerfile = (
-                    "FROM machina-dev:latest\n"
-                    "WORKDIR /workspace\n"
-                    f"ENV PYTHONPATH={py_env_path}\n"
-                    "COPY . /tmp/machina-deps/\n"
-                    "RUN python - <<'PY'\n"
-                    "import pathlib, subprocess, sys, tomllib\n"
-                    "deps_dir = pathlib.Path('/tmp/machina-deps')\n"
-                    "pkgs = []\n"
-                    "for pyp in sorted(deps_dir.rglob('pyproject.toml')):\n"
-                    "    data = tomllib.loads(pyp.read_text(encoding='utf-8'))\n"
-                    "    proj = data.get('project') or {}\n"
-                    "    pkgs.extend(proj.get('dependencies') or [])\n"
-                    "    opt = proj.get('optional-dependencies') or {}\n"
-                    "    for grp in ('dev', 'test', 'tests'):\n"
-                    "        pkgs.extend(opt.get(grp) or [])\n"
-                    "if pkgs:\n"
-                    "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *pkgs])\n"
-                    "for req_name in ('requirements.txt', 'requirements-dev.txt'):\n"
-                    "    for req in sorted(deps_dir.rglob(req_name)):\n"
-                    "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', str(req)])\n"
-                    "PY\n"
-                    "RUN rm -rf /tmp/machina-deps\n"
-                )
-                (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-                proc = subprocess.run(
+                prepare_context(tmp_dir)
+                proc = self._execute_docker_argv(
                     ["docker", "build", "-t", tag, str(tmp_dir)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=600,
-                    check=False,
                 )
                 if proc.returncode != 0:
-                    return "machina-dev:latest"
+                    return fallback_image
                 with _BUILT_REPO_IMAGES_LOCK:
                     _BUILT_REPO_IMAGES.add(tag)
                 return tag
             except (OSError, subprocess.SubprocessError):
-                return "machina-dev:latest"
+                return fallback_image
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _ensure_python_repo_image(self, worktree_path: Path) -> str:
+        """Build/reuse a cached Docker image with the target Python repo's dependencies."""
+        manifests = self._find_python_manifests(worktree_path)
+        if not manifests:
+            self._ensure_dev_image_built()
+            return "machina-dev:latest"
+
+        tag = f"machina-env-{self._hash_image_inputs(manifests)}:latest"
+        py_env_path = ":".join(self._python_paths_for_worktree(worktree_path))
+        return self._ensure_repo_image(
+            tag=tag,
+            fallback_image="machina-dev:latest",
+            tmp_prefix="machina-env-build-",
+            prepare_context=lambda tmp_dir: self._write_python_repo_context(
+                tmp_dir, manifests, py_env_path
+            ),
+            pre_build=self._ensure_dev_image_built,
+        )
 
     def _ensure_node_repo_image(self, worktree_path: Path, base_image: str) -> str:
         """Build/reuse a cached Docker image with Node `node_modules` pre-installed off-mount."""
@@ -459,70 +522,109 @@ class DockerRunner:
         if not lock_candidates:
             return base_image
 
-        hasher = hashlib.sha256()
-        hasher.update(base_image.encode("utf-8"))
-        hasher.update(b"\0")
-        for mf in lock_candidates:
-            hasher.update(mf.name.encode("utf-8"))
-            hasher.update(b"\0")
-            hasher.update(mf.read_bytes())
-            hasher.update(b"\0")
-        tag = f"machina-node-{hasher.hexdigest()[:12]}:latest"
+        tag = (
+            f"machina-node-"
+            f"{self._hash_image_inputs([(mf.name, mf) for mf in lock_candidates], prefix=base_image)}"
+            ":latest"
+        )
+        return self._ensure_repo_image(
+            tag=tag,
+            fallback_image=base_image,
+            tmp_prefix="machina-node-build-",
+            prepare_context=lambda tmp_dir: self._write_node_repo_context(
+                tmp_dir, lock_candidates, base_image
+            ),
+        )
 
-        with _BUILT_REPO_IMAGES_LOCK:
-            if tag in _BUILT_REPO_IMAGES:
-                return tag
+    def _resolve_effective_image(self, worktree_path: Path) -> str:
+        effective_image = self.config.image
+        if effective_image == "machina-dev:latest" and self._find_python_manifests(worktree_path):
+            return self._ensure_python_repo_image(worktree_path)
+        if (
+            effective_image.startswith("node:")
+            and self._find_node_manifest_dir(worktree_path) is not None
+        ):
+            return self._ensure_node_repo_image(worktree_path, effective_image)
+        return effective_image
 
-        with _lock_for_image_tag(tag):
-            with _BUILT_REPO_IMAGES_LOCK:
-                if tag in _BUILT_REPO_IMAGES:
-                    return tag
+    def _should_retry_with_dev_image(
+        self, effective_image: str, proc: subprocess.CompletedProcess[str]
+    ) -> bool:
+        if effective_image == "machina-dev:latest" and self._is_missing_image_error(
+            proc.returncode, proc.stderr, effective_image
+        ):
+            return True
+        is_bare_py = bool(re.match(r"^python:3\.\d+(-slim)?$", (effective_image or "").strip()))
+        if not is_bare_py:
+            return False
+        return self._is_missing_python_tool(
+            proc.returncode, proc.stderr, proc.stdout
+        ) or self._is_missing_python_module(proc.returncode, proc.stderr, proc.stdout)
 
-            from machina.setup import docker_image_exists
+    @staticmethod
+    def _execute_docker_argv(
+        argv: list[str], *, timeout: int
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
 
-            if docker_image_exists(tag):
-                with _BUILT_REPO_IMAGES_LOCK:
-                    _BUILT_REPO_IMAGES.add(tag)
-                return tag
+    def _force_remove_container(self, container_name: str) -> None:
+        with suppress(OSError, subprocess.SubprocessError):
+            self._execute_docker_argv(["docker", "rm", "-f", container_name], timeout=10)
 
-            tmp_dir = Path(tempfile.mkdtemp(prefix="machina-node-build-"))
-            try:
-                copied_names: list[str] = []
-                for mf in lock_candidates:
-                    shutil.copy2(mf, tmp_dir / mf.name)
-                    copied_names.append(mf.name)
-                copy_lines = "\n".join(f"COPY {name} ./" for name in copied_names)
-                dockerfile = (
-                    f"FROM {base_image}\n"
-                    "WORKDIR /opt/machina-node\n"
-                    f"{copy_lines}\n"
-                    "RUN if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; "
-                    "then npm ci --no-audit --no-fund; "
-                    "else npm install --no-audit --no-fund; fi\n"
-                    "ENV NODE_PATH=/opt/machina-node/node_modules\n"
-                    "ENV PATH=/opt/machina-node/node_modules/.bin:$PATH\n"
-                    "WORKDIR /workspace\n"
-                )
-                (tmp_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-                proc = subprocess.run(
-                    ["docker", "build", "-t", tag, str(tmp_dir)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=600,
-                    check=False,
-                )
-                if proc.returncode != 0:
-                    return base_image
-                with _BUILT_REPO_IMAGES_LOCK:
-                    _BUILT_REPO_IMAGES.add(tag)
-                return tag
-            except (OSError, subprocess.SubprocessError):
-                return base_image
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+    def _build_timeout_result(
+        self,
+        *,
+        name: str,
+        command: str,
+        timeout: int,
+        exc: subprocess.TimeoutExpired,
+        start: float,
+    ) -> CheckResult:
+        duration_ms = int((time.monotonic() - start) * 1000)
+        stdout = self._decode_stream(exc.stdout)
+        stderr = self._decode_stream(exc.stderr)
+        return CheckResult(
+            name=name,
+            command=command,
+            exit_code=124,
+            passed=False,
+            stdout=stdout,
+            stderr=f"{stderr}\n[machina] Container timed out after {timeout}s.".strip(),
+            duration_ms=duration_ms,
+            timed_out=True,
+        )
+
+    def _build_check_result(
+        self,
+        *,
+        name: str,
+        command: str,
+        proc: subprocess.CompletedProcess[str],
+        duration_ms: int,
+    ) -> CheckResult:
+        if proc.returncode != 0 and _is_docker_daemon_error(
+            proc.stderr, proc.stdout, proc.returncode
+        ):
+            self.invalidate_availability_cache()
+        return CheckResult(
+            name=name,
+            command=command,
+            exit_code=proc.returncode,
+            passed=proc.returncode == 0,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            duration_ms=duration_ms,
+            timed_out=False,
+        )
 
     def run_command(
         self,
@@ -538,128 +640,40 @@ class DockerRunner:
         """Run a single check command inside a fresh Docker container."""
         self.ensure_available()
         timeout = timeout_seconds or self.config.timeout_seconds
-        container_name = f"machina-{uuid.uuid4().hex[:12]}"
-        effective_image = self.config.image
-        if effective_image == "machina-dev:latest" and self._find_python_manifests(worktree_path):
-            effective_image = self._ensure_python_repo_image(worktree_path)
-        elif (
-            effective_image.startswith("node:")
-            and self._find_node_manifest_dir(worktree_path) is not None
-        ):
-            effective_image = self._ensure_node_repo_image(worktree_path, effective_image)
-        argv = self.build_command(
-            worktree_path=worktree_path,
-            command=command,
-            container_name=container_name,
-            holdouts_path=holdouts_path,
-            setup_commands=setup_commands,
-            extra_env=extra_env,
-            image_override=effective_image,
-        )
+        effective_image = self._resolve_effective_image(worktree_path)
+        container_name = ""
+
+        def _invoke(image: str) -> subprocess.CompletedProcess[str]:
+            nonlocal container_name
+            container_name = f"machina-{uuid.uuid4().hex[:12]}"
+            argv = self.build_command(
+                worktree_path=worktree_path,
+                command=command,
+                container_name=container_name,
+                holdouts_path=holdouts_path,
+                setup_commands=setup_commands,
+                extra_env=extra_env,
+                image_override=image,
+            )
+            return self._execute_docker_argv(argv, timeout=timeout)
 
         start = time.monotonic()
         try:
-            proc = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
-            # Auto-build machina-dev:latest / cached repo env image if missing, or auto-upgrade
-            # bare python:3.*-slim configs that hit missing ruff/pytest or ModuleNotFoundError.
-            is_bare_py = bool(re.match(r"^python:3\.\d+(-slim)?$", (effective_image or "").strip()))
-            should_retry_with_dev = (
-                effective_image == "machina-dev:latest"
-                and self._is_missing_image_error(proc.returncode, proc.stderr, effective_image)
-            ) or (
-                is_bare_py
-                and (
-                    self._is_missing_python_tool(proc.returncode, proc.stderr, proc.stdout)
-                    or self._is_missing_python_module(proc.returncode, proc.stderr, proc.stdout)
-                )
-            )
-            if should_retry_with_dev:
-                retry_image = self._ensure_python_repo_image(worktree_path)
-                retry_container = f"machina-{uuid.uuid4().hex[:12]}"
-                container_name = retry_container
-                retry_argv = self.build_command(
-                    worktree_path=worktree_path,
-                    command=command,
-                    container_name=retry_container,
-                    holdouts_path=holdouts_path,
-                    setup_commands=setup_commands,
-                    extra_env=extra_env,
-                    image_override=retry_image,
-                )
-                proc = subprocess.run(
-                    retry_argv,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    check=False,
-                )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            if proc.returncode != 0 and _is_docker_daemon_error(
-                proc.stderr, proc.stdout, proc.returncode
-            ):
-                self.invalidate_availability_cache()
-            return CheckResult(
+            proc = _invoke(effective_image)
+            if self._should_retry_with_dev_image(effective_image, proc):
+                proc = _invoke(self._ensure_python_repo_image(worktree_path))
+            return self._build_check_result(
                 name=name,
                 command=command,
-                exit_code=proc.returncode,
-                passed=proc.returncode == 0,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
-                duration_ms=duration_ms,
-                timed_out=False,
+                proc=proc,
+                duration_ms=int((time.monotonic() - start) * 1000),
             )
         except FileNotFoundError as exc:
-            self.invalidate_availability_cache()
-            raise DockerUnavailableError(
-                "Docker CLI was not found on PATH. Machina requires Docker for sandboxed verification."
-            ) from exc
+            self._raise_missing_docker_cli(exc)
         except subprocess.TimeoutExpired as exc:
-            # Force-remove the timed-out container so it doesn't linger in the background.
-            try:
-                subprocess.run(
-                    ["docker", "rm", "-f", container_name],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            duration_ms = int((time.monotonic() - start) * 1000)
-            stdout = (
-                exc.stdout.decode("utf-8", errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or "")
-            )
-            stderr = (
-                exc.stderr.decode("utf-8", errors="replace")
-                if isinstance(exc.stderr, bytes)
-                else (exc.stderr or "")
-            )
-            return CheckResult(
-                name=name,
-                command=command,
-                exit_code=124,
-                passed=False,
-                stdout=stdout,
-                stderr=f"{stderr}\n[machina] Container timed out after {timeout}s.".strip(),
-                duration_ms=duration_ms,
-                timed_out=True,
+            self._force_remove_container(container_name)
+            return self._build_timeout_result(
+                name=name, command=command, timeout=timeout, exc=exc, start=start
             )
 
 

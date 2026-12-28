@@ -77,13 +77,8 @@ class OrchestrationMixin:
         ind = cls._activity_indicator(run)
         return ind is not None and ind[1] == "#fbbf24"
 
-    @classmethod
-    def _activity_indicator(cls, run: RunRecord) -> tuple[str, str] | None:
-        """Return ``(label, color)`` for an in-progress PR recording / PR creation phase."""
-        if cls._is_completed_run(run):
-            return None
-        metrics = run.baseline_metrics or {}
-        status_msg = str(metrics.get("status_message") or "").strip()
+    @staticmethod
+    def _demo_activity_indicator(metrics: dict[str, Any], status_msg: str) -> tuple[str, str] | None:
         workers = metrics.get("planning_workers")
         pr_vid_worker = (
             str(workers.get("pr-video") or "").strip() if isinstance(workers, dict) else ""
@@ -94,28 +89,31 @@ class OrchestrationMixin:
             or metrics.get("demo_status")
             or (status_msg if "recording" in status_msg.lower() else "")
         ).strip()
-        combined_demo = demo_msg.lower()
-        if (
-            metrics.get("demo_recording")
-            or pr_vid_active
-            or ("recording" in combined_demo and "video" in combined_demo)
-        ):
+        low = demo_msg.lower()
+        if metrics.get("demo_recording") or pr_vid_active or ("recording" in low and "video" in low):
             return (demo_msg or "Verifying feature & recording demo…", "#fbbf24")
-        pr_msg = str(
-            metrics.get("pr_status")
-            or (
-                status_msg
-                if ("creating pr" in status_msg.lower() or "preparing pr" in status_msg.lower())
-                else ""
-            )
-        ).strip()
-        if (
-            metrics.get("pr_creating")
-            or "creating pr" in pr_msg.lower()
-            or "preparing pr" in pr_msg.lower()
-        ):
+        return None
+
+    @staticmethod
+    def _pr_activity_indicator(metrics: dict[str, Any], status_msg: str) -> tuple[str, str] | None:
+        status_low = status_msg.lower()
+        from_status = status_msg if ("creating pr" in status_low or "preparing pr" in status_low) else ""
+        pr_msg = str(metrics.get("pr_status") or from_status).strip()
+        pr_low = pr_msg.lower()
+        if metrics.get("pr_creating") or "creating pr" in pr_low or "preparing pr" in pr_low:
             return (pr_msg or "Preparing PR…", "#c4b5fd")
         return None
+
+    @classmethod
+    def _activity_indicator(cls, run: RunRecord) -> tuple[str, str] | None:
+        """Return ``(label, color)`` for an in-progress PR recording / PR creation phase."""
+        if cls._is_completed_run(run):
+            return None
+        metrics = run.baseline_metrics or {}
+        status_msg = str(metrics.get("status_message") or "").strip()
+        return cls._demo_activity_indicator(metrics, status_msg) or cls._pr_activity_indicator(
+            metrics, status_msg
+        )
 
     def _partition_runs(self) -> tuple[list[RunRecord], list[RunRecord]]:
         ongoing = [r for r in self.runs if not self._is_completed_run(r)]
@@ -206,6 +204,22 @@ class OrchestrationMixin:
         else:
             self._show(Text("Clipboard tool not available — copy the prompt above.", style="#f38ba8"))
 
+    def _build_reused_handoff_metrics(
+        self, existing_run: RunRecord | None, intent: str, *, is_fast: bool, model: str
+    ) -> dict[str, Any]:
+        updated = dict(existing_run.baseline_metrics or {}) if existing_run else {}
+        if is_fast:
+            updated["mode"] = "fast"
+            updated["status_message"] = "Running follow-up burst..."
+            if chosen_model := (model or self._t3_model):
+                updated["model"] = chosen_model
+        turns = list(updated.get("turns") or [])
+        last_same = bool(turns) and turns[-1].get("role") == "user" and turns[-1].get("text") == intent
+        if intent and not last_same:
+            turns.append({"role": "user", "text": intent})
+            updated["turns"] = turns[-30:]
+        return updated
+
     async def _prepare_reused_handoff_run(
         self,
         reuse_run_id: str,
@@ -227,26 +241,14 @@ class OrchestrationMixin:
             )
             return None, prompt_text, True
 
-        updated_metrics = dict(existing_run.baseline_metrics or {}) if existing_run else {}
-        if is_fast:
-            updated_metrics["mode"] = "fast"
-            updated_metrics["status_message"] = "Running follow-up burst..."
-            if model or self._t3_model:
-                updated_metrics["model"] = model or self._t3_model
-        turns = list(updated_metrics.get("turns") or [])
-        if intent and (not turns or turns[-1].get("role") != "user" or turns[-1].get("text") != intent):
-            turns.append({"role": "user", "text": intent})
-            updated_metrics["turns"] = turns[-30:]
-
+        updated_metrics = self._build_reused_handoff_metrics(
+            existing_run, intent, is_fast=is_fast, model=model
+        )
         try:
-            async def _reopen(
-                s: MachinaStore,
-                rid_val: str = reuse_run_id,
-                m_val: dict[str, Any] = updated_metrics,
-            ) -> None:
-                await s.update_run_metrics(rid_val, m_val)
+            async def _reopen(s: MachinaStore) -> None:
+                await s.update_run_metrics(reuse_run_id, updated_metrics)
                 await s.update_run_status(
-                    rid_val, RunStatus.RUNNING if is_fast else RunStatus.PLANNING
+                    reuse_run_id, RunStatus.RUNNING if is_fast else RunStatus.PLANNING
                 )
 
             await self._with_store(_reopen)
@@ -386,6 +388,71 @@ class OrchestrationMixin:
         ok.append("\n  Live progress will appear under ONGOING automatically.", style="#71717a")
         self._show(ok, ttl=4.5)
 
+    def _read_handoff_dispatch_fields(self) -> tuple[str, str, str | None, str, str]:
+        prov = self.query_one("#ho-provider", Input).value.strip()
+        model = self.query_one("#ho-model", Input).value.strip()
+        thread_raw = self.query_one("#ho-thread", Input).value.strip()
+        existing_thread_id: str | None = (
+            None if thread_raw.lower() in ("", "new", "fresh") else thread_raw
+        )
+        dispatch_prov = "" if (existing_thread_id and self._t3_selection_auto) else prov
+        dispatch_model = "" if (existing_thread_id and self._t3_selection_auto) else model
+        return prov, model, existing_thread_id, dispatch_prov, dispatch_model
+
+    def _show_handoff_dispatch_error(self, exc: Exception) -> None:
+        err = Text()
+        err.append("✗ Could not launch T3 Code thread: ", style="bold #f38ba8")
+        err.append(f"{exc}\n", style="#f38ba8")
+        err.append(
+            "  Enter Provider & Model above, or click Copy and pick your model in T3 Code.",
+            style="#71717a",
+        )
+        self._show(err)
+
+    async def _handle_handoff_send_t3(
+        self,
+        profile: RunProfile,
+        intent: str,
+        prompt_text: str,
+        *,
+        repo_override: str | None,
+        title_override: str | None,
+    ) -> None:
+        _, model, existing_thread_id, dispatch_prov, dispatch_model = self._read_handoff_dispatch_fields()
+        repo = repo_override or str(self.repo_path)
+        is_fast = self._pending_handoff_fast
+        title = title_override or (
+            f"[fast:{profile.value}] {intent[:44]}" if is_fast else f"[{profile.value}] {intent[:48]}"
+        )
+        created_run_id: str | None = None
+        if title_override is None and self._pending_handoff_run_id is not None:
+            created_run_id, prompt_text, blocked = await self._prepare_reused_handoff_run(
+                self._pending_handoff_run_id, intent, prompt_text, is_fast=is_fast, model=model
+            )
+            if blocked:
+                return
+        elif title_override is None:
+            created_run_id, prompt_text = await self._prepare_new_handoff_run(
+                repo, profile, intent, prompt_text, is_fast=is_fast, model=model
+            )
+
+        self._show(Text.assemble(("✦ ", f"bold {_BRAND_PURPLE}"), ("Sending to T3 Code...", "bold #c4b5fd")))
+        try:
+            thread_id, reused_thread, fell_back_thread = await self._dispatch_handoff_to_t3(
+                repo, title, prompt_text, existing_thread_id=existing_thread_id,
+                dispatch_prov=dispatch_prov, dispatch_model=dispatch_model,
+            )
+            if thread_id:
+                self._persist_t3_thread("exec", thread_id)
+            if is_fast and created_run_id and thread_id:
+                await self._attach_fast_handoff_thread(created_run_id, thread_id, model)
+            self._hide_handoff()
+            self._show_handoff_dispatch_result(
+                thread_id, reused_thread=reused_thread, fell_back_thread=fell_back_thread
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._show_handoff_dispatch_error(exc)
+
     async def _handle_handoff_action(
         self,
         widget_id: str,
@@ -402,67 +469,14 @@ class OrchestrationMixin:
         if widget_id == "ho-copy":
             await self._copy_handoff_prompt(prompt_text)
             return
-        if widget_id != "ho-send-t3":
-            return
-
-        prov = self.query_one("#ho-provider", Input).value.strip()
-        model = self.query_one("#ho-model", Input).value.strip()
-        thread_raw = self.query_one("#ho-thread", Input).value.strip()
-        existing_thread_id: str | None = (
-            None if thread_raw.lower() in ("", "new", "fresh") else thread_raw
-        )
-        dispatch_prov = "" if (existing_thread_id and self._t3_selection_auto) else prov
-        dispatch_model = "" if (existing_thread_id and self._t3_selection_auto) else model
-        repo = repo_override or str(self.repo_path)
-        is_fast = self._pending_handoff_fast
-        title = title_override or (
-            f"[fast:{profile.value}] {intent[:44]}" if is_fast else f"[{profile.value}] {intent[:48]}"
-        )
-
-        created_run_id: str | None = None
-        reuse_run_id = self._pending_handoff_run_id
-        if title_override is None and reuse_run_id is not None:
-            created_run_id, prompt_text, blocked = await self._prepare_reused_handoff_run(
-                reuse_run_id, intent, prompt_text, is_fast=is_fast, model=model
-            )
-            if blocked:
-                return
-        elif title_override is None:
-            created_run_id, prompt_text = await self._prepare_new_handoff_run(
-                repo, profile, intent, prompt_text, is_fast=is_fast, model=model
-            )
-
-        sending = Text()
-        sending.append("✦ ", style=f"bold {_BRAND_PURPLE}")
-        sending.append("Sending to T3 Code...", style="bold #c4b5fd")
-        self._show(sending)
-
-        try:
-            thread_id, reused_thread, fell_back_thread = await self._dispatch_handoff_to_t3(
-                repo,
-                title,
+        if widget_id == "ho-send-t3":
+            await self._handle_handoff_send_t3(
+                profile,
+                intent,
                 prompt_text,
-                existing_thread_id=existing_thread_id,
-                dispatch_prov=dispatch_prov,
-                dispatch_model=dispatch_model,
+                repo_override=repo_override,
+                title_override=title_override,
             )
-            if thread_id:
-                self._persist_t3_thread("exec", thread_id)
-            if is_fast and created_run_id and thread_id:
-                await self._attach_fast_handoff_thread(created_run_id, thread_id, model)
-            self._hide_handoff()
-            self._show_handoff_dispatch_result(
-                thread_id, reused_thread=reused_thread, fell_back_thread=fell_back_thread
-            )
-        except Exception as exc:  # noqa: BLE001
-            err = Text()
-            err.append("✗ Could not launch T3 Code thread: ", style="bold #f38ba8")
-            err.append(f"{exc}\n", style="#f38ba8")
-            err.append(
-                "  Enter Provider & Model above, or click Copy and pick your model in T3 Code.",
-                style="#71717a",
-            )
-            self._show(err)
 
     # --- Thread interruption, abort, stop, and PR helpers ---
 
@@ -529,6 +543,32 @@ class OrchestrationMixin:
         except Exception as exc:  # noqa: BLE001
             return "", str(exc)
 
+    @staticmethod
+    def _run_cmd_capture(
+        cmd: list[str],
+        *,
+        cwd: str,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        subproc_mod = tui_attr("subprocess", subprocess)
+        kwargs: dict[str, Any] = {
+            "cwd": cwd,
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "check": False,
+        }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return subproc_mod.run(cmd, **kwargs)
+
+    def _clear_planning_indicator(self) -> None:
+        self._planning_in_progress = False
+        self._plan_started_at = None
+        self._update_agent_thread_status()
+
     def _retire_aborted_threads(self, thread_ids: list[str]) -> None:
         """Detach aborted threads from reusable slots so future runs start fresh."""
         aborted_set = {tid.strip() for tid in thread_ids if tid and tid.strip()}
@@ -536,9 +576,7 @@ class OrchestrationMixin:
             self._persist_t3_thread("plan", None)
         if self._t3_exec_thread_id and self._t3_exec_thread_id in aborted_set:
             self._persist_t3_thread("exec", None)
-        self._planning_in_progress = False
-        self._plan_started_at = None
-        self._update_agent_thread_status()
+        self._clear_planning_indicator()
 
     @staticmethod
     def _cleanup_run_git_artifacts(repo: Path | None, run_id: str) -> None:
@@ -649,6 +687,17 @@ class OrchestrationMixin:
         metrics["turns"] = turns[-30:]
         return metrics
 
+    @staticmethod
+    def _extract_failed_interrupt_ids(results: list[Any], thread_ids: list[str]) -> list[str]:
+        if len(results) <= 1:
+            return []
+        ir = results[1]
+        if isinstance(ir, BaseException):
+            return list(thread_ids)
+        if isinstance(ir, dict):
+            return [tid for tid, ok in ir.items() if not ok]
+        return []
+
     async def _stop_turn_only(self, run: RunRecord) -> None:
         """Stop the active T3 thread immediately and permanently mark the run aborted."""
         label = run.title or run.id
@@ -670,13 +719,7 @@ class OrchestrationMixin:
             results = await asyncio.gather(*coros, return_exceptions=True)
             if isinstance(results[0], BaseException):
                 raise results[0]
-            interrupt_failed: list[str] = []
-            if len(results) > 1:
-                ir = results[1]
-                if isinstance(ir, BaseException):
-                    interrupt_failed = list(thread_ids)
-                elif isinstance(ir, dict):
-                    interrupt_failed = [tid for tid, ok in ir.items() if not ok]
+            interrupt_failed = self._extract_failed_interrupt_ids(results, thread_ids)
             helper_id, helper_error = "", ""
             if interrupt_failed:
                 self._show(
@@ -686,9 +729,7 @@ class OrchestrationMixin:
                     ),
                     ttl=30.0,
                 )
-                helper_id, helper_error = await self._launch_abort_helper_thread(
-                    run, interrupt_failed
-                )
+                helper_id, helper_error = await self._launch_abort_helper_thread(run, interrupt_failed)
             await self._refresh_state()
             self._sync_guided_bar()
             self._focus_prompt()
@@ -707,11 +748,22 @@ class OrchestrationMixin:
         except Exception as exc:  # noqa: BLE001
             self._show(Text(f"Abort failed: {exc}", style="#f38ba8"))
 
+    def _run_gh_pr_create_sync(
+        self, run: RunRecord, repo: str, title: str, body: str
+    ) -> subprocess.CompletedProcess[str]:
+        load_cfg = tui_attr("load_config", load_config)
+        branch = (run.integration_branch or "").strip()
+        cmd = ["gh", "pr", "create", "--title", title, "--body", body]
+        if branch and branch not in ("pending", "fast"):
+            with contextlib.suppress(Exception):
+                base_branch = load_cfg(Path(repo)).defaults.base_branch
+                self._run_cmd_capture(["git", "push", "-u", "origin", branch], cwd=repo, timeout=45)
+                cmd.extend(["--head", branch, "--base", base_branch])
+        return self._run_cmd_capture(cmd, cwd=repo, timeout=30)
+
     async def _create_pr_for_run(self, run: RunRecord) -> None:
         """Create a GitHub Pull Request for the active run via ``gh pr create``."""
         shutil_mod = tui_attr("shutil", shutil)
-        subproc_mod = tui_attr("subprocess", subprocess)
-        load_cfg = tui_attr("load_config", load_config)
         repo = run.repo_path or str(self.repo_path)
         if not shutil_mod.which("gh"):
             self._show(Text("✗ `gh` CLI not found on PATH.", style="#f38ba8"))
@@ -725,28 +777,8 @@ class OrchestrationMixin:
             + (f"### Summary\n{summary}\n" if summary else "")
         )
         self._show(Text("✦ Creating Pull Request via gh…", style="bold #c4b5fd"))
-
-        def _run_gh() -> subprocess.CompletedProcess[str]:
-            branch = (run.integration_branch or "").strip()
-            cmd = ["gh", "pr", "create", "--title", title, "--body", body]
-            run_kw = {
-                "cwd": repo,
-                "stdin": subprocess.DEVNULL,
-                "capture_output": True,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "check": False,
-            }
-            if branch and branch not in ("pending", "fast"):
-                with contextlib.suppress(Exception):
-                    base_branch = load_cfg(Path(repo)).defaults.base_branch
-                    subproc_mod.run(["git", "push", "-u", "origin", branch], timeout=45, **run_kw)
-                    cmd.extend(["--head", branch, "--base", base_branch])
-            return subproc_mod.run(cmd, timeout=30, **run_kw)
-
         try:
-            res = await asyncio.to_thread(_run_gh)
+            res = await asyncio.to_thread(self._run_gh_pr_create_sync, run, repo, title, body)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
                 self._show(Text(f"✗ Create PR failed: {detail}", style="#f38ba8"))
@@ -772,28 +804,18 @@ class OrchestrationMixin:
             self._show(Text("No PR linked to this run yet.", style="#f38ba8"))
             return
         shutil_mod = tui_attr("shutil", shutil)
-        subproc_mod = tui_attr("subprocess", subprocess)
         repo = run.repo_path or str(self.repo_path)
         if not shutil_mod.which("gh"):
             self._show(Text("✗ `gh` CLI not found on PATH.", style="#f38ba8"))
             return
         self._show(Text(f"✦ Merging PR {run.pr_url}…", style="bold #c4b5fd"))
-
-        def _run_merge() -> subprocess.CompletedProcess[str]:
-            return subproc_mod.run(
+        try:
+            res = await asyncio.to_thread(
+                self._run_cmd_capture,
                 ["gh", "pr", "merge", run.pr_url or "", "--squash", "--delete-branch"],
                 cwd=repo,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
                 timeout=45,
             )
-
-        try:
-            res = await asyncio.to_thread(_run_merge)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
                 self._show(Text(f"✗ Merge PR failed: {detail}", style="#f38ba8"))
@@ -816,44 +838,9 @@ class OrchestrationMixin:
 
     # --- Fast & Guided run launchers + LangGraph sprint orchestration ---
 
-    async def _create_or_reopen_fast_run(
-        self,
-        rid: str,
-        run_title: str,
-        profile: RunProfile,
-        intent: str,
-        *,
-        continue_run_id: str | None,
+    async def _reopen_existing_fast_run(
+        self, rid: str, profile: RunProfile, intent: str
     ) -> bool:
-        if continue_run_id is None:
-            fast_rec = RunRecord(
-                id=rid,
-                title=run_title,
-                repo_path=str(self.repo_path),
-                profile=profile,
-                base_commit="HEAD",
-                integration_branch="fast",
-                status=RunStatus.RUNNING,
-                baseline_metrics={
-                    "mode": "fast",
-                    "orchestrator_mode": "t3_langgraph_fast",
-                    "turns": [{"role": "user", "text": intent}] if intent else [],
-                },
-            )
-            try:
-                async def _create_fast(s: MachinaStore) -> RunRecord:
-                    created = await s.create_run(fast_rec)
-                    await s.append_event(rid, "fast_burst_created", {"profile": profile.value})
-                    return created
-
-                created_fast = await self._with_store(_create_fast)
-                self._refresh_gen += 1
-                self.runs = [created_fast, *(r for r in self.runs if r.id != rid)]
-                return True
-            except Exception as exc:  # noqa: BLE001
-                self._show(Text(f"Could not create Fast Mode run: {exc}", style="#f38ba8"), ttl=6.0)
-                return False
-
         existing_fast = next((r for r in self.runs if r.id == rid), None)
         m = dict((existing_fast.baseline_metrics or {}) if existing_fast else {})
         next_iter = (existing_fast.iteration if existing_fast else 1) + 1
@@ -883,6 +870,82 @@ class OrchestrationMixin:
             await self._refresh_state(force=True)
         return True
 
+    async def _create_or_reopen_fast_run(
+        self,
+        rid: str,
+        run_title: str,
+        profile: RunProfile,
+        intent: str,
+        *,
+        continue_run_id: str | None,
+    ) -> bool:
+        if continue_run_id is not None:
+            return await self._reopen_existing_fast_run(rid, profile, intent)
+        fast_rec = RunRecord(
+            id=rid,
+            title=run_title,
+            repo_path=str(self.repo_path),
+            profile=profile,
+            base_commit="HEAD",
+            integration_branch="fast",
+            status=RunStatus.RUNNING,
+            baseline_metrics={
+                "mode": "fast",
+                "orchestrator_mode": "t3_langgraph_fast",
+                "turns": [{"role": "user", "text": intent}] if intent else [],
+            },
+        )
+        try:
+            async def _create_fast(s: MachinaStore) -> RunRecord:
+                created = await s.create_run(fast_rec)
+                await s.append_event(rid, "fast_burst_created", {"profile": profile.value})
+                return created
+
+            created_fast = await self._with_store(_create_fast)
+            self._refresh_gen += 1
+            self.runs = [created_fast, *(r for r in self.runs if r.id != rid)]
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._show(Text(f"Could not create Fast Mode run: {exc}", style="#f38ba8"), ttl=6.0)
+            return False
+
+    async def _auto_send_fast_run(
+        self,
+        profile: RunProfile,
+        intent: str,
+        prompt_text: str,
+        *,
+        continue_run_id: str | None,
+        thread_id_override: str | None,
+    ) -> None:
+        self._pending_handoff = None
+        self._pending_handoff_fast = False
+        self._pending_handoff_run_id = None
+        self._set_guided_profile(None)
+        rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
+        first_line = intent.splitlines()[0].strip() if intent else ""
+        run_title = first_line[:60] or rid
+        resolved_prompt = f"Run ID: `{rid}`\n\n" + prompt_text.replace("<this run_id>", rid)
+        if not await self._create_or_reopen_fast_run(
+            rid, run_title, profile, intent, continue_run_id=continue_run_id
+        ):
+            return
+        self._select_active_overview_run(rid)
+        reuse_tid = (
+            (thread_id_override or self._t3_exec_thread_id or None)
+            if continue_run_id
+            else (thread_id_override or None)
+        )
+        self._launch_langgraph_fast(
+            rid,
+            repo_path=str(self.repo_path),
+            profile=profile.value,
+            intent=intent,
+            title=run_title,
+            prompt_text=resolved_prompt,
+            existing_thread_id=reuse_tid,
+        )
+
     async def _start_fast_run(
         self,
         profile: RunProfile,
@@ -902,32 +965,9 @@ class OrchestrationMixin:
         await self._refresh_attachments_bar()
         self.query_one("#ho-thread", Input).value = thread_id_override or self._t3_exec_thread_id
         if auto_send:
-            self._pending_handoff = None
-            self._pending_handoff_fast = False
-            self._pending_handoff_run_id = None
-            self._set_guided_profile(None)
-            rid = continue_run_id or f"run-{uuid.uuid4().hex[:8]}"
-            first_line = intent.splitlines()[0].strip() if intent else ""
-            run_title = first_line[:60] or rid
-            resolved_prompt = f"Run ID: `{rid}`\n\n" + prompt_text.replace("<this run_id>", rid)
-            if not await self._create_or_reopen_fast_run(
-                rid, run_title, profile, intent, continue_run_id=continue_run_id
-            ):
-                return
-            self._select_active_overview_run(rid)
-            reuse_tid = (
-                (thread_id_override or self._t3_exec_thread_id or None)
-                if continue_run_id
-                else (thread_id_override or None)
-            )
-            self._launch_langgraph_fast(
-                rid,
-                repo_path=str(self.repo_path),
-                profile=profile.value,
-                intent=intent,
-                title=run_title,
-                prompt_text=resolved_prompt,
-                existing_thread_id=reuse_tid,
+            await self._auto_send_fast_run(
+                profile, intent, prompt_text,
+                continue_run_id=continue_run_id, thread_id_override=thread_id_override,
             )
             return
 
@@ -1080,6 +1120,121 @@ class OrchestrationMixin:
             await self._refresh_state(force=True)
         self._show(Text(user_msg, style="#f38ba8"), ttl=8.0)
 
+    def _launch_sprint_for_run(
+        self,
+        active: RunRecord,
+        *,
+        intent: str = "",
+        fast_mode: bool = False,
+        auto_approve: bool = False,
+        resume_value: Any | None = None,
+    ) -> asyncio.Task[Any]:
+        return self._launch_langgraph_sprint(
+            active.id,
+            repo_path=active.repo_path or str(self.repo_path),
+            profile=active.profile.value,
+            intent=intent,
+            title=active.title,
+            fast_mode=fast_mode,
+            auto_approve=auto_approve,
+            resume_value=resume_value,
+        )
+
+    async def _execute_sprint_store_call(
+        self,
+        store: MachinaStore,
+        *,
+        run_id: str,
+        repo: str,
+        profile: str | None,
+        intent: str,
+        title: str,
+        prov: str,
+        model: str,
+        think_option_id: str,
+        think_value: str | None,
+        fast_mode: bool,
+        auto_approve: bool,
+        resume_value: Any | None,
+        runtime: Any,
+    ) -> dict[str, Any]:
+        engine_obj = tui_attr("MachinaEngine", MachinaEngine)(store)
+        if resume_value is not None:
+            resume_sprint_fn = tui_attr("resume_t3_sprint", resume_t3_sprint)
+            return await resume_sprint_fn(
+                engine_obj,
+                run_id,
+                resume_value,
+                runtime=runtime,
+                event_callback=self._handle_orchestrator_event,
+            )
+        run_sprint_fn = tui_attr("run_t3_sprint", run_t3_sprint)
+        return await run_sprint_fn(
+            engine_obj,
+            run_id,
+            runtime=runtime,
+            repo_path=repo,
+            profile=profile,
+            intent=intent,
+            title=title,
+            provider=prov,
+            model=model,
+            thought_option_id=think_option_id,
+            thought_level=think_value,
+            fast_mode=fast_mode,
+            auto_approve=auto_approve,
+            human_escalation=True,
+            event_callback=self._handle_orchestrator_event,
+        )
+
+    async def _run_langgraph_sprint_task(
+        self,
+        run_id: str,
+        *,
+        repo: str,
+        profile: str | None,
+        intent: str,
+        title: str,
+        fast_mode: bool,
+        auto_approve: bool,
+        resume_value: Any | None,
+    ) -> dict[str, Any]:
+        prov, model, think_option_id, think_value = self._resolve_tui_t3_options()
+        if resume_value is None and not auto_approve:
+            self._planning_in_progress = True
+            self._plan_started_at = time.monotonic()
+            self._update_agent_thread_status()
+            self._show(
+                Text("✦ LangGraph orchestrator started — planning…", style="bold #c4b5fd"), ttl=4.5
+            )
+        try:
+            rt = self._resolve_t3_runtime()
+            res = await self._with_store(
+                lambda s: self._execute_sprint_store_call(
+                    s,
+                    run_id=run_id, repo=repo, profile=profile, intent=intent, title=title,
+                    prov=prov, model=model, think_option_id=think_option_id,
+                    think_value=think_value, fast_mode=fast_mode, auto_approve=auto_approve,
+                    resume_value=resume_value, runtime=rt,
+                ),
+                retry=False,
+            )
+            self._clear_planning_indicator()
+            with contextlib.suppress(Exception):
+                await self._refresh_state(force=True)
+            self._show_sprint_result_banner(res, title or run_id)
+            return res
+        except asyncio.CancelledError:
+            self._clear_planning_indicator()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._clear_planning_indicator()
+            await self._record_sprint_internal_error(run_id, exc)
+            return {"run_id": run_id, "status": "failed", "error": str(exc)}
+        finally:
+            if self._orchestrator_tasks.get(run_id) is asyncio.current_task():
+                self._orchestrator_tasks.pop(run_id, None)
+
     def _launch_langgraph_sprint(
         self,
         run_id: str,
@@ -1098,77 +1253,13 @@ class OrchestrationMixin:
             if resume_value is None:
                 return existing
             existing.cancel()
-
-        prov, model, think_option_id, think_value = self._resolve_tui_t3_options()
         repo = str(Path(repo_path or self.repo_path).resolve())
-        engine_cls = tui_attr("MachinaEngine", MachinaEngine)
-        run_sprint_fn = tui_attr("run_t3_sprint", run_t3_sprint)
-        resume_sprint_fn = tui_attr("resume_t3_sprint", resume_t3_sprint)
-
-        async def _runner() -> dict[str, Any]:
-            if resume_value is None and not auto_approve:
-                self._planning_in_progress = True
-                self._plan_started_at = time.monotonic()
-                self._update_agent_thread_status()
-                self._show(
-                    Text("✦ LangGraph orchestrator started — planning…", style="bold #c4b5fd"),
-                    ttl=4.5,
-                )
-            try:
-                rt = self._resolve_t3_runtime()
-
-                async def _exec(s: MachinaStore) -> dict[str, Any]:
-                    engine_obj = engine_cls(s)
-                    if resume_value is not None:
-                        return await resume_sprint_fn(
-                            engine_obj,
-                            run_id,
-                            resume_value,
-                            runtime=rt,
-                            event_callback=self._handle_orchestrator_event,
-                        )
-                    return await run_sprint_fn(
-                        engine_obj,
-                        run_id,
-                        runtime=rt,
-                        repo_path=repo,
-                        profile=profile,
-                        intent=intent,
-                        title=title,
-                        provider=prov,
-                        model=model,
-                        thought_option_id=think_option_id,
-                        thought_level=think_value,
-                        fast_mode=fast_mode,
-                        auto_approve=auto_approve,
-                        human_escalation=True,
-                        event_callback=self._handle_orchestrator_event,
-                    )
-
-                res = await self._with_store(_exec, retry=False)
-                self._planning_in_progress = False
-                self._plan_started_at = None
-                self._update_agent_thread_status()
-                with contextlib.suppress(Exception):
-                    await self._refresh_state(force=True)
-                self._show_sprint_result_banner(res, title or run_id)
-                return res
-            except asyncio.CancelledError:
-                self._planning_in_progress = False
-                self._plan_started_at = None
-                self._update_agent_thread_status()
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._planning_in_progress = False
-                self._plan_started_at = None
-                self._update_agent_thread_status()
-                await self._record_sprint_internal_error(run_id, exc)
-                return {"run_id": run_id, "status": "failed", "error": str(exc)}
-            finally:
-                if self._orchestrator_tasks.get(run_id) is asyncio.current_task():
-                    self._orchestrator_tasks.pop(run_id, None)
-
-        task = asyncio.create_task(_runner())
+        task = asyncio.create_task(
+            self._run_langgraph_sprint_task(
+                run_id, repo=repo, profile=profile, intent=intent, title=title,
+                fast_mode=fast_mode, auto_approve=auto_approve, resume_value=resume_value,
+            )
+        )
         self._orchestrator_tasks[run_id] = task
         return task
 
@@ -1215,13 +1306,7 @@ class OrchestrationMixin:
             ttl=4.5,
         )
         if has_interrupt:
-            self._launch_langgraph_sprint(
-                active.id,
-                repo_path=active.repo_path or str(self.repo_path),
-                profile=active.profile.value,
-                title=active.title,
-                resume_value={"approved": True},
-            )
+            self._launch_sprint_for_run(active, resume_value={"approved": True})
             return
 
         existing = self._orchestrator_tasks.get(active.id)
@@ -1232,13 +1317,7 @@ class OrchestrationMixin:
                     if not self.is_mounted:
                         return
                     if await self._has_sprint_interrupt(active.id):
-                        self._launch_langgraph_sprint(
-                            active.id,
-                            repo_path=active.repo_path or str(self.repo_path),
-                            profile=active.profile.value,
-                            title=active.title,
-                            resume_value={"approved": True},
-                        )
+                        self._launch_sprint_for_run(active, resume_value={"approved": True})
                         return
                     task_now = self._orchestrator_tasks.get(active.id)
                     if task_now is None or task_now.done():
@@ -1247,13 +1326,7 @@ class OrchestrationMixin:
             self.run_worker(_resume_if_interrupted(), exclusive=False)
             return
 
-        self._launch_langgraph_sprint(
-            active.id,
-            repo_path=active.repo_path or str(self.repo_path),
-            profile=active.profile.value,
-            title=active.title,
-            auto_approve=True,
-        )
+        self._launch_sprint_for_run(active, auto_approve=True)
 
     def _append_local_run_turns(
         self, active: RunRecord, divider_label: str, user_text: str
@@ -1354,12 +1427,8 @@ class OrchestrationMixin:
             with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
                 await self._with_store(lambda s: s.update_run_metrics(active.id, metrics))
             self._apply_local_run_metrics_update(active.id, metrics)
-            self._launch_langgraph_sprint(
-                active.id,
-                repo_path=active.repo_path or str(self.repo_path),
-                profile=active.profile.value,
-                title=active.title,
-                resume_value={"action": "revise", "feedback": formatted},
+            self._launch_sprint_for_run(
+                active, resume_value={"action": "revise", "feedback": formatted}
             )
         else:
             await self._continue_active_run(active, formatted)
@@ -1396,77 +1465,69 @@ class OrchestrationMixin:
             self._sync_prompt_preview()
         await self._submit_plan_revision(active, feedback)
 
+    async def _resume_escalation_retry(
+        self, active: RunRecord, task_id: str, engine_cls: Any, *, has_interrupt: bool
+    ) -> None:
+        if has_interrupt:
+            self._show(
+                Text(f"↻ Granting retries for {task_id} — resuming LangGraph sprint…", style="#a6e3a1"),
+                ttl=4.5,
+            )
+            self._launch_sprint_for_run(active, resume_value={"action": "retry", "extra_retries": 2})
+            return
+        await self._with_store(
+            lambda s: engine_cls(s).resume_escalated_task(
+                active.id, task_id, action="grant_retries", extra_retries=2
+            )
+        )
+        self._launch_sprint_for_run(active, auto_approve=True)
+
     async def _resume_escalation_via_langgraph(
         self, active: RunRecord, task_id: str, *, action: str
     ) -> None:
         """Resolve an escalated task through the deterministic LangGraph sprint."""
         clean_action = action.strip().lower()
         engine_cls = tui_attr("MachinaEngine", MachinaEngine)
-        repo = active.repo_path or str(self.repo_path)
         try:
             has_interrupt = await self._has_sprint_interrupt(active.id)
             if clean_action in ("grant_retries", "retry"):
-                if has_interrupt:
-                    self._show(
-                        Text(f"↻ Granting retries for {task_id} — resuming LangGraph sprint…", style="#a6e3a1"),
-                        ttl=4.5,
-                    )
-                    self._launch_langgraph_sprint(
-                        active.id,
-                        repo_path=repo,
-                        profile=active.profile.value,
-                        title=active.title,
-                        resume_value={"action": "retry", "extra_retries": 2},
-                    )
-                    return
-                await self._with_store(
-                    lambda s: engine_cls(s).resume_escalated_task(
-                        active.id, task_id, action="grant_retries", extra_retries=2
-                    )
-                )
-                self._launch_langgraph_sprint(
-                    active.id, repo_path=repo, profile=active.profile.value, title=active.title, auto_approve=True
-                )
+                await self._resume_escalation_retry(active, task_id, engine_cls, has_interrupt=has_interrupt)
                 return
-
             if clean_action == "abort":
                 self._cancel_orchestrator_task(active.id)
                 if has_interrupt:
-                    task = self._launch_langgraph_sprint(
-                        active.id,
-                        repo_path=repo,
-                        profile=active.profile.value,
-                        title=active.title,
-                        resume_value={"action": "abort"},
-                    )
-                    await task
+                    await self._launch_sprint_for_run(active, resume_value={"action": "abort"})
                 else:
                     await self._with_store(
-                        lambda s: engine_cls(s).resume_escalated_task(
-                            active.id, task_id, action="abort"
-                        )
+                        lambda s: engine_cls(s).resume_escalated_task(active.id, task_id, action="abort")
                     )
                 await self._refresh_state(force=True)
                 self._show(Text(f"✗ Aborted escalated task {task_id}", style="#f38ba8"))
                 return
-
             if clean_action == "manual_fix":
                 res = await self._with_store(
-                    lambda s: engine_cls(s).resume_escalated_task(
-                        active.id, task_id, action="manual_fix"
-                    )
+                    lambda s: engine_cls(s).resume_escalated_task(active.id, task_id, action="manual_fix")
                 )
                 await self._refresh_state(force=True)
                 self._show(Text(f"✓ Resumed {task_id} · {res['status']}", style="#a6e3a1"))
                 if res.get("dod_passed"):
-                    self._launch_langgraph_sprint(
-                        active.id, repo_path=repo, profile=active.profile.value, title=active.title, auto_approve=True
-                    )
+                    self._launch_sprint_for_run(active, auto_approve=True)
                 return
-
             self._show(Text(f"Unknown resume action: {action}", style="#f38ba8"))
         except Exception as exc:  # noqa: BLE001
             self._show(Text(f"Resume failed: {exc}", style="#f38ba8"))
+
+    def _reset_run_view_caches(self, active: RunRecord) -> None:
+        self._display_pct.pop(active.id, None)
+        self._action_context = ("", None)
+        self.active_tab = "overview"
+        for name in self._TAB_ORDER:
+            with contextlib.suppress(Exception):
+                self.query_one(f"#tab-{name}", Static).set_class(name == "overview", "-active")
+        for dk in [k for k in self._diff_cache if k[0] == active.id]:
+            self._diff_cache.pop(dk, None)
+        if active.pr_url:
+            self._pr_details_cache.pop(active.pr_url, None)
 
     async def _continue_active_run(self, active: RunRecord, follow_up: str) -> None:
         """Continue iterating inside the active run (fast burst or Plan-thread revision)."""
@@ -1482,11 +1543,8 @@ class OrchestrationMixin:
         if self._is_fast_run(active):
             saved_tid = str((active.baseline_metrics or {}).get("t3_thread_id") or "").strip()
             await self._start_fast_run(
-                active.profile,
-                follow_up,
-                continue_run_id=active.id,
-                auto_send=True,
-                thread_id_override=saved_tid or None,
+                active.profile, follow_up, continue_run_id=active.id,
+                auto_send=True, thread_id_override=saved_tid or None,
             )
             return
 
@@ -1497,57 +1555,30 @@ class OrchestrationMixin:
         metrics["round_started_at"] = datetime.now(UTC).isoformat()
         reset_round_metrics(metrics)
         turns = list(metrics.get("turns") or [])
-        turns.append({"role": "divider", "text": f"Round {next_iteration}"})
-        turns.append({"role": "user", "text": formatted_follow_up})
+        turns.extend([{"role": "divider", "text": f"Round {next_iteration}"}, {"role": "user", "text": formatted_follow_up}])
         metrics["turns"] = turns[-120:]
 
-        self._display_pct.pop(active.id, None)
-        self._action_context = ("", None)
-        self.active_tab = "overview"
-        for name in self._TAB_ORDER:
-            with contextlib.suppress(Exception):
-                self.query_one(f"#tab-{name}", Static).set_class(name == "overview", "-active")
-        for _dk in [k for k in self._diff_cache if k[0] == active.id]:
-            self._diff_cache.pop(_dk, None)
-        if active.pr_url:
-            self._pr_details_cache.pop(active.pr_url, None)
-
-        async def _reopen_for_plan(
-            s: MachinaStore, rid_val: str = active.id, m_val: dict[str, Any] = metrics
-        ) -> None:
-            await s.update_run_metrics(rid_val, m_val)
-            await s.update_run_status(rid_val, RunStatus.PLANNING)
-
+        self._reset_run_view_caches(active)
         self._cancel_orchestrator_task(active.id)
+
+        async def _reopen_for_plan(s: MachinaStore) -> None:
+            await s.update_run_metrics(active.id, metrics)
+            await s.update_run_status(active.id, RunStatus.PLANNING)
+
         with contextlib.suppress(psycopg.Error, OSError, RuntimeError):
             await self._with_store(_reopen_for_plan)
             await self._refresh_state(force=True)
 
         self._attached_images.clear()
         await self._refresh_attachments_bar()
-        self._launch_langgraph_sprint(
-            active.id,
-            repo_path=active.repo_path or str(self.repo_path),
-            profile=active.profile.value,
-            intent=formatted_follow_up,
-            title=active.title,
-            auto_approve=False,
-        )
+        self._launch_sprint_for_run(active, intent=formatted_follow_up, auto_approve=False)
 
-    @staticmethod
-    def _resolve_git_head(repo_path: Path) -> str:
+    @classmethod
+    def _resolve_git_head(cls, repo_path: Path) -> str:
         """Resolve the current git HEAD SHA or fall back to ``'pending'``."""
         subproc_mod = tui_attr("subprocess", subprocess)
         try:
-            res = subproc_mod.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(repo_path),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
+            res = cls._run_cmd_capture(["git", "rev-parse", "HEAD"], cwd=str(repo_path), timeout=5)
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip()
         except (OSError, subproc_mod.SubprocessError):
@@ -1628,14 +1659,7 @@ class OrchestrationMixin:
 
         self._attached_images.clear()
         await self._refresh_attachments_bar()
-        self._launch_langgraph_sprint(
-            created.id,
-            repo_path=created.repo_path or str(self.repo_path),
-            profile=created.profile.value,
-            intent=formatted_intent,
-            title=created.title,
-            auto_approve=False,
-        )
+        self._launch_sprint_for_run(created, intent=formatted_intent, auto_approve=False)
 
     async def _start_llm_run(self, profile: RunProfile, intent: str) -> None:
         if self._planning_in_progress:
@@ -1667,13 +1691,9 @@ class OrchestrationMixin:
             )
             res = await self._with_store(
                 lambda s: engine_cls(s).submit_plan(
-                    repo_path=self.repo_path,
-                    profile=profile,
-                    intent=formatted_intent,
-                    stories=bundle.stories,
-                    contract=bundle.contract,
-                    tasks=bundle.tasks,
-                    holdouts=bundle.holdouts,
+                    repo_path=self.repo_path, profile=profile, intent=formatted_intent,
+                    stories=bundle.stories, contract=bundle.contract,
+                    tasks=bundle.tasks, holdouts=bundle.holdouts,
                 )
             )
             new_run_id = str(res["run_id"])
@@ -1696,7 +1716,5 @@ class OrchestrationMixin:
             )
             self._show(err)
         finally:
-            self._planning_in_progress = False
-            self._plan_started_at = None
-            self._update_agent_thread_status()
+            self._clear_planning_indicator()
             self._sync_guided_bar()

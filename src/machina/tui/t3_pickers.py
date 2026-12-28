@@ -151,28 +151,35 @@ class T3PickersMixin:
                 (getattr(cfg.defaults, f"t3_{role}_thread_id", None) or "").strip()
                 for role in ("plan", "tester", "exec", "review", "ask")
             ]
-        resolved = tuple(e or c for e, c in zip(env_vals, cfg_vals, strict=True))
-        return resolved  # type: ignore[return-value]
+        return tuple(e or c for e, c in zip(env_vals, cfg_vals, strict=True))  # type: ignore[return-value]
 
-    def _thinking_spec_for_selected_model(self) -> tuple[str, tuple[str, ...], str]:
+    def _resolve_selected_catalog_provider(self) -> T3ProviderOption | None:
         if not self._t3_catalog:
-            return "", (), ""
-        prov: T3ProviderOption | None = None
+            return None
         if self._t3_provider:
-            prov = self._find_catalog_provider(self._t3_provider)
-        elif self._t3_model:
-            prov = next(
+            return self._find_catalog_provider(self._t3_provider)
+        if self._t3_model:
+            return next(
                 (p for p in self._t3_catalog if any(m.slug == self._t3_model for m in p.models)),
                 None,
             )
-        else:
-            prov = self._t3_catalog[0]
+        return self._t3_catalog[0]
+
+    @staticmethod
+    def _find_thinking_model(prov: T3ProviderOption | None, model: str, *, fallback_first: bool) -> Any:
         if prov is None:
-            return "", (), ""
-        target = next((m for m in prov.models if m.slug == self._t3_model), None)
-        if target is None and not self._t3_model and prov.models:
+            return None
+        target = next((m for m in prov.models if m.slug == model), None)
+        if target is None and fallback_first and not model and prov.models:
             target = prov.models[0]
         if target is None or not target.thinking_option_id or not target.thinking_values:
+            return None
+        return target
+
+    def _thinking_spec_for_selected_model(self) -> tuple[str, tuple[str, ...], str]:
+        prov = self._resolve_selected_catalog_provider()
+        target = self._find_thinking_model(prov, self._t3_model, fallback_first=True)
+        if target is None:
             return "", (), ""
         return (target.thinking_option_id, target.thinking_values, target.thinking_default)
 
@@ -244,22 +251,18 @@ class T3PickersMixin:
     def _thinking_dispatch_option(self, provider: str, model: str) -> tuple[str, str | None]:
         if not self._t3_catalog or not provider or not model:
             return "", None
-        prov = self._find_catalog_provider(provider)
-        if prov is None:
-            return "", None
-        option = next((m for m in prov.models if m.slug == model), None)
-        if option is None or not option.thinking_option_id or not option.thinking_values:
+        option = self._find_thinking_model(
+            self._find_catalog_provider(provider), model, fallback_first=False
+        )
+        if option is None:
             return "", None
         candidates = [option.thinking_default]
         if provider == self._t3_provider and model == self._t3_model:
             candidates.insert(0, self._t3_thought_level)
-        value = ""
-        for cand in candidates:
-            value = _match_thinking_value(option.thinking_values, cand)
-            if value:
-                break
-        if not value:
-            value = option.thinking_values[0]
+        value = next(
+            (m for cand in candidates if (m := _match_thinking_value(option.thinking_values, cand))),
+            option.thinking_values[0],
+        )
         return option.thinking_option_id, value or None
 
     def _toggle_actions_menu(self) -> None:

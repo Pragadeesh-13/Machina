@@ -36,6 +36,44 @@ from machina.models import (
 from machina.tui.theme import _BRAND_PURPLE, _strip_ansi, tui_attr
 
 
+def _make_themed_table(
+    *,
+    show_lines: bool = True,
+    pad_edge: bool = True,
+    expand: bool = True,
+) -> Table:
+    return Table(
+        box=box.ROUNDED,
+        border_style="#8b5cf6",
+        header_style="bold #c4b5fd",
+        show_lines=show_lines,
+        pad_edge=pad_edge,
+        padding=(0, 1),
+        expand=expand,
+    )
+
+
+def _run_cmd_capture(
+    cmd: list[str],
+    *,
+    cwd: str | None = None,
+    timeout: float = 15,
+) -> subprocess.CompletedProcess[str]:
+    subproc_mod = tui_attr("subprocess", subprocess)
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = cwd
+    return subproc_mod.run(cmd, **kwargs)
+
+
 def _fetch_github_pr_details(pr_url: str) -> tuple[dict[str, Any] | None, str]:
     """Fetch live Pull Request metadata from GitHub via ``gh pr view --json``."""
     shutil_mod = tui_attr("shutil", shutil)
@@ -49,16 +87,7 @@ def _fetch_github_pr_details(pr_url: str) -> tuple[dict[str, Any] | None, str]:
         "reviewDecision,statusCheckRollup,reviews,labels,createdAt,updatedAt"
     )
     try:
-        proc = subproc_mod.run(
-            [gh, "pr", "view", pr_url, "--json", fields],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-        )
+        proc = _run_cmd_capture([gh, "pr", "view", pr_url, "--json", fields], timeout=15)
     except (OSError, subproc_mod.SubprocessError) as exc:
         return None, str(exc)
     if proc.returncode != 0:
@@ -98,17 +127,7 @@ class TabsRenderMixin:
 
         def _git(*args: str) -> str:
             try:
-                res = subproc_mod.run(
-                    ["git", *args],
-                    cwd=str(repo),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=5,
-                )
+                res = _run_cmd_capture(["git", *args], cwd=str(repo), timeout=5)
                 return res.stdout if res.returncode == 0 else ""
             except (OSError, subproc_mod.SubprocessError):
                 return ""
@@ -132,7 +151,24 @@ class TabsRenderMixin:
         return out, lbl
 
     @staticmethod
-    def _parse_unified_diff(patch_out: str) -> list[dict[str, Any]]:
+    def _append_hunk_line(
+        current_file: dict[str, Any], current_hunk: dict[str, Any], ln: str
+    ) -> None:
+        if ln.startswith("+"):
+            current_hunk["lines"].append(("+", "", current_hunk["new"], ln[1:]))
+            current_hunk["new"] += 1
+            current_file["add"] += 1
+        elif ln.startswith("-"):
+            current_hunk["lines"].append(("-", current_hunk["old"], "", ln[1:]))
+            current_hunk["old"] += 1
+            current_file["del"] += 1
+        elif ln.startswith(" "):
+            current_hunk["lines"].append((" ", current_hunk["old"], current_hunk["new"], ln[1:]))
+            current_hunk["old"] += 1
+            current_hunk["new"] += 1
+
+    @classmethod
+    def _parse_unified_diff(cls, patch_out: str) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
         current_file: dict[str, Any] | None = None
         current_hunk: dict[str, Any] | None = None
@@ -153,7 +189,10 @@ class TabsRenderMixin:
                 current_file = {"path": path, "hunks": [], "add": 0, "del": 0}
                 files.append(current_file)
                 current_hunk = None
-            elif ln.startswith("@@") and current_file is not None:
+                continue
+            if current_file is None:
+                continue
+            if ln.startswith("@@"):
                 m = hunk_pat.match(ln)
                 current_hunk = {
                     "header": ln,
@@ -162,22 +201,13 @@ class TabsRenderMixin:
                     "lines": [],
                 }
                 current_file["hunks"].append(current_hunk)
-            elif ln.startswith(meta_prefixes):
-                if ln.startswith("+++ ") and not ln.startswith("+++ /dev/null") and current_file is not None:
+                continue
+            if ln.startswith(meta_prefixes):
+                if ln.startswith("+++ ") and not ln.startswith("+++ /dev/null"):
                     current_file["path"] = ln[4:].strip().removeprefix("b/")
-            elif current_hunk is not None and current_file is not None:
-                if ln.startswith("+"):
-                    current_hunk["lines"].append(("+", "", current_hunk["new"], ln[1:]))
-                    current_hunk["new"] += 1
-                    current_file["add"] += 1
-                elif ln.startswith("-"):
-                    current_hunk["lines"].append(("-", current_hunk["old"], "", ln[1:]))
-                    current_hunk["old"] += 1
-                    current_file["del"] += 1
-                elif ln.startswith(" "):
-                    current_hunk["lines"].append((" ", current_hunk["old"], current_hunk["new"], ln[1:]))
-                    current_hunk["old"] += 1
-                    current_hunk["new"] += 1
+                continue
+            if current_hunk is not None:
+                cls._append_hunk_line(current_file, current_hunk, ln)
         return files
 
     @staticmethod
@@ -242,6 +272,38 @@ class TabsRenderMixin:
             )
         return blocks
 
+    def _resolve_diff_patch(
+        self, active: RunRecord, repo: Path
+    ) -> tuple[str, str, bool]:
+        """Return ``(patch_out, scope_lbl, loading)`` using the TTL cache."""
+        if self._injected_store is not None:
+            patch_out, scope_lbl = self._compute_run_diff_sync(active, repo)
+            return patch_out, scope_lbl, False
+        diff_key = f"{active.id}:{active.integration_branch}:{active.base_commit}"
+        cached = self._diff_cache.get(diff_key)
+        if cached is not None and time.monotonic() - cached[0] <= 5.0:
+            return cached[1], cached[2], False
+        self._schedule_diff_fetch(diff_key, active, repo)
+        if cached is None:
+            return "", "", True
+        return cached[1], cached[2], False
+
+    def _schedule_diff_fetch(self, diff_key: str, active: RunRecord, repo: Path) -> None:
+        if diff_key in self._diff_fetch_inflight:
+            return
+        self._diff_fetch_inflight.add(diff_key)
+
+        async def _load_diff_async(k: str = diff_key) -> None:
+            try:
+                p_out, s_lbl = await asyncio.to_thread(self._compute_run_diff_sync, active, repo)
+                self._diff_cache[k] = (time.monotonic(), p_out, s_lbl)
+            finally:
+                self._diff_fetch_inflight.discard(k)
+                if self.is_mounted and self.active_tab == "diff":
+                    self._render_live_board(force=True)
+
+        self.run_worker(_load_diff_async(), exclusive=False)
+
     def _build_diff_tab(self, active: RunRecord) -> RenderableType:
         """Render an inline git diff viewer (stat + syntax-colored unified diff)."""
         repo = Path(active.repo_path or self.repo_path)
@@ -254,36 +316,13 @@ class TabsRenderMixin:
         if not repo.exists():
             return Group(hdr, Rule(style="#3f3f46"), Text("Repository path not found.", style="#71717a"))
 
-        diff_key = f"{active.id}:{active.integration_branch}:{active.base_commit}"
-        now_diff = time.monotonic()
-        cached_diff = self._diff_cache.get(diff_key)
-        if self._injected_store is not None:
-            patch_out, scope_lbl = self._compute_run_diff_sync(active, repo)
-        elif cached_diff is not None and now_diff - cached_diff[0] <= 5.0:
-            _, patch_out, scope_lbl = cached_diff
-        else:
-            if diff_key not in self._diff_fetch_inflight:
-                self._diff_fetch_inflight.add(diff_key)
-
-                async def _load_diff_async(k: str = diff_key) -> None:
-                    try:
-                        p_out, s_lbl = await asyncio.to_thread(
-                            self._compute_run_diff_sync, active, repo
-                        )
-                        self._diff_cache[k] = (time.monotonic(), p_out, s_lbl)
-                    finally:
-                        self._diff_fetch_inflight.discard(k)
-                        if self.is_mounted and self.active_tab == "diff":
-                            self._render_live_board(force=True)
-
-                self.run_worker(_load_diff_async(), exclusive=False)
-            if cached_diff is None:
-                return Group(
-                    hdr,
-                    Rule(style="#3f3f46"),
-                    Padding(Text("Loading git diff…", style="#71717a"), (1, 0, 0, 2)),
-                )
-            _, patch_out, scope_lbl = cached_diff
+        patch_out, scope_lbl, loading = self._resolve_diff_patch(active, repo)
+        if loading:
+            return Group(
+                hdr,
+                Rule(style="#3f3f46"),
+                Padding(Text("Loading git diff…", style="#71717a"), (1, 0, 0, 2)),
+            )
 
         blocks: list[RenderableType] = [
             hdr,
@@ -324,6 +363,18 @@ class TabsRenderMixin:
         cleaned = re.sub(r"\s+", " ", cleaned)
         return cleaned.strip()
 
+    @staticmethod
+    def _pick_check_summary_line(meaningful: list[str], *, passed: bool) -> str:
+        if passed:
+            for ln in reversed(meaningful):
+                if re.search(r"\b\d+\s+passed\b", ln, re.IGNORECASE):
+                    return ln
+            return meaningful[-1]
+        for ln in reversed(meaningful):
+            if any(tok in ln.lower() for tok in ("failed", "error", "fail:", "exception")):
+                return ln
+        return meaningful[-1]
+
     @classmethod
     def _humanize_check_result(cls, chk: CheckResult) -> str:
         """Return a plain-English single-line result with no banners or exit-code jargon."""
@@ -337,11 +388,9 @@ class TabsRenderMixin:
         if chk.passed and chk.name in passed_messages:
             return passed_messages[chk.name]
 
-        raw = (
-            (_strip_ansi(chk.stdout).strip() or _strip_ansi(chk.stderr).strip())
-            if chk.passed
-            else (_strip_ansi(chk.stdout).strip() + "\n" + _strip_ansi(chk.stderr).strip()).strip()
-        )
+        stdout_clean = _strip_ansi(chk.stdout).strip()
+        stderr_clean = _strip_ansi(chk.stderr).strip()
+        raw = (stdout_clean or stderr_clean) if chk.passed else f"{stdout_clean}\n{stderr_clean}".strip()
         meaningful = [
             ln.strip()
             for ln in raw.splitlines()
@@ -350,50 +399,32 @@ class TabsRenderMixin:
         if not meaningful:
             return "Passed" if chk.passed else "Check did not pass"
 
-        chosen: str | None = None
-        if chk.passed:
-            for ln in reversed(meaningful):
-                if re.search(r"\b\d+\s+passed\b", ln, re.IGNORECASE):
-                    chosen = ln
-                    break
-        else:
-            for ln in reversed(meaningful):
-                if any(tok in ln.lower() for tok in ("failed", "error", "fail:", "exception")):
-                    chosen = ln
-                    break
-        result = cls._humanize_text(chosen or meaningful[-1])
+        result = cls._humanize_text(cls._pick_check_summary_line(meaningful, passed=chk.passed))
         if not result:
             return "Passed" if chk.passed else "Check did not pass"
         max_len = 90 if chk.passed else 100
         return result[: max_len - 1] + "…" if len(result) > max_len else result
 
+    def _ordered_active_events(self) -> list[tuple[int, Any]]:
+        indexed = list(enumerate(self.active_events))
+        if any(ev.id is not None for _, ev in indexed):
+            return sorted(indexed, key=lambda p: (p[1].id is None, p[1].id or 0, p[0]))
+        if any(ev.created_at is not None for _, ev in indexed):
+            return sorted(
+                indexed,
+                key=lambda p: (
+                    p[1].created_at is None,
+                    p[1].created_at.timestamp() if p[1].created_at is not None else 0.0,
+                    p[0],
+                ),
+            )
+        return indexed
+
     def _live_check_states(
         self, gate_type: GateType, task_id: str | None = None
     ) -> dict[str, tuple[str, bool | None]]:
-        indexed = list(enumerate(self.active_events))
-        if any(ev.id is not None for _, ev in indexed):
-            ordered = sorted(
-                indexed,
-                key=lambda pair: (
-                    pair[1].id is None,
-                    pair[1].id if pair[1].id is not None else 0,
-                    pair[0],
-                ),
-            )
-        elif any(ev.created_at is not None for _, ev in indexed):
-            ordered = sorted(
-                indexed,
-                key=lambda pair: (
-                    pair[1].created_at is None,
-                    pair[1].created_at.timestamp() if pair[1].created_at is not None else 0.0,
-                    pair[0],
-                ),
-            )
-        else:
-            ordered = indexed
-
         states: dict[str, tuple[str, bool | None]] = {}
-        for _, ev in ordered:
+        for _, ev in self._ordered_active_events():
             if ev.event_type not in ("gate_check_started", "gate_check_finished"):
                 continue
             payload = ev.payload or {}
@@ -404,10 +435,11 @@ class TabsRenderMixin:
             check_name = payload.get("check") or payload.get("name")
             if not check_name:
                 continue
-            if ev.event_type == "gate_check_started":
-                states[str(check_name)] = ("running", None)
-            else:
-                states[str(check_name)] = ("done", bool(payload.get("passed", True)))
+            states[str(check_name)] = (
+                ("running", None)
+                if ev.event_type == "gate_check_started"
+                else ("done", bool(payload.get("passed", True)))
+            )
         return states
 
     @staticmethod
@@ -434,58 +466,59 @@ class TabsRenderMixin:
             return clean_text
         return f"Verified — {clean_text}" if clean_text else "Verified"
 
-    def _extract_live_ac_proofs(self, active: RunRecord | None) -> dict[str, tuple[str, str]]:
-        live_ac: dict[str, tuple[str, str]] = {}
-        if active is None:
-            return live_ac
-        turns = [
-            t for t in ((active.baseline_metrics or {}).get("turns") or []) if isinstance(t, dict)
-        ]
-        ac_ids = [ac.id for story in self.active_stories for ac in story.acceptance_criteria]
-        failed_ac_by_task: dict[str, set[str]] = {}
+    def _apply_turn_retry_or_pass_ac(
+        self,
+        live_ac: dict[str, tuple[str, str]],
+        failed_ac_by_task: dict[str, set[str]],
+        turn_task: str,
+        low: str,
+        clean: str,
+        *,
+        matched_any: bool,
+    ) -> None:
+        if any(tok in low for tok in ("failed", "failure", "failing", "error")):
+            return
+        retrying_tokens = ("retrying", "fixing", "reviewing feedback", "checking quality", "re-verify", "attempt")
+        if failed_ac_by_task and any(tok in low for tok in retrying_tokens):
+            task_keys = [turn_task] if turn_task else list(failed_ac_by_task)
+            for task_key in task_keys:
+                for failed_id in list(failed_ac_by_task.get(task_key, set())):
+                    live_ac[failed_id] = ("verifying", f"Retrying — {clean}")
+        pass_tokens = ("verified", "passed", "ready to merge", "complete", "completed")
+        if turn_task and not matched_any and any(tok in low for tok in pass_tokens):
+            for failed_id in list(failed_ac_by_task.pop(turn_task, set())):
+                live_ac[failed_id] = ("passed", self._verified_proof_label(clean))
 
-        for turn in turns:
+    @staticmethod
+    def _iter_non_planner_status_turns(active: RunRecord) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for turn in (active.baseline_metrics or {}).get("turns") or []:
+            if not isinstance(turn, dict):
+                continue
             if str(turn.get("role") or "").lower() != "status":
                 continue
             if str(turn.get("agent") or "").lower() == "planner":
                 continue
-            turn_text = str(turn.get("text") or "").strip()
-            if not turn_text:
-                continue
-            turn_task = str(turn.get("task_id") or "").strip()
+            text = str(turn.get("text") or "").strip()
+            if text:
+                out.append((str(turn.get("task_id") or "").strip(), text))
+        return out
+
+    def _extract_live_ac_proofs(self, active: RunRecord | None) -> dict[str, tuple[str, str]]:
+        live_ac: dict[str, tuple[str, str]] = {}
+        if active is None:
+            return live_ac
+        ac_ids = [ac.id for story in self.active_stories for ac in story.acceptance_criteria]
+        failed_ac_by_task: dict[str, set[str]] = {}
+        for turn_task, turn_text in self._iter_non_planner_status_turns(active):
             low = turn_text.lower()
             clean = self._humanize_text(turn_text)
             matched_any = self._update_live_ac_for_turn(
                 live_ac, failed_ac_by_task, ac_ids, turn_task, low, clean
             )
-            turn_has_failure = any(tok in low for tok in ("failed", "failure", "failing", "error"))
-            retrying_turn = any(
-                tok in low
-                for tok in (
-                    "retrying",
-                    "fixing",
-                    "reviewing feedback",
-                    "checking quality",
-                    "re-verify",
-                    "attempt",
-                )
+            self._apply_turn_retry_or_pass_ac(
+                live_ac, failed_ac_by_task, turn_task, low, clean, matched_any=matched_any
             )
-            if not turn_has_failure and retrying_turn and failed_ac_by_task:
-                task_keys = [turn_task] if turn_task else list(failed_ac_by_task)
-                for task_key in task_keys:
-                    for failed_id in list(failed_ac_by_task.get(task_key, set())):
-                        live_ac[failed_id] = ("verifying", f"Retrying — {clean}")
-            if (
-                turn_task
-                and not matched_any
-                and not turn_has_failure
-                and any(
-                    tok in low
-                    for tok in ("verified", "passed", "ready to merge", "complete", "completed")
-                )
-            ):
-                for failed_id in list(failed_ac_by_task.pop(turn_task, set())):
-                    live_ac[failed_id] = ("passed", self._verified_proof_label(clean))
         return live_ac
 
     def _update_live_ac_for_turn(
@@ -579,6 +612,45 @@ class TabsRenderMixin:
             f"Failed — {reason}" if reason != "Check did not pass" else "Failed acceptance check",
         )
 
+    def _resolve_single_ac_proof(
+        self,
+        ac_id: str,
+        *,
+        holdout_checks: list[CheckResult],
+        superseded_checks: list[CheckResult],
+        live: tuple[str, str] | None,
+        allow_verifying_fallback: bool,
+    ) -> tuple[tuple[str, str], bool]:
+        pattern = re.compile(rf"(?<![a-z0-9]){re.escape(ac_id.lower())}(?![a-z0-9])")
+        resolved: tuple[str, str] | None = None
+        for chk in holdout_checks:
+            resolved = self._match_ac_in_check(chk, pattern)
+            if resolved is not None:
+                break
+
+        used_fallback = False
+        if resolved is None:
+            if live is not None:
+                resolved = live
+            elif allow_verifying_fallback:
+                resolved = ("verifying", "Checking acceptance criteria…")
+                used_fallback = True
+            elif holdout_checks:
+                resolved = self._fallback_holdout_proof(holdout_checks[0])
+            else:
+                resolved = ("pending", "Waiting for verification")
+        elif resolved[0] == "failed" and live is not None and live[0] == "passed":
+            resolved = live
+
+        if resolved[0] == "passed" and superseded_checks:
+            previously_failed = any(
+                (m := self._match_ac_in_check(chk, pattern)) is not None and m[0] == "failed"
+                for chk in superseded_checks
+            )
+            if previously_failed:
+                resolved = ("passed", f"{resolved[1]} (previously failed)")
+        return resolved, used_fallback
+
     def _resolve_ac_proofs(self, active: RunRecord | None = None) -> dict[str, tuple[str, str]]:
         """Map each AC id to ``(status, proof_text)`` from live updates + DoD/holdout checks."""
         if active is not None and active.status in (
@@ -604,36 +676,17 @@ class TabsRenderMixin:
         )
 
         proofs: dict[str, tuple[str, str]] = {}
-        fallback_verifying_used = False
+        fallback_used = False
         for story in self.active_stories:
             for ac in story.acceptance_criteria:
-                pattern = re.compile(rf"(?<![a-z0-9]){re.escape(ac.id.lower())}(?![a-z0-9])")
-                resolved: tuple[str, str] | None = None
-                for chk in holdout_checks:
-                    resolved = self._match_ac_in_check(chk, pattern)
-                    if resolved is not None:
-                        break
-                live = live_ac.get(ac.id)
-                if resolved is None:
-                    if live is not None:
-                        resolved = live
-                    elif verifying_now and not fallback_verifying_used:
-                        resolved = ("verifying", "Checking acceptance criteria…")
-                        fallback_verifying_used = True
-                    elif holdout_checks:
-                        resolved = self._fallback_holdout_proof(holdout_checks[0])
-                    else:
-                        resolved = ("pending", "Waiting for verification")
-                elif resolved[0] == "failed" and live is not None and live[0] == "passed":
-                    resolved = live
-
-                if resolved[0] == "passed" and superseded_checks:
-                    previously_failed = any(
-                        (m := self._match_ac_in_check(chk, pattern)) is not None and m[0] == "failed"
-                        for chk in superseded_checks
-                    )
-                    if previously_failed:
-                        resolved = ("passed", f"{resolved[1]} (previously failed)")
+                resolved, used = self._resolve_single_ac_proof(
+                    ac.id,
+                    holdout_checks=holdout_checks,
+                    superseded_checks=superseded_checks,
+                    live=live_ac.get(ac.id),
+                    allow_verifying_fallback=(verifying_now and not fallback_used),
+                )
+                fallback_used = fallback_used or used
                 proofs[ac.id] = resolved
         return proofs
 
@@ -670,15 +723,7 @@ class TabsRenderMixin:
     def _build_story_ac_table(
         self, story: Story, proofs: dict[str, tuple[str, str]]
     ) -> Table:
-        tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=True,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
+        tbl = _make_themed_table(show_lines=True)
         tbl.add_column("AC", no_wrap=True)
         tbl.add_column("Given", ratio=1, style="#d4d4d8")
         tbl.add_column("When", ratio=1, style="#d4d4d8")
@@ -812,19 +857,30 @@ class TabsRenderMixin:
         humanized = cls._humanize_text(chk.name.replace("_", " "))
         return humanized[0].upper() + humanized[1:] if humanized else "Verification check"
 
+    @staticmethod
+    def _gate_check_styles(passed: bool, *, is_previous: bool) -> tuple[str, str, str, str]:
+        glyph = "✓" if passed else "✗"
+        if is_previous:
+            return (
+                glyph,
+                "#86efac" if passed else "#f38ba8",
+                "#a1a1aa" if passed else "#e4e4e7",
+                "#71717a" if passed else "#fca5a5",
+            )
+        return (
+            glyph,
+            "#a6e3a1" if passed else "#f38ba8",
+            "#e4e4e7" if passed else "bold #f4f4f5",
+            "#71717a" if passed else "#f38ba8",
+        )
+
     def _append_gate_checklist_items(
         self, blocks: list[RenderableType], gate: GateRunRecord, *, is_previous: bool = False
     ) -> None:
         for chk in gate.checks:
-            c_glyph = "✓" if chk.passed else "✗"
-            if is_previous:
-                c_style = "#86efac" if chk.passed else "#f38ba8"
-                stmt_style = "#a1a1aa" if chk.passed else "#e4e4e7"
-                note_style = "#71717a" if chk.passed else "#fca5a5"
-            else:
-                c_style = "#a6e3a1" if chk.passed else "#f38ba8"
-                stmt_style = "#e4e4e7" if chk.passed else "bold #f4f4f5"
-                note_style = "#71717a" if chk.passed else "#f38ba8"
+            c_glyph, c_style, stmt_style, note_style = self._gate_check_styles(
+                chk.passed, is_previous=is_previous
+            )
             item_line = Text()
             item_line.append(f"{c_glyph} ", style=c_style)
             item_line.append(self._gate_plain_statement(chk), style=stmt_style)
@@ -843,11 +899,11 @@ class TabsRenderMixin:
             )
         if not gate.passed and gate.sanitized_trace:
             trace_style = "#fca5a5" if is_previous else "#f38ba8"
-            for ln in self._extract_failure_lines(gate.sanitized_trace):
-                if clean_ln := self._humanize_text(ln):
-                    blocks.append(
-                        Padding(Text(f"╰ {clean_ln[:100]}", style=trace_style), (0, 0, 0, 4))
-                    )
+            blocks.extend(
+                Padding(Text(f"╰ {clean_ln[:100]}", style=trace_style), (0, 0, 0, 4))
+                for ln in self._extract_failure_lines(gate.sanitized_trace)
+                if (clean_ln := self._humanize_text(ln))
+            )
 
     def _append_gate_attempts(
         self, blocks: list[RenderableType], gates: list[GateRunRecord]
@@ -880,7 +936,35 @@ class TabsRenderMixin:
         return ordered[-1]
 
     @staticmethod
+    def _dod_ac_ref_state(refs: list[str], ac_status_by_lower: dict[str, str]) -> str:
+        states = [ac_status_by_lower.get(ref.lower(), "pending") for ref in refs]
+        if any(s == "failed" for s in states):
+            return "failed"
+        if all(s == "passed" for s in states):
+            return "passed"
+        return "verifying" if any(s in ("passed", "verifying") for s in states) else "pending"
+
+    @staticmethod
+    def _dod_keyword_check_state(
+        low: str, check_passed: dict[str, bool], *, retrying_now: bool
+    ) -> str | None:
+        keyword_map = (
+            ("holdout", "holdout"),
+            ("lint", "lint"),
+            ("ruff", "lint"),
+            ("unit test", "test"),
+            ("pytest", "test"),
+            ("typecheck", "typecheck"),
+            ("build", "build"),
+        )
+        for keyword, check_name in keyword_map:
+            if keyword in low and check_name in check_passed:
+                return "passed" if check_passed[check_name] else ("retrying" if retrying_now else "failed")
+        return None
+
+    @classmethod
     def _dod_item_live_state(
+        cls,
         item: str,
         *,
         all_done: bool,
@@ -894,33 +978,33 @@ class TabsRenderMixin:
             return "passed"
         if not plan_confirmed:
             return "pending"
-        refs = re.findall(r"AC-\d+", item, flags=re.IGNORECASE)
-        if refs:
-            states = [ac_status_by_lower.get(ref.lower(), "pending") for ref in refs]
-            if any(s == "failed" for s in states):
-                return "failed"
-            if states and all(s == "passed" for s in states):
-                return "passed"
-            if any(s in ("passed", "verifying") for s in states):
-                return "verifying"
-            return "pending"
-        low = item.lower()
-        for keyword, check_name in (
-            ("holdout", "holdout"),
-            ("lint", "lint"),
-            ("ruff", "lint"),
-            ("unit test", "test"),
-            ("pytest", "test"),
-            ("typecheck", "typecheck"),
-            ("build", "build"),
-        ):
-            if keyword in low and check_name in check_passed:
-                if check_passed[check_name]:
-                    return "passed"
-                return "retrying" if retrying_now else "failed"
+        if refs := re.findall(r"AC-\d+", item, flags=re.IGNORECASE):
+            return cls._dod_ac_ref_state(refs, ac_status_by_lower)
+        if kw_state := cls._dod_keyword_check_state(item.lower(), check_passed, retrying_now=retrying_now):
+            return kw_state
         if retrying_now:
             return "retrying"
         return "verifying" if verifying_now else "pending"
+
+    @staticmethod
+    def _dor_signoff_text(
+        active: RunRecord, *, plan_confirmed: bool, plan_not_approved: bool
+    ) -> Text:
+        if plan_confirmed:
+            return Text(
+                "Sign-off: Passed — plan confirmed by user · stories are ready to be worked on",
+                style="#a6e3a1",
+            )
+        if plan_not_approved:
+            return Text("Sign-off: Not approved — plan was not confirmed", style="#f38ba8")
+        if active.status == RunStatus.AWAITING_APPROVAL:
+            return Text(
+                "Sign-off: Ready for your review — click Confirm to mark stories ready",
+                style="#c4b5fd",
+            )
+        if active.status == RunStatus.DOR_PENDING:
+            return Text("Sign-off: Preparing plan for review…", style="#c4b5fd")
+        return Text("Sign-off: Waiting for plan review", style="#71717a")
 
     def _append_dor_section(
         self,
@@ -937,15 +1021,7 @@ class TabsRenderMixin:
             Text("Request-specific readiness criteria defined by the Planning Agent:", style="#71717a")
         )
         if dor_items:
-            dor_tbl = Table(
-                box=box.ROUNDED,
-                border_style="#8b5cf6",
-                header_style="bold #c4b5fd",
-                show_lines=True,
-                pad_edge=True,
-                padding=(0, 1),
-                expand=True,
-            )
+            dor_tbl = _make_themed_table(show_lines=True)
             dor_tbl.add_column("#", justify="right", style="#71717a", no_wrap=True)
             dor_tbl.add_column("Readiness criterion", ratio=1, style="#e4e4e7")
             dor_tbl.add_column("Status", no_wrap=True)
@@ -970,23 +1046,57 @@ class TabsRenderMixin:
                     (0, 0, 0, 2),
                 )
             )
-        if plan_confirmed:
-            dor_signoff = Text(
-                "Sign-off: Passed — plan confirmed by user · stories are ready to be worked on",
-                style="#a6e3a1",
-            )
-        elif plan_not_approved:
-            dor_signoff = Text("Sign-off: Not approved — plan was not confirmed", style="#f38ba8")
-        elif active.status == RunStatus.AWAITING_APPROVAL:
-            dor_signoff = Text(
-                "Sign-off: Ready for your review — click Confirm to mark stories ready",
-                style="#c4b5fd",
-            )
-        elif active.status == RunStatus.DOR_PENDING:
-            dor_signoff = Text("Sign-off: Preparing plan for review…", style="#c4b5fd")
-        else:
-            dor_signoff = Text("Sign-off: Waiting for plan review", style="#71717a")
-        blocks.append(Padding(dor_signoff, (1, 0, 1, 2)))
+        signoff = self._dor_signoff_text(
+            active, plan_confirmed=plan_confirmed, plan_not_approved=plan_not_approved
+        )
+        blocks.append(Padding(signoff, (1, 0, 1, 2)))
+
+    def _dod_check_passed_map(self) -> dict[str, bool]:
+        check_passed: dict[str, bool] = {}
+        for gate in self._sort_gates_oldest_first(self.active_gates):
+            if gate.gate_type != GateType.DOD:
+                continue
+            for chk in gate.checks:
+                check_passed[chk.name] = chk.passed
+        return check_passed
+
+    def _build_dod_criteria_cells(self, item: str, st: str) -> tuple[RenderableType, RenderableType]:
+        if st == "passed":
+            return Text(item, style="#e4e4e7"), Text("✓ Verified", style="bold #a6e3a1")
+        if st == "failed":
+            return Text(item, style="bold #f4f4f5"), Text("✗ Failed", style="bold #f38ba8")
+        if st in ("verifying", "retrying"):
+            item_cell = self._shimmer_text(item, self._shimmer_frame, dots=False, palette="cyan")
+            lbl = "✦ Verifying" if st == "verifying" else "↻ Retrying"
+            return item_cell, self._shimmer_text(lbl, self._shimmer_frame, dots=False, palette="cyan")
+        return Text(item, style="#a1a1aa"), Text("○ Pending", style="#71717a")
+
+    def _dod_live_flags(self) -> tuple[bool, bool]:
+        verifying_now = self._is_verifying_now() or any(
+            t.status == TaskStatus.IN_PROGRESS for t in self.active_tasks
+        )
+        retrying_tokens = ("retrying", "fixing", "reviewing feedback")
+        retrying_now = any(
+            t.status == TaskStatus.IN_PROGRESS
+            and (t.attempts > 0 or any(tok in (t.status_message or "").lower() for tok in retrying_tokens))
+            for t in self.active_tasks
+        )
+        return verifying_now, retrying_now
+
+    @staticmethod
+    def _dod_criteria_signoff(
+        *, all_done: bool, plan_confirmed: bool, retrying_now: bool
+    ) -> Text:
+        if all_done:
+            return Text("Sign-off: Complete & verified", style="#a6e3a1")
+        if not plan_confirmed:
+            return Text("Sign-off: Waiting for your confirmation", style="#71717a")
+        msg = (
+            "Sign-off: Retrying after verification failure — fixes in progress"
+            if retrying_now
+            else "Sign-off: Verification in progress — per-task results appear below"
+        )
+        return Text(msg, style="#c4b5fd")
 
     def _append_dod_criteria_section(
         self,
@@ -1012,37 +1122,10 @@ class TabsRenderMixin:
                 )
             return
 
-        ac_proofs = self._resolve_ac_proofs(active)
-        ac_status_by_lower = {ac_id.lower(): st for ac_id, (st, _) in ac_proofs.items()}
-        check_passed: dict[str, bool] = {}
-        for gate in self._sort_gates_oldest_first(self.active_gates):
-            if gate.gate_type == GateType.DOD:
-                for chk in gate.checks:
-                    check_passed[chk.name] = chk.passed
-        verifying_now = self._is_verifying_now() or any(
-            t.status == TaskStatus.IN_PROGRESS for t in self.active_tasks
-        )
-        retrying_now = any(
-            t.status == TaskStatus.IN_PROGRESS
-            and (
-                t.attempts > 0
-                or any(
-                    tok in (t.status_message or "").lower()
-                    for tok in ("retrying", "fixing", "reviewing feedback")
-                )
-            )
-            for t in self.active_tasks
-        )
-
-        dod_tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=True,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
+        ac_status_by_lower = {ac_id.lower(): st for ac_id, (st, _) in self._resolve_ac_proofs(active).items()}
+        check_passed = self._dod_check_passed_map()
+        verifying_now, retrying_now = self._dod_live_flags()
+        dod_tbl = _make_themed_table(show_lines=True)
         dod_tbl.add_column("#", justify="right", style="#71717a", no_wrap=True)
         dod_tbl.add_column("Completion criterion", ratio=1, style="#d4d4d8")
         dod_tbl.add_column("Status", no_wrap=True)
@@ -1056,65 +1139,21 @@ class TabsRenderMixin:
                 verifying_now=verifying_now,
                 retrying_now=retrying_now,
             )
-            if st == "passed":
-                item_cell, status_cell = Text(item, style="#e4e4e7"), Text("✓ Verified", style="bold #a6e3a1")
-            elif st == "failed":
-                item_cell, status_cell = Text(item, style="bold #f4f4f5"), Text("✗ Failed", style="bold #f38ba8")
-            elif st in ("verifying", "retrying"):
-                item_cell = self._shimmer_text(item, self._shimmer_frame, dots=False, palette="cyan")
-                lbl = "✦ Verifying" if st == "verifying" else "↻ Retrying"
-                status_cell = self._shimmer_text(lbl, self._shimmer_frame, dots=False, palette="cyan")
-            else:
-                item_cell, status_cell = Text(item, style="#a1a1aa"), Text("○ Pending", style="#71717a")
-            dod_tbl.add_row(str(idx), item_cell, status_cell)
+            dod_tbl.add_row(str(idx), *self._build_dod_criteria_cells(item, st))
         blocks.append(dod_tbl)
-
-        if all_done:
-            signoff = Text("Sign-off: Complete & verified", style="#a6e3a1")
-        elif plan_confirmed:
-            msg = (
-                "Sign-off: Retrying after verification failure — fixes in progress"
-                if retrying_now
-                else "Sign-off: Verification in progress — per-task results appear below"
-            )
-            signoff = Text(msg, style="#c4b5fd")
-        else:
-            signoff = Text("Sign-off: Waiting for your confirmation", style="#71717a")
+        signoff = self._dod_criteria_signoff(
+            all_done=all_done, plan_confirmed=plan_confirmed, retrying_now=retrying_now
+        )
         blocks.append(Padding(signoff, (1, 0, 0, 2)))
 
-    def _build_gates_tab(self, active: RunRecord) -> RenderableType:
-        if self._is_fast_run(active) and not self.active_gates:
-            return Text(
-                "⚡ Fast Mode burst — DoR & DoD verification gates were skipped.",
-                style="#fbbf24",
-            )
-        blocks: list[RenderableType] = []
-        dor_gates = [g for g in self.active_gates if g.gate_type == GateType.DOR]
-        dod_gates = [g for g in self.active_gates if g.gate_type == GateType.DOD]
-        int_gates = [g for g in self.active_gates if g.gate_type == GateType.INTEGRATION]
+    def _append_task_dod_and_integration_sections(
+        self,
+        blocks: list[RenderableType],
+        active: RunRecord,
+        dod_gates: list[GateRunRecord],
+        int_gates: list[GateRunRecord],
+    ) -> None:
         task_titles = {t.id: t.title for t in self.active_tasks}
-        metrics = active.baseline_metrics or {}
-        dor_items = [str(i).strip() for i in (metrics.get("definition_of_ready") or []) if str(i).strip()]
-        dod_items = [str(i).strip() for i in (metrics.get("definition_of_done") or []) if str(i).strip()]
-        plan_confirmed = active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED)
-        plan_not_approved = active.status in (RunStatus.ABORTED, RunStatus.FAILED, RunStatus.DOR_FAILED)
-        all_done = active.status == RunStatus.COMPLETED or (
-            bool(self.active_tasks)
-            and all(t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED) for t in self.active_tasks)
-        )
-
-        self._append_dor_section(
-            blocks,
-            active,
-            dor_items,
-            dor_gates,
-            plan_confirmed=plan_confirmed,
-            plan_not_approved=plan_not_approved,
-        )
-        self._append_dod_criteria_section(
-            blocks, active, dod_items, dod_gates, plan_confirmed=plan_confirmed, all_done=all_done
-        )
-
         grouped: dict[str, list[GateRunRecord]] = {}
         for g in dod_gates:
             grouped.setdefault(g.task_id or "Verification", []).append(g)
@@ -1146,6 +1185,52 @@ class TabsRenderMixin:
         else:
             int_signoff = Text("Sign-off: Waiting for integration gate", style="#71717a")
         blocks.append(Padding(int_signoff, (1, 0, 0, 2)))
+
+    @staticmethod
+    def _clean_string_items(raw: Any) -> list[str]:
+        return [str(i).strip() for i in (raw or []) if str(i).strip()]
+
+    def _partition_active_gates(
+        self,
+    ) -> tuple[list[GateRunRecord], list[GateRunRecord], list[GateRunRecord]]:
+        dor: list[GateRunRecord] = []
+        dod: list[GateRunRecord] = []
+        integ: list[GateRunRecord] = []
+        for g in self.active_gates:
+            if g.gate_type == GateType.DOR:
+                dor.append(g)
+            elif g.gate_type == GateType.DOD:
+                dod.append(g)
+            elif g.gate_type == GateType.INTEGRATION:
+                integ.append(g)
+        return dor, dod, integ
+
+    def _build_gates_tab(self, active: RunRecord) -> RenderableType:
+        if self._is_fast_run(active) and not self.active_gates:
+            return Text(
+                "⚡ Fast Mode burst — DoR & DoD verification gates were skipped.",
+                style="#fbbf24",
+            )
+        blocks: list[RenderableType] = []
+        dor_gates, dod_gates, int_gates = self._partition_active_gates()
+        metrics = active.baseline_metrics or {}
+        dor_items = self._clean_string_items(metrics.get("definition_of_ready"))
+        dod_items = self._clean_string_items(metrics.get("definition_of_done"))
+        plan_confirmed = active.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED)
+        plan_not_approved = active.status in (RunStatus.ABORTED, RunStatus.FAILED, RunStatus.DOR_FAILED)
+        all_done = active.status == RunStatus.COMPLETED or (
+            bool(self.active_tasks)
+            and all(t.status in (TaskStatus.VERIFIED, TaskStatus.MERGED) for t in self.active_tasks)
+        )
+        self._append_dor_section(
+            blocks, active, dor_items, dor_gates,
+            plan_confirmed=plan_confirmed, plan_not_approved=plan_not_approved,
+        )
+        self._append_dod_criteria_section(
+            blocks, active, dod_items, dod_gates,
+            plan_confirmed=plan_confirmed, all_done=all_done,
+        )
+        self._append_task_dod_and_integration_sections(blocks, active, dod_gates, int_gates)
         return Group(*blocks)
 
     # --- Events tab ---
@@ -1162,9 +1247,7 @@ class TabsRenderMixin:
         return "; ".join(notes)[:70] if notes else "Walkthrough video recorded"
 
     @classmethod
-    def _summarize_event_payload(cls, payload: dict[str, Any]) -> str:
-        if not payload:
-            return ""
+    def _summarize_known_payload_key(cls, payload: dict[str, Any]) -> str | None:
         if "demos" in payload:
             return cls._summarize_demo_payload(payload["demos"])
         if payload.get("message"):
@@ -1181,6 +1264,15 @@ class TabsRenderMixin:
         if "profile" in payload and "task_count" in payload:
             cnt = payload["task_count"]
             return f"{payload['profile']} · {cnt} {'task' if cnt == 1 else 'tasks'}"
+        return None
+
+    @classmethod
+    def _summarize_event_payload(cls, payload: dict[str, Any]) -> str:
+        if not payload:
+            return ""
+        known = cls._summarize_known_payload_key(payload)
+        if known is not None:
+            return known
         if "report_path" in payload:
             pr = payload.get("pr_url")
             return f"PR {pr}" if pr else "report saved"
@@ -1230,15 +1322,7 @@ class TabsRenderMixin:
         del active
         if not self.active_events:
             return Text("No events recorded yet.", style="#52525b")
-        tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=False,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
+        tbl = _make_themed_table(show_lines=False)
         tbl.add_column("Time", width=9, no_wrap=True, style="#71717a")
         tbl.add_column("Task", width=6, no_wrap=True)
         tbl.add_column("Event", width=20, no_wrap=True, style="#e4e4e7")
@@ -1283,15 +1367,7 @@ class TabsRenderMixin:
     # --- Report tab ---
 
     def _build_report_stories_table(self, proofs: dict[str, tuple[str, str]]) -> Table:
-        st_tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=True,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
+        st_tbl = _make_themed_table(show_lines=True)
         st_tbl.add_column("Story", width=8, no_wrap=True, style="bold #e4e4e7")
         st_tbl.add_column("Summary", ratio=2, style="#e4e4e7")
         st_tbl.add_column("Criteria", width=12, no_wrap=True, justify="center", style="#a1a1aa")
@@ -1315,15 +1391,7 @@ class TabsRenderMixin:
         return st_tbl
 
     def _build_report_tasks_table(self) -> Table:
-        t_tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=False,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
+        t_tbl = _make_themed_table(show_lines=False)
         t_tbl.add_column("Task", width=8, no_wrap=True, style="bold #e4e4e7")
         t_tbl.add_column("Title", ratio=2, style="#e4e4e7")
         t_tbl.add_column("Status", width=14, no_wrap=True)
@@ -1347,15 +1415,7 @@ class TabsRenderMixin:
         return t_tbl
 
     def _build_report_gates_table(self) -> Table:
-        g_tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=False,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
+        g_tbl = _make_themed_table(show_lines=False)
         g_tbl.add_column("Stage", width=12, no_wrap=True, style="bold #e4e4e7")
         g_tbl.add_column("Target", width=10, no_wrap=True, style="#a1a1aa")
         g_tbl.add_column("Result", width=10, no_wrap=True)
@@ -1376,6 +1436,24 @@ class TabsRenderMixin:
             g_tbl.add_row(stage, g.task_id or "Baseline", res_txt, outcome)
         return g_tbl
 
+    def _build_report_summary_table(self, proofs: dict[str, tuple[str, str]]) -> Table:
+        total_acs = len(proofs)
+        passed_acs = sum(1 for st, _ in proofs.values() if st == "passed")
+        total_tasks = len(self.active_tasks)
+        merged_tasks = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
+        total_gates = len(self.active_gates)
+        passed_gates = sum(1 for g in self.active_gates if g.passed)
+        summary_tbl = _make_themed_table(show_lines=False)
+        for col in ("User Stories", "Criteria Verified", "Tasks Delivered", "Quality Checks"):
+            summary_tbl.add_column(col, justify="center", style="#e4e4e7")
+        summary_tbl.add_row(
+            str(len(self.active_stories)),
+            f"{passed_acs}/{total_acs}" if total_acs else "0",
+            f"{merged_tasks}/{total_tasks}" if total_tasks else "0",
+            f"{passed_gates}/{total_gates}" if total_gates else "0",
+        )
+        return summary_tbl
+
     def _build_report_tab(self, active: RunRecord) -> RenderableType:
         """Render a plain, human-readable Agile delivery report using Rich tables."""
         hdr = Text()
@@ -1388,35 +1466,11 @@ class TabsRenderMixin:
             style="#a6e3a1" if active.status == RunStatus.COMPLETED else "#a1a1aa",
         )
         proofs = self._resolve_ac_proofs(active)
-        total_acs = len(proofs)
-        passed_acs = sum(1 for st, _ in proofs.values() if st == "passed")
-        total_tasks = len(self.active_tasks)
-        merged_tasks = sum(1 for t in self.active_tasks if t.status == TaskStatus.MERGED)
-        total_gates = len(self.active_gates)
-        passed_gates = sum(1 for g in self.active_gates if g.passed)
-
-        summary_tbl = Table(
-            box=box.ROUNDED,
-            border_style="#8b5cf6",
-            header_style="bold #c4b5fd",
-            show_lines=False,
-            pad_edge=True,
-            padding=(0, 1),
-            expand=True,
-        )
-        for col in ("User Stories", "Criteria Verified", "Tasks Delivered", "Quality Checks"):
-            summary_tbl.add_column(col, justify="center", style="#e4e4e7")
-        summary_tbl.add_row(
-            str(len(self.active_stories)),
-            f"{passed_acs}/{total_acs}" if total_acs else "0",
-            f"{merged_tasks}/{total_tasks}" if total_tasks else "0",
-            f"{passed_gates}/{total_gates}" if total_gates else "0",
-        )
         blocks: list[RenderableType] = [
             hdr,
             Rule(style="#8b5cf6"),
             Text("Delivery Summary", style="bold #c4b5fd"),
-            summary_tbl,
+            self._build_report_summary_table(proofs),
         ]
         if self.active_stories:
             blocks.extend(
@@ -1465,52 +1519,45 @@ class TabsRenderMixin:
         return None, "", True
 
     @staticmethod
-    def _build_pr_checks_blocks(rollup: Any) -> list[RenderableType]:
+    def _classify_pr_check(chk: dict[str, Any]) -> tuple[str, Text]:
+        name = str(chk.get("name") or chk.get("context") or chk.get("workflowName") or "check")
+        conclusion = str(chk.get("conclusion") or chk.get("state") or "").upper()
+        if conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            bucket, glyph, g_style = "passed", "✓", "#a6e3a1"
+        elif conclusion in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"):
+            bucket, glyph, g_style = "failed", "✗", "#f38ba8"
+        else:
+            bucket, glyph, g_style = "pending", "○", "#f9e2af"
+        row = Text()
+        row.append(f"    {glyph} ", style=g_style)
+        row.append(name[:70], style="#e4e4e7")
+        row.append(f"  {conclusion.title() or 'Pending'}", style="#71717a")
+        return bucket, row
+
+    @classmethod
+    def _build_pr_checks_blocks(cls, rollup: Any) -> list[RenderableType]:
         if not isinstance(rollup, list) or not rollup:
             return []
-        passed = failed = pending = 0
+        counts = {"passed": 0, "failed": 0, "pending": 0}
         check_rows: list[RenderableType] = []
         for chk in rollup[:10]:
             if not isinstance(chk, dict):
                 continue
-            name = str(
-                chk.get("name") or chk.get("context") or chk.get("workflowName") or "check"
-            )
-            conclusion = str(chk.get("conclusion") or chk.get("state") or "").upper()
-            if conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-                passed += 1
-                glyph, g_style = "✓", "#a6e3a1"
-            elif conclusion in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"):
-                failed += 1
-                glyph, g_style = "✗", "#f38ba8"
-            else:
-                pending += 1
-                glyph, g_style = "○", "#f9e2af"
-            row = Text()
-            row.append(f"    {glyph} ", style=g_style)
-            row.append(name[:70], style="#e4e4e7")
-            row.append(f"  {conclusion.title() or 'Pending'}", style="#71717a")
+            bucket, row = cls._classify_pr_check(chk)
+            counts[bucket] += 1
             check_rows.append(row)
         sum_line = Text()
         sum_line.append("  Checks: ", style="#71717a")
-        sum_line.append(f"{passed} passed", style="#a6e3a1")
-        sum_line.append(f" · {failed} failed", style="#f38ba8" if failed else "#52525b")
-        sum_line.append(f" · {pending} pending", style="#f9e2af" if pending else "#52525b")
+        sum_line.append(f"{counts['passed']} passed", style="#a6e3a1")
+        sum_line.append(f" · {counts['failed']} failed", style="#f38ba8" if counts["failed"] else "#52525b")
+        sum_line.append(f" · {counts['pending']} pending", style="#f9e2af" if counts["pending"] else "#52525b")
         out: list[RenderableType] = [sum_line, *check_rows]
         if len(rollup) > 10:
             out.append(Text(f"    … +{len(rollup) - 10} more checks", style="#52525b"))
         return out
 
     @staticmethod
-    def _build_pr_metadata_blocks(data: dict[str, Any]) -> list[RenderableType]:
-        state = str(data.get("state") or "").upper()
-        is_draft = bool(data.get("isDraft"))
-        state_style = "#c4b5fd" if state == "MERGED" else ("#a6e3a1" if state == "OPEN" else "#f38ba8")
-        title_line = Text()
-        title_line.append(f"  #{data.get('number', '?')} ", style="bold #c4b5fd")
-        title_line.append(str(data.get("title") or ""), style="bold #f4f4f5")
-        title_line.append(f"  [{state}{' · DRAFT' if is_draft else ''}]", style=f"bold {state_style}")
-
+    def _build_pr_diff_meta_line(data: dict[str, Any]) -> Text:
         author = data.get("author")
         author_name = str(author.get("login") or "") if isinstance(author, dict) else str(author or "")
         meta = Text()
@@ -1526,7 +1573,10 @@ class TabsRenderMixin:
             meta.append(f" -{deletions or 0}", style="#f38ba8")
             if changed is not None:
                 meta.append(f"  ·  {changed} file(s)", style="#a1a1aa")
+        return meta
 
+    @staticmethod
+    def _build_pr_status_line(data: dict[str, Any]) -> Text:
         mergeable = str(data.get("mergeable") or "").upper()
         merge_state = str(data.get("mergeStateStatus") or "").upper()
         review_decision = str(data.get("reviewDecision") or "").upper()
@@ -1542,7 +1592,22 @@ class TabsRenderMixin:
         if merged_at := str(data.get("mergedAt") or "").strip():
             status_bits.append("  ·  Merged: ", style="#71717a")
             status_bits.append(merged_at[:10], style="#a6e3a1")
-        return [Padding(title_line, (1, 0, 0, 0)), meta, status_bits]
+        return status_bits
+
+    @classmethod
+    def _build_pr_metadata_blocks(cls, data: dict[str, Any]) -> list[RenderableType]:
+        state = str(data.get("state") or "").upper()
+        is_draft = bool(data.get("isDraft"))
+        state_style = "#c4b5fd" if state == "MERGED" else ("#a6e3a1" if state == "OPEN" else "#f38ba8")
+        title_line = Text()
+        title_line.append(f"  #{data.get('number', '?')} ", style="bold #c4b5fd")
+        title_line.append(str(data.get("title") or ""), style="bold #f4f4f5")
+        title_line.append(f"  [{state}{' · DRAFT' if is_draft else ''}]", style=f"bold {state_style}")
+        return [
+            Padding(title_line, (1, 0, 0, 0)),
+            cls._build_pr_diff_meta_line(data),
+            cls._build_pr_status_line(data),
+        ]
 
     def _build_pr_tab(self, active: RunRecord) -> RenderableType:
         """Render the linked GitHub Pull Request (live details) with browser/merge actions."""

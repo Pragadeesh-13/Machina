@@ -13,9 +13,11 @@ from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
 from machina.config import holdouts_dir, load_config
-from machina.models import RunStatus, TaskStatus
+from machina.models import RunRecord, RunStatus, TaskStatus
 from machina.t3_runtime import T3ThreadCancelled, T3ThreadTimeout
 from machina.utils import mutate_store_metrics
+
+POST_PLAN_STATUSES = (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED)
 
 _SLOT_METRIC_KEYS = {
     "plan": "plan_thread_id",
@@ -235,6 +237,17 @@ class SprintContext:
             with contextlib.suppress(Exception):
                 self.event_callback(event_type, payload, task_id)
 
+    async def load_run_or_fail(
+        self,
+        state: SprintGraphState,
+    ) -> tuple[RunRecord | None, SprintGraphState | None]:
+        """Load the run referenced by `state` or return a standard failed graph update."""
+        run_id = state["run_id"]
+        run = await self.store.get_run(run_id)
+        if run is None:
+            return None, {"status": "failed", "error": f"Run not found: {run_id}"}
+        return run, None
+
     async def is_aborted(self, run_id: str) -> bool:
         run = await self.store.get_run(run_id)
         checker = getattr(self.engine, "_is_run_aborted", None)
@@ -387,6 +400,18 @@ class SprintContext:
                 files[rel] = path.read_text(encoding="utf-8", errors="replace")
         return files
 
+    def _holdouts_poll_decision(self, run: RunRecord | None, task_id: str) -> bool | None:
+        """Return True when ready, False when aborted/failed, or None to keep polling."""
+        if run is None or getattr(run, "is_aborted", False) or getattr(run, "status", None) == RunStatus.ABORTED:
+            return False
+        metrics = dict(run.baseline_metrics or {})
+        ready = {str(t) for t in (metrics.get("holdouts_ready_tasks") or []) if str(t)}
+        if task_id in ready or str(metrics.get("holdouts_status") or "").strip().lower() == "ready":
+            return True
+        if bool(metrics.get("orchestrator_tester_done")) and not bool(metrics.get("orchestrator_tester_ok")):
+            return False
+        return None
+
     async def wait_for_holdouts_ready(
         self,
         run_id: str,
@@ -401,23 +426,9 @@ class SprintContext:
             else None
         )
         while True:
-            run = await self.store.get_run(run_id)
-            if run is None or (
-                getattr(run, "is_aborted", False)
-                or getattr(run, "status", None) == RunStatus.ABORTED
-            ):
-                return False
-            metrics = dict(run.baseline_metrics or {})
-            ready = {str(t) for t in (metrics.get("holdouts_ready_tasks") or []) if str(t)}
-            holdout_status = str(metrics.get("holdouts_status") or "").strip().lower()
-            if task_id in ready or holdout_status == "ready":
-                return True
-            if (
-                task_id not in ready
-                and bool(metrics.get("orchestrator_tester_done"))
-                and not bool(metrics.get("orchestrator_tester_ok"))
-            ):
-                return False
+            decision = self._holdouts_poll_decision(await self.store.get_run(run_id), task_id)
+            if decision is not None:
+                return decision
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 return False
             await _maybe_sleep(poll_interval)
@@ -429,6 +440,55 @@ class SprintContext:
             prev = await self.runtime.snapshot(existing_thread_id)
             return str(getattr(prev, "latest_run_id", "") or "")
         return ""
+
+    async def _record_worker_running(
+        self,
+        run_id: str,
+        worker_key: str,
+        worker_role: str,
+        thread_id: str,
+        *,
+        task_id: str | None,
+        provider: str,
+        model: str,
+    ) -> None:
+        fields: dict[str, Any] = {"role": worker_role, "thread_id": thread_id, "status": "running"}
+        if task_id is not None:
+            fields["task_id"] = task_id
+        if provider:
+            fields["provider"] = provider
+        if model:
+            fields["model"] = model
+        await self.set_worker(run_id, worker_key, **fields)
+
+    async def _wait_for_worker(
+        self,
+        *,
+        run_id: str,
+        worker_key: str,
+        thread_id: str,
+        timeout_seconds: float | None,
+        poll_interval: float,
+        abort_reason: str,
+        previous_run_id: str,
+    ) -> Any:
+        try:
+            snapshot = await self.runtime.wait(
+                thread_id,
+                timeout_seconds=timeout_seconds,
+                poll_interval=poll_interval,
+                abort_check=lambda: self.is_aborted(run_id),
+                reason=abort_reason,
+                previous_run_id=previous_run_id,
+            )
+        except T3ThreadCancelled:
+            await self.set_worker(run_id, worker_key, status="cancelled")
+            raise
+        except T3ThreadTimeout:
+            await self.set_worker(run_id, worker_key, status="timeout")
+            raise
+        await self.set_worker(run_id, worker_key, status=snapshot.status)
+        return snapshot
 
     async def dispatch_and_wait(
         self,
@@ -466,37 +526,25 @@ class SprintContext:
         if not thread_id:
             raise RuntimeError(f"{worker_role} dispatch returned no thread id.")
 
-        worker_fields: dict[str, Any] = {
-            "role": worker_role,
-            "thread_id": thread_id,
-            "status": "running",
-        }
-        if task_id is not None:
-            worker_fields["task_id"] = task_id
-        if provider:
-            worker_fields["provider"] = provider
-        if model:
-            worker_fields["model"] = model
-        await self.set_worker(run_id, worker_key, **worker_fields)
-
+        await self._record_worker_running(
+            run_id,
+            worker_key,
+            worker_role,
+            thread_id,
+            task_id=task_id,
+            provider=provider,
+            model=model,
+        )
         if on_thread_id is not None:
             await on_thread_id(thread_id)
 
-        try:
-            snapshot = await self.runtime.wait(
-                thread_id,
-                timeout_seconds=timeout_seconds,
-                poll_interval=poll_interval,
-                abort_check=lambda: self.is_aborted(run_id),
-                reason=abort_reason,
-                previous_run_id=previous_run_id,
-            )
-        except T3ThreadCancelled:
-            await self.set_worker(run_id, worker_key, status="cancelled")
-            raise
-        except T3ThreadTimeout:
-            await self.set_worker(run_id, worker_key, status="timeout")
-            raise
-
-        await self.set_worker(run_id, worker_key, status=snapshot.status)
+        snapshot = await self._wait_for_worker(
+            run_id=run_id,
+            worker_key=worker_key,
+            thread_id=thread_id,
+            timeout_seconds=timeout_seconds,
+            poll_interval=poll_interval,
+            abort_reason=abort_reason,
+            previous_run_id=previous_run_id,
+        )
         return thread_id, snapshot

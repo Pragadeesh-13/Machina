@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from langgraph.types import interrupt as _default_interrupt
 from machina.config import holdouts_dir, load_config, run_dir
 from machina.gates.dag import is_dag_complete
 from machina.graphs.sprint_context import (
+    POST_PLAN_STATUSES,
     SprintContext,
     SprintGraphState,
     _append_plan_revision_turns,
@@ -100,13 +102,51 @@ def _plan_already_ready(
     require_approval: bool,
 ) -> bool:
     if require_approval:
-        return run.status in (
-            RunStatus.AWAITING_APPROVAL,
-            RunStatus.RUNNING,
-            RunStatus.INTEGRATING,
-            RunStatus.COMPLETED,
-        ) or (bool(tasks) and not intent_text)
+        return run.status in (RunStatus.AWAITING_APPROVAL, *POST_PLAN_STATUSES) or (
+            bool(tasks) and not intent_text
+        )
     return bool(tasks) and not intent_text
+
+
+def _plan_branch_hint(run: RunRecord) -> str:
+    if run.integration_branch and run.integration_branch not in ("pending", "fast"):
+        return run.integration_branch
+    return ""
+
+
+async def _build_standard_plan_prompt(
+    ctx: SprintContext,
+    state: SprintGraphState,
+    run: RunRecord,
+    repo_path: Path,
+    intent: str,
+    existing_branch: str,
+) -> tuple[str, str]:
+    run_metrics = dict(run.baseline_metrics or {})
+    existing_tid = (
+        str(state.get("plan_thread_id") or run_metrics.get("plan_thread_id") or "").strip()
+        or await ctx.resolve_saved_slot(repo_path, run.id, "plan")
+    )
+    is_revision = str(state.get("plan_status") or "") == "revise"
+    revision_feedback = str(state.get("revision_feedback") or "").strip()
+    if is_revision and existing_tid and revision_feedback:
+        prompt = build_plan_revision_prompt(
+            run_id=run.id,
+            repo_path=str(repo_path),
+            profile=run.profile.value,
+            feedback=revision_feedback,
+        )
+    else:
+        prompt = build_plan_prompt(
+            run_id=run.id,
+            repo_path=str(repo_path),
+            profile=run.profile.value,
+            intent=intent,
+            title=run.title,
+            iteration=run.iteration,
+            existing_branch=existing_branch,
+        )
+    return existing_tid, prompt
 
 
 async def _build_plan_dispatch_inputs(
@@ -117,22 +157,12 @@ async def _build_plan_dispatch_inputs(
     intent: str,
     policy: Any,
 ) -> tuple[str, str, str]:
-    run_id = run.id
-    run_metrics = dict(run.baseline_metrics or {})
-    title_prefix = (
-        f"[beyonder:fast-split] {(run.title or run_id)[:30]}"
-        if policy.is_fast
-        else f"[plan:{run.profile.value}] {(run.title or run_id)[:38]}"
-    )
-    existing_branch = (
-        run.integration_branch
-        if run.integration_branch and run.integration_branch not in ("pending", "fast")
-        else ""
-    )
+    existing_branch = _plan_branch_hint(run)
     if policy.is_fast:
-        existing_tid = await ctx.get_beyonder_tid(repo_path, run_id)
+        title_prefix = f"[beyonder:fast-split] {(run.title or run.id)[:30]}"
+        existing_tid = await ctx.get_beyonder_tid(repo_path, run.id)
         prompt = build_beyonder_fast_split_prompt(
-            run_id=run_id,
+            run_id=run.id,
             repo_path=str(repo_path),
             profile=run.profile.value,
             intent=intent,
@@ -142,64 +172,52 @@ async def _build_plan_dispatch_inputs(
         )
         return title_prefix, existing_tid, prompt
 
-    existing_tid = (
-        str(state.get("plan_thread_id") or run_metrics.get("plan_thread_id") or "").strip()
-        or await ctx.resolve_saved_slot(repo_path, run_id, "plan")
+    title_prefix = f"[plan:{run.profile.value}] {(run.title or run.id)[:38]}"
+    existing_tid, prompt = await _build_standard_plan_prompt(
+        ctx, state, run, repo_path, intent, existing_branch
     )
-    is_revision = str(state.get("plan_status") or "") == "revise"
-    revision_feedback = str(state.get("revision_feedback") or "").strip()
-    if is_revision and existing_tid and revision_feedback:
-        prompt = build_plan_revision_prompt(
-            run_id=run_id,
-            repo_path=str(repo_path),
-            profile=run.profile.value,
-            feedback=revision_feedback,
-        )
-    else:
-        prompt = build_plan_prompt(
-            run_id=run_id,
-            repo_path=str(repo_path),
-            profile=run.profile.value,
-            intent=intent,
-            title=run.title,
-            iteration=run.iteration,
-            existing_branch=existing_branch,
-        )
     return title_prefix, existing_tid, prompt
 
 
-async def prepare_plan_node(ctx: SprintContext, state: SprintGraphState) -> SprintGraphState:
-    """Create run if missing and run the Planner / Beyonder fast-split thread when needed."""
-    run_id = state["run_id"]
-    repo_path = Path(state["repo_path"]).resolve()
-    from machina.repo_setup import ensure_repo_config
+async def _record_plan_dispatched(
+    ctx: SprintContext,
+    state: SprintGraphState,
+    run_id: str,
+    tid: str,
+    policy: Any,
+) -> None:
+    await ctx.set_metric(run_id, "plan_thread_id", tid)
+    await ctx.set_metric(run_id, "orchestrator_state", policy.lead_orchestrator_state)
+    if policy.is_fast:
+        await ctx.remember_beyonder_tid(run_id, tid)
+        await ctx.emit_event(
+            run_id,
+            "orchestrator_code_review_dispatched",
+            {"thread_id": tid, "role": "beyonder_fast_split"},
+        )
+        await ctx.append_beyonder_status(
+            run_id, "Reading the repo and splitting this into parallel tasks…"
+        )
+    await ctx.emit_event(
+        run_id,
+        "orchestrator_plan_dispatched",
+        {
+            "thread_id": tid,
+            "provider": state.get("provider", ""),
+            "model": state.get("model", ""),
+        },
+    )
 
-    await asyncio.to_thread(ensure_repo_config, repo_path)
-    run, early_err = await _ensure_sprint_run(ctx, state, repo_path)
-    if early_err is not None:
-        return early_err
-    assert run is not None
-    if await ctx.is_aborted(run_id):
-        return {"status": "aborted"}
 
-    tasks = await ctx.store.list_tasks(run_id)
-    intent_text = str(state.get("intent") or "").strip()
-    policy = get_run_mode_policy(run, fast_mode=bool(state.get("fast_mode")))
-    if _plan_already_ready(run, tasks, intent_text, policy.require_approval):
-        return {
-            "repo_path": str(repo_path),
-            "profile": run.profile.value,
-            "plan_status": run.status.value,
-        }
-    if not intent_text:
-        return {
-            "status": "failed",
-            "error": (
-                f"Run {run_id} is still in planning with no tasks; pass an intent "
-                "or submit a plan before orchestrating."
-            ),
-        }
-
+async def _run_plan_dispatch_and_finalize(
+    ctx: SprintContext,
+    state: SprintGraphState,
+    run: RunRecord,
+    repo_path: Path,
+    intent_text: str,
+    policy: Any,
+) -> SprintGraphState:
+    run_id = run.id
     title_prefix, existing_tid, prompt = await _build_plan_dispatch_inputs(
         ctx, state, run, repo_path, intent_text, policy
     )
@@ -208,28 +226,7 @@ async def prepare_plan_node(ctx: SprintContext, state: SprintGraphState) -> Spri
     async def _on_plan_tid(tid: str) -> None:
         nonlocal dispatched_tid
         dispatched_tid = tid
-        await ctx.set_metric(run_id, "plan_thread_id", tid)
-        if policy.is_fast:
-            await ctx.remember_beyonder_tid(run_id, tid)
-        await ctx.set_metric(run_id, "orchestrator_state", policy.lead_orchestrator_state)
-        if policy.is_fast:
-            await ctx.emit_event(
-                run_id,
-                "orchestrator_code_review_dispatched",
-                {"thread_id": tid, "role": "beyonder_fast_split"},
-            )
-            await ctx.append_beyonder_status(
-                run_id, "Reading the repo and splitting this into parallel tasks…"
-            )
-        await ctx.emit_event(
-            run_id,
-            "orchestrator_plan_dispatched",
-            {
-                "thread_id": tid,
-                "provider": state.get("provider", ""),
-                "model": state.get("model", ""),
-            },
-        )
+        await _record_plan_dispatched(ctx, state, run_id, tid, policy)
 
     raw_timeout = state.get("timeout_seconds")
     timeout = float(raw_timeout) if raw_timeout is not None else None
@@ -268,6 +265,40 @@ async def prepare_plan_node(ctx: SprintContext, state: SprintGraphState) -> Spri
     return await _verify_plan_submitted(ctx, run_id, plan_tid, snapshot, policy)
 
 
+async def prepare_plan_node(ctx: SprintContext, state: SprintGraphState) -> SprintGraphState:
+    """Create run if missing and run the Planner / Beyonder fast-split thread when needed."""
+    run_id = state["run_id"]
+    repo_path = Path(state["repo_path"]).resolve()
+    from machina.repo_setup import ensure_repo_config
+
+    await asyncio.to_thread(ensure_repo_config, repo_path)
+    run, early_err = await _ensure_sprint_run(ctx, state, repo_path)
+    if early_err is not None:
+        return early_err
+    assert run is not None
+    if await ctx.is_aborted(run_id):
+        return {"status": "aborted"}
+
+    tasks = await ctx.store.list_tasks(run_id)
+    intent_text = str(state.get("intent") or "").strip()
+    policy = get_run_mode_policy(run, fast_mode=bool(state.get("fast_mode")))
+    if _plan_already_ready(run, tasks, intent_text, policy.require_approval):
+        return {
+            "repo_path": str(repo_path),
+            "profile": run.profile.value,
+            "plan_status": run.status.value,
+        }
+    if not intent_text:
+        return {
+            "status": "failed",
+            "error": (
+                f"Run {run_id} is still in planning with no tasks; pass an intent "
+                "or submit a plan before orchestrating."
+            ),
+        }
+    return await _run_plan_dispatch_and_finalize(ctx, state, run, repo_path, intent_text, policy)
+
+
 async def _verify_plan_submitted(
     ctx: SprintContext,
     run_id: str,
@@ -279,9 +310,7 @@ async def _verify_plan_submitted(
     tasks = await ctx.store.list_tasks(run_id)
     planned = bool(tasks) and refreshed is not None and refreshed.status in (
         RunStatus.AWAITING_APPROVAL,
-        RunStatus.RUNNING,
-        RunStatus.INTEGRATING,
-        RunStatus.COMPLETED,
+        *POST_PLAN_STATUSES,
     )
     if not planned:
         detail = snapshot.error or (
@@ -311,20 +340,44 @@ async def _verify_plan_submitted(
     }
 
 
+async def _request_human_plan_approval(
+    ctx: SprintContext,
+    state: SprintGraphState,
+    run: RunRecord,
+    tasks: list[Any],
+) -> SprintGraphState | None:
+    decision = _call_interrupt(
+        {
+            "type": "await_plan_approval",
+            "run_id": run.id,
+            "status": run.status.value,
+            "tasks": [{"id": t.id, "title": t.title} for t in tasks],
+        }
+    )
+    approved, action, feedback = _parse_plan_approval_decision(decision)
+    if not approved and (action == "revise" or feedback):
+        return await _handle_plan_revision(ctx, state, run, feedback)
+    if not approved:
+        await ctx.store.update_run_status(run.id, RunStatus.ABORTED)
+        await ctx.emit_event(run.id, "orchestrator_plan_rejected", {})
+        return {"status": "aborted"}
+    return None
+
+
 async def approve_plan_node(ctx: SprintContext, state: SprintGraphState) -> SprintGraphState:
     """Pause for human plan approval (or auto-approve) and handle plan revision feedback."""
     if state.get("status") in ("failed", "aborted"):
         return {}
-    run_id = state["run_id"]
-    run = await ctx.store.get_run(run_id)
-    if run is None:
-        return {"status": "failed", "error": f"Run not found: {run_id}"}
-    if run.status in (RunStatus.RUNNING, RunStatus.INTEGRATING, RunStatus.COMPLETED):
+    run, err = await ctx.load_run_or_fail(state)
+    if err is not None:
+        return err
+    assert run is not None
+    if run.status in POST_PLAN_STATUSES:
         return {}
-    if await ctx.is_aborted(run_id):
+    if await ctx.is_aborted(run.id):
         return {"status": "aborted"}
 
-    tasks = await ctx.store.list_tasks(run_id)
+    tasks = await ctx.store.list_tasks(run.id)
     if not tasks:
         return {"status": "failed", "error": "Cannot execute a run with no tasks."}
 
@@ -333,26 +386,14 @@ async def approve_plan_node(ctx: SprintContext, state: SprintGraphState) -> Spri
         bool((run.baseline_metrics or {}).get("user_approved")) or not policy.require_approval
     )
     if not bool(state.get("auto_approve", False)) and not user_approved:
-        decision = _call_interrupt(
-            {
-                "type": "await_plan_approval",
-                "run_id": run_id,
-                "status": run.status.value,
-                "tasks": [{"id": t.id, "title": t.title} for t in tasks],
-            }
-        )
-        approved, action, feedback = _parse_plan_approval_decision(decision)
-        if not approved and (action == "revise" or feedback):
-            return await _handle_plan_revision(ctx, state, run, feedback)
-        if not approved:
-            await ctx.store.update_run_status(run_id, RunStatus.ABORTED)
-            await ctx.emit_event(run_id, "orchestrator_plan_rejected", {})
-            return {"status": "aborted"}
+        outcome = await _request_human_plan_approval(ctx, state, run, tasks)
+        if outcome is not None:
+            return outcome
 
     if run.is_pre_execution:
-        result = await ctx.engine.approve_run(run_id, approved=True)
+        result = await ctx.engine.approve_run(run.id, approved=True)
         await ctx.emit_event(
-            run_id,
+            run.id,
             "orchestrator_plan_approved",
             {"ready_tasks": result.get("ready_tasks", []), "status": result.get("status")},
         )
@@ -398,16 +439,16 @@ async def start_sprint_node(ctx: SprintContext, state: SprintGraphState) -> Spri
     """Launch the background Tester holdout-authoring thread unless holdouts are already ready."""
     if state.get("status") in ("failed", "aborted"):
         return {}
-    run_id = state["run_id"]
-    run = await ctx.store.get_run(run_id)
-    if run is None:
-        return {"status": "failed", "error": f"Run not found: {run_id}"}
-    if await ctx.is_aborted(run_id):
+    run, err = await ctx.load_run_or_fail(state)
+    if err is not None:
+        return err
+    assert run is not None
+    if await ctx.is_aborted(run.id):
         return {"status": "aborted"}
     if run.status == RunStatus.COMPLETED:
         return {"status": "completed"}
 
-    tasks = await ctx.store.list_tasks(run_id)
+    tasks = await ctx.store.list_tasks(run.id)
     metrics = dict(run.baseline_metrics or {})
     ready_set = {str(t) for t in (metrics.get("holdouts_ready_tasks") or []) if str(t)}
     all_ids = {t.id for t in tasks}
@@ -415,26 +456,29 @@ async def start_sprint_node(ctx: SprintContext, state: SprintGraphState) -> Spri
         str(metrics.get("holdouts_status") or "").strip().lower() == "ready"
         or all_ids.issubset(ready_set)
     ):
-        await ctx.set_metric(run_id, "orchestrator_tester_done", True)
-        await ctx.set_metric(run_id, "orchestrator_tester_ok", True)
+        await ctx.set_metric(run.id, "orchestrator_tester_done", True)
+        await ctx.set_metric(run.id, "orchestrator_tester_ok", True)
         return {"tester_done": True, "tester_ok": True, "tester_thread_id": ""}
 
     return await _dispatch_tester_thread(ctx, state, run, tasks, all_ids)
 
 
-async def _dispatch_tester_thread(
+async def _mark_tester_failed_dispatch(ctx: SprintContext, run_id: str) -> SprintGraphState:
+    await ctx.set_metric(run_id, "orchestrator_tester_done", True)
+    await ctx.set_metric(run_id, "orchestrator_tester_ok", False)
+    return {"tester_done": True, "tester_ok": False, "tester_thread_id": ""}
+
+
+async def _build_tester_prompt_for_run(
     ctx: SprintContext,
-    state: SprintGraphState,
-    run: RunRecord,
+    repo_path: Path,
+    run_id: str,
     tasks: list[Any],
-    all_ids: set[str],
-) -> SprintGraphState:
-    run_id = run.id
-    repo_path = Path(state.get("repo_path") or run.repo_path).resolve()
+) -> str:
     contract_file = run_dir(repo_path, run_id) / "contract.md"
     contract = contract_file.read_text(encoding="utf-8") if contract_file.exists() else ""
     stories = await ctx.store.list_stories(run_id)
-    prompt = build_tester_prompt(
+    return build_tester_prompt(
         run_id=run_id,
         repo_path=str(repo_path),
         holdouts_dir=str(holdouts_dir(repo_path, run_id)),
@@ -455,34 +499,16 @@ async def _dispatch_tester_thread(
             for ac in s.acceptance_criteria
         ],
     )
-    existing_tid = (
-        str(state.get("tester_thread_id") or "").strip()
-        or await ctx.resolve_saved_slot(repo_path, run_id, "tester")
-    )
-    prev_run_id = await ctx._capture_previous_run_id(existing_tid)
-    try:
-        dispatch = await ctx.runtime.dispatch(
-            repo_path=repo_path,
-            title=f"[tester] {(run.title or run_id)[:44]}",
-            prompt_text=prompt,
-            existing_thread_id=existing_tid or None,
-            provider=str(state.get("provider") or ""),
-            model=str(state.get("model") or ""),
-            thought_option_id=str(state.get("thought_option_id") or "thought_level"),
-            thought_level=state.get("thought_level"),
-        )
-        tester_tid = str(dispatch.thread_id or existing_tid or "")
-    except Exception as exc:  # noqa: BLE001
-        await ctx.emit_event(run_id, "orchestrator_tester_dispatch_failed", {"error": str(exc)})
-        await ctx.set_metric(run_id, "orchestrator_tester_done", True)
-        await ctx.set_metric(run_id, "orchestrator_tester_ok", False)
-        return {"tester_done": True, "tester_ok": False, "tester_thread_id": ""}
 
-    if not tester_tid:
-        await ctx.set_metric(run_id, "orchestrator_tester_done", True)
-        await ctx.set_metric(run_id, "orchestrator_tester_ok", False)
-        return {"tester_done": True, "tester_ok": False, "tester_thread_id": ""}
 
+async def _record_tester_dispatched(
+    ctx: SprintContext,
+    state: SprintGraphState,
+    run_id: str,
+    tester_tid: str,
+    prev_run_id: str,
+    all_ids: set[str],
+) -> SprintGraphState:
     await ctx.set_metric(run_id, "tester_thread_id", tester_tid)
     ctx.tester_prev_run_ids[run_id] = prev_run_id
     await ctx.set_worker(
@@ -502,6 +528,42 @@ async def _dispatch_tester_thread(
         run_id, f"Writing hidden acceptance holdout tests for {task_lbl}…", agent="tester"
     )
     return {"tester_thread_id": tester_tid, "tester_done": False, "tester_ok": False}
+
+
+async def _dispatch_tester_thread(
+    ctx: SprintContext,
+    state: SprintGraphState,
+    run: RunRecord,
+    tasks: list[Any],
+    all_ids: set[str],
+) -> SprintGraphState:
+    run_id = run.id
+    repo_path = Path(state.get("repo_path") or run.repo_path).resolve()
+    prompt = await _build_tester_prompt_for_run(ctx, repo_path, run_id, tasks)
+    existing_tid = (
+        str(state.get("tester_thread_id") or "").strip()
+        or await ctx.resolve_saved_slot(repo_path, run_id, "tester")
+    )
+    prev_run_id = await ctx._capture_previous_run_id(existing_tid)
+    try:
+        dispatch = await ctx.runtime.dispatch(
+            repo_path=repo_path,
+            title=f"[tester] {(run.title or run_id)[:44]}",
+            prompt_text=prompt,
+            existing_thread_id=existing_tid or None,
+            provider=str(state.get("provider") or ""),
+            model=str(state.get("model") or ""),
+            thought_option_id=str(state.get("thought_option_id") or "thought_level"),
+            thought_level=state.get("thought_level"),
+        )
+        tester_tid = str(dispatch.thread_id or existing_tid or "")
+    except Exception as exc:  # noqa: BLE001
+        await ctx.emit_event(run_id, "orchestrator_tester_dispatch_failed", {"error": str(exc)})
+        return await _mark_tester_failed_dispatch(ctx, run_id)
+
+    if not tester_tid:
+        return await _mark_tester_failed_dispatch(ctx, run_id)
+    return await _record_tester_dispatched(ctx, state, run_id, tester_tid, prev_run_id, all_ids)
 
 
 async def _submit_discovered_holdouts(
@@ -530,6 +592,46 @@ async def _submit_discovered_holdouts(
                 task_id=task.id,
             )
     return submitted
+
+
+async def _record_tester_settlement(
+    ctx: SprintContext,
+    run_id: str,
+    tester_tid: str,
+    snapshot: Any,
+    files: dict[str, str],
+    submitted: list[str],
+) -> SprintGraphState:
+    refreshed = await ctx.store.get_run(run_id)
+    ready_set = {
+        str(t)
+        for t in (((refreshed.baseline_metrics or {}) if refreshed else {}).get("holdouts_ready_tasks") or [])
+        if str(t)
+    }
+    tasks = await ctx.store.list_tasks(run_id)
+    all_ready = bool(tasks) and all(t.id in ready_set for t in tasks)
+    ok = bool(snapshot.is_success and files and all_ready)
+    await ctx.set_metric(run_id, "orchestrator_tester_done", True)
+    await ctx.set_metric(run_id, "orchestrator_tester_ok", ok)
+    await ctx.emit_event(
+        run_id,
+        "orchestrator_tester_completed" if ok else "orchestrator_tester_failed",
+        {
+            "thread_id": tester_tid,
+            "status": snapshot.status,
+            "files": sorted(files),
+            "submitted_tasks": submitted,
+            "all_holdouts_ready": all_ready,
+        },
+    )
+    ready_lbl = ", ".join(sorted(ready_set)) if ready_set else "all tasks"
+    msg = (
+        f"✓ Submitted {len(files)} hidden holdout file(s) for {ready_lbl} — ready for Docker verification."
+        if ok
+        else f"✗ Holdout authoring finished without ready holdouts (status: {snapshot.status})."
+    )
+    await ctx.append_agent_status(run_id, msg, agent="tester")
+    return {"tester_done": True, "tester_ok": ok}
 
 
 async def finish_tester_node(ctx: SprintContext, state: SprintGraphState) -> SprintGraphState:
@@ -562,35 +664,7 @@ async def finish_tester_node(ctx: SprintContext, state: SprintGraphState) -> Spr
     repo_path = Path(state.get("repo_path") or run.repo_path).resolve()
     files = await ctx.read_holdout_files(repo_path, run_id)
     submitted = await _submit_discovered_holdouts(ctx, run_id, run, files) if snapshot.is_success and files else []
-
-    refreshed = await ctx.store.get_run(run_id)
-    ready_set = {
-        str(t) for t in (((refreshed.baseline_metrics or {}) if refreshed else {}).get("holdouts_ready_tasks") or []) if str(t)
-    }
-    tasks = await ctx.store.list_tasks(run_id)
-    all_ready = bool(tasks) and all(t.id in ready_set for t in tasks)
-    ok = bool(snapshot.is_success and files and all_ready)
-    await ctx.set_metric(run_id, "orchestrator_tester_done", True)
-    await ctx.set_metric(run_id, "orchestrator_tester_ok", ok)
-    await ctx.emit_event(
-        run_id,
-        "orchestrator_tester_completed" if ok else "orchestrator_tester_failed",
-        {
-            "thread_id": tester_tid,
-            "status": snapshot.status,
-            "files": sorted(files),
-            "submitted_tasks": submitted,
-            "all_holdouts_ready": all_ready,
-        },
-    )
-    ready_lbl = ", ".join(sorted(ready_set)) if ready_set else "all tasks"
-    msg = (
-        f"✓ Submitted {len(files)} hidden holdout file(s) for {ready_lbl} — ready for Docker verification."
-        if ok
-        else f"✗ Holdout authoring finished without ready holdouts (status: {snapshot.status})."
-    )
-    await ctx.append_agent_status(run_id, msg, agent="tester")
-    return {"tester_done": True, "tester_ok": ok}
+    return await _record_tester_settlement(ctx, run_id, tester_tid, snapshot, files, submitted)
 
 
 async def _handle_tester_abort(
@@ -612,31 +686,159 @@ async def _handle_tester_abort(
     return {"tester_done": True, "tester_ok": False, "error": str(exc)}
 
 
-def _build_wave_state(
-    *,
-    status: str,
-    wave_index: int,
-    all_results: list[dict[str, Any]],
-    all_merged: list[str],
-    all_escalated: list[str],
-    all_failed: list[str],
-    tester_done: bool,
-    tester_ok: bool,
-    error: str = "",
-) -> SprintGraphState:
-    out: SprintGraphState = {
-        "status": status,
-        "wave_index": wave_index,
-        "task_results": all_results,
-        "merged_task_ids": all_merged,
-        "escalated_task_ids": all_escalated,
-        "failed_task_ids": all_failed,
-        "tester_done": tester_done,
-        "tester_ok": tester_ok,
-    }
-    if error:
-        out["error"] = error
-    return out
+@dataclass
+class _WaveLoopState:
+    run_id: str
+    limit: int
+    wave_index: int
+    retry_ids: set[str]
+    base_args: dict[str, Any]
+    tester_done: bool
+    tester_ok: bool
+    tester_task: asyncio.Task[SprintGraphState] | None = None
+    active_tasks: dict[asyncio.Task[SprintGraphState], str] = field(default_factory=dict)
+    in_flight_ids: set[str] = field(default_factory=set)
+    all_results: list[dict[str, Any]] = field(default_factory=list)
+    all_merged: list[str] = field(default_factory=list)
+    all_escalated: list[str] = field(default_factory=list)
+    all_failed: list[str] = field(default_factory=list)
+
+    def to_state(self, status: str, error: str = "") -> SprintGraphState:
+        out: SprintGraphState = {
+            "status": status,
+            "wave_index": self.wave_index,
+            "task_results": self.all_results,
+            "merged_task_ids": self.all_merged,
+            "escalated_task_ids": self.all_escalated,
+            "failed_task_ids": self.all_failed,
+            "tester_done": self.tester_done,
+            "tester_ok": self.tester_ok,
+        }
+        if error:
+            out["error"] = error
+        return out
+
+
+def _init_wave_loop_state(ctx: SprintContext, state: SprintGraphState) -> _WaveLoopState:
+    run_id = state["run_id"]
+    tester_done = bool(state.get("tester_done"))
+    tester_task: asyncio.Task[SprintGraphState] | None = None
+    if state.get("tester_thread_id") and not tester_done:
+        tester_task = asyncio.create_task(finish_tester_node(ctx, state))
+        ctx.tester_tasks[run_id] = tester_task
+    return _WaveLoopState(
+        run_id=run_id,
+        limit=max(1, int(state.get("max_parallel") or 3)),
+        wave_index=int(state.get("wave_index") or 0),
+        retry_ids={str(tid) for tid in (state.get("retry_task_ids") or []) if str(tid).strip()},
+        base_args={
+            "run_id": run_id,
+            "repo_path": state["repo_path"],
+            "provider": state.get("provider", ""),
+            "model": state.get("model", ""),
+            "thought_option_id": state.get("thought_option_id", "thought_level"),
+            "thought_level": state.get("thought_level"),
+            "timeout_seconds": state.get("timeout_seconds"),
+            "poll_interval": state.get("poll_interval", 0.5),
+        },
+        tester_done=tester_done,
+        tester_ok=bool(state.get("tester_ok")),
+        tester_task=tester_task,
+    )
+
+
+async def _drain_tester(ctx: SprintContext, loop: _WaveLoopState) -> None:
+    if loop.tester_task is None:
+        return
+    try:
+        t_res = await loop.tester_task
+        loop.tester_done = bool(t_res.get("tester_done", True))
+        loop.tester_ok = bool(t_res.get("tester_ok", False))
+    except Exception:  # noqa: BLE001
+        loop.tester_done, loop.tester_ok = True, False
+    finally:
+        ctx.tester_tasks.pop(loop.run_id, None)
+        loop.tester_task = None
+
+
+def _stalled_wave_state(loop: _WaveLoopState, tasks: list[Any]) -> SprintGraphState:
+    pending = [
+        t.id
+        for t in tasks
+        if t.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS, TaskStatus.VERIFIED)
+    ]
+    err = (
+        "No dispatchable tasks remained; run is stalled with "
+        f"statuses={[(t.id, t.status.value) for t in tasks]} pending_or_active={pending}"
+    )
+    return loop.to_state("failed", err)
+
+
+async def _wait_and_consume_wave(ctx: SprintContext, loop: _WaveLoopState) -> None:
+    wait_set: set[asyncio.Task[Any]] = set(loop.active_tasks)
+    if loop.tester_task is not None and not loop.tester_task.done():
+        wait_set.add(loop.tester_task)
+    done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+    for finished in done:
+        if finished is loop.tester_task:
+            loop.tester_done, loop.tester_ok = _consume_tester_future(finished)
+            ctx.tester_tasks.pop(loop.run_id, None)
+            loop.tester_task = None
+        else:
+            _consume_task_future(
+                finished,
+                loop.active_tasks,
+                loop.in_flight_ids,
+                loop.all_results,
+                loop.all_merged,
+                loop.all_escalated,
+                loop.all_failed,
+            )
+
+
+async def _step_wave_iteration(
+    ctx: SprintContext,
+    loop: _WaveLoopState,
+) -> SprintGraphState | None:
+    if await ctx.is_aborted(loop.run_id):
+        await _cancel_active_tasks(loop.active_tasks, loop.tester_task)
+        return loop.to_state("aborted")
+
+    tasks = await ctx.store.list_tasks(loop.run_id)
+    if not loop.active_tasks:
+        term = _check_idle_wave_termination(tasks, loop.all_failed)
+        if term is not None:
+            await _drain_tester(ctx, loop)
+            return loop.to_state(term[0], term[1])
+
+    if not loop.all_failed and not loop.all_escalated:
+        loop.wave_index = await _dispatch_ready_wave(
+            ctx=ctx,
+            run_id=loop.run_id,
+            tasks=tasks,
+            in_flight_ids=loop.in_flight_ids,
+            retry_ids=loop.retry_ids,
+            active_tasks=loop.active_tasks,
+            limit=loop.limit,
+            wave_index=loop.wave_index,
+            base_args=loop.base_args,
+        )
+
+    if not loop.active_tasks:
+        await _drain_tester(ctx, loop)
+        return _stalled_wave_state(loop, tasks)
+
+    await _wait_and_consume_wave(ctx, loop)
+    return None
+
+
+def _cleanup_wave_tasks(ctx: SprintContext, loop: _WaveLoopState) -> None:
+    for t in list(loop.active_tasks):
+        if not t.done():
+            t.cancel()
+    if loop.tester_task is not None and not loop.tester_task.done():
+        loop.tester_task.cancel()
+    ctx.tester_tasks.pop(loop.run_id, None)
 
 
 def _check_idle_wave_termination(
@@ -657,13 +859,13 @@ def _check_idle_wave_termination(
 
 async def schedule_wave_node(ctx: SprintContext, state: SprintGraphState) -> SprintGraphState:
     """Continuous parallel DAG scheduler running tasks up to `max_parallel` alongside Tester."""
-    run_id = state["run_id"]
     if state.get("status") in ("failed", "aborted", "completed"):
         return {}
-    run = await ctx.store.get_run(run_id)
-    if run is None:
-        return {"status": "failed", "error": f"Run not found: {run_id}"}
-    if await ctx.is_aborted(run_id):
+    run, err = await ctx.load_run_or_fail(state)
+    if err is not None:
+        return err
+    assert run is not None
+    if await ctx.is_aborted(run.id):
         return {"status": "aborted"}
     if state.get("failed_task_ids"):
         return {
@@ -671,134 +873,14 @@ async def schedule_wave_node(ctx: SprintContext, state: SprintGraphState) -> Spr
             "error": f"Task(s) failed: {', '.join(state.get('failed_task_ids') or [])}",
         }
 
-    limit = max(1, int(state.get("max_parallel") or 3))
-    wave_index = int(state.get("wave_index") or 0)
-    retry_ids = {str(tid) for tid in (state.get("retry_task_ids") or []) if str(tid).strip()}
-    base_args: dict[str, Any] = {
-        "run_id": run_id,
-        "repo_path": state["repo_path"],
-        "provider": state.get("provider", ""),
-        "model": state.get("model", ""),
-        "thought_option_id": state.get("thought_option_id", "thought_level"),
-        "thought_level": state.get("thought_level"),
-        "timeout_seconds": state.get("timeout_seconds"),
-        "poll_interval": state.get("poll_interval", 0.5),
-    }
-
-    active_tasks: dict[asyncio.Task[SprintGraphState], str] = {}
-    in_flight_ids: set[str] = set()
-    tester_done = bool(state.get("tester_done"))
-    tester_ok = bool(state.get("tester_ok"))
-    tester_task: asyncio.Task[SprintGraphState] | None = None
-    if state.get("tester_thread_id") and not tester_done:
-        tester_task = asyncio.create_task(finish_tester_node(ctx, state))
-        ctx.tester_tasks[run_id] = tester_task
-
-    all_results: list[dict[str, Any]] = []
-    all_merged: list[str] = []
-    all_escalated: list[str] = []
-    all_failed: list[str] = []
-
-    async def _drain_tester() -> None:
-        nonlocal tester_task, tester_done, tester_ok
-        if tester_task is None:
-            return
-        try:
-            t_res = await tester_task
-            tester_done = bool(t_res.get("tester_done", True))
-            tester_ok = bool(t_res.get("tester_ok", False))
-        except Exception:  # noqa: BLE001
-            tester_done, tester_ok = True, False
-        finally:
-            ctx.tester_tasks.pop(run_id, None)
-            tester_task = None
-
+    loop = _init_wave_loop_state(ctx, state)
     try:
         while True:
-            if await ctx.is_aborted(run_id):
-                await _cancel_active_tasks(active_tasks, tester_task)
-                return _build_wave_state(
-                    status="aborted",
-                    wave_index=wave_index,
-                    all_results=all_results,
-                    all_merged=all_merged,
-                    all_escalated=all_escalated,
-                    all_failed=all_failed,
-                    tester_done=tester_done,
-                    tester_ok=tester_ok,
-                )
-
-            tasks = await ctx.store.list_tasks(run_id)
-            if not active_tasks:
-                term = _check_idle_wave_termination(tasks, all_failed)
-                if term is not None:
-                    await _drain_tester()
-                    return _build_wave_state(
-                        status=term[0],
-                        error=term[1],
-                        wave_index=wave_index,
-                        all_results=all_results,
-                        all_merged=all_merged,
-                        all_escalated=all_escalated,
-                        all_failed=all_failed,
-                        tester_done=tester_done,
-                        tester_ok=tester_ok,
-                    )
-
-            if not all_failed and not all_escalated:
-                wave_index = await _dispatch_ready_wave(
-                    ctx=ctx,
-                    run_id=run_id,
-                    tasks=tasks,
-                    in_flight_ids=in_flight_ids,
-                    retry_ids=retry_ids,
-                    active_tasks=active_tasks,
-                    limit=limit,
-                    wave_index=wave_index,
-                    base_args=base_args,
-                )
-
-            if not active_tasks:
-                await _drain_tester()
-                pending = [
-                    t.id for t in tasks if t.status in (TaskStatus.PENDING, TaskStatus.IN_PROGRESS, TaskStatus.VERIFIED)
-                ]
-                err = (
-                    "No dispatchable tasks remained; run is stalled with "
-                    f"statuses={[(t.id, t.status.value) for t in tasks]} pending_or_active={pending}"
-                )
-                return _build_wave_state(
-                    status="failed",
-                    error=err,
-                    wave_index=wave_index,
-                    all_results=all_results,
-                    all_merged=all_merged,
-                    all_escalated=all_escalated,
-                    all_failed=all_failed,
-                    tester_done=tester_done,
-                    tester_ok=tester_ok,
-                )
-
-            wait_set: set[asyncio.Task[Any]] = set(active_tasks)
-            if tester_task is not None and not tester_task.done():
-                wait_set.add(tester_task)
-            done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
-            for finished in done:
-                if finished is tester_task:
-                    tester_done, tester_ok = _consume_tester_future(finished)
-                    ctx.tester_tasks.pop(run_id, None)
-                    tester_task = None
-                else:
-                    _consume_task_future(
-                        finished, active_tasks, in_flight_ids, all_results, all_merged, all_escalated, all_failed
-                    )
+            result = await _step_wave_iteration(ctx, loop)
+            if result is not None:
+                return result
     finally:
-        for t in list(active_tasks):
-            if not t.done():
-                t.cancel()
-        if tester_task is not None and not tester_task.done():
-            tester_task.cancel()
-        ctx.tester_tasks.pop(run_id, None)
+        _cleanup_wave_tasks(ctx, loop)
 
 
 async def _cancel_active_tasks(

@@ -113,6 +113,34 @@ async def _invoke_with_cancel_cleanup(
         raise
 
 
+def _build_common_initial_state(
+    run_id: str,
+    defaults: dict[str, Any],
+    *,
+    thought_option_id: str,
+    timeout_seconds: float | None,
+    poll_interval: float,
+) -> dict[str, Any]:
+    return {
+        "run_id": run_id,
+        "repo_path": defaults["repo_path"],
+        "profile": defaults["profile"],
+        "intent": defaults["intent"],
+        "title": defaults["title"],
+        "provider": defaults["provider"],
+        "model": defaults["model"],
+        "thought_option_id": thought_option_id,
+        "thought_level": defaults["thought_level"],
+        "timeout_seconds": float(timeout_seconds) if timeout_seconds is not None else None,
+        "poll_interval": float(poll_interval),
+    }
+
+
+def _clamp_parallel(max_parallel: int | None, default_val: Any) -> int:
+    raw = max_parallel if max_parallel is not None else default_val or 3
+    return max(1, min(int(raw), 20))
+
+
 async def run_t3_sprint(
     engine: MachinaEngine,
     run_id: str,
@@ -137,51 +165,27 @@ async def run_t3_sprint(
     """Run the deterministic LangGraph orchestration for `run_id` using T3 threads."""
     rt = runtime or T3ThreadRuntime()
     defaults = await resolve_sprint_defaults(
-        engine,
-        run_id,
-        repo_path=repo_path,
-        profile=profile,
-        intent=intent,
-        title=title,
-        provider=provider,
-        model=model,
-        thought_level=thought_level,
+        engine, run_id, repo_path=repo_path, profile=profile, intent=intent,
+        title=title, provider=provider, model=model, thought_level=thought_level,
     )
     graph = build_sprint_graph(
-        engine.store,
-        engine.checkpointer,
-        runtime=rt,
-        docker_runner=engine.docker_runner,
-        event_callback=event_callback,
+        engine.store, engine.checkpointer, runtime=rt,
+        docker_runner=engine.docker_runner, event_callback=event_callback,
     )
-    resolved_parallel = max(
-        1,
-        min(int(max_parallel if max_parallel is not None else defaults.get("max_parallel") or 3), 20),
-    )
-    initial: dict[str, Any] = {
-        "run_id": run_id,
-        "repo_path": defaults["repo_path"],
-        "profile": defaults["profile"],
-        "intent": defaults["intent"],
-        "title": defaults["title"],
-        "provider": defaults["provider"],
-        "model": defaults["model"],
-        "thought_option_id": thought_option_id,
-        "thought_level": defaults["thought_level"],
+    initial = {
+        **_build_common_initial_state(
+            run_id, defaults, thought_option_id=thought_option_id,
+            timeout_seconds=timeout_seconds, poll_interval=poll_interval,
+        ),
         "fast_mode": bool(fast_mode),
         "auto_approve": bool(auto_approve or fast_mode),
         "human_escalation": bool(human_escalation),
-        "timeout_seconds": float(timeout_seconds) if timeout_seconds is not None else None,
-        "poll_interval": float(poll_interval),
-        "max_parallel": resolved_parallel,
+        "max_parallel": _clamp_parallel(max_parallel, defaults.get("max_parallel")),
     }
     iteration = max(1, int(defaults.get("iteration") or 1))
     state = await _invoke_with_cancel_cleanup(
-        graph,
-        initial,
-        thread_id=sprint_thread_id(run_id, iteration),
-        runtime=rt,
-        cancel_reason="Machina orchestrator cancelled",
+        graph, initial, thread_id=sprint_thread_id(run_id, iteration),
+        runtime=rt, cancel_reason="Machina orchestrator cancelled",
     )
     return await summarize_sprint_state(engine, run_id, state, graph=graph)
 
@@ -218,21 +222,41 @@ async def resume_t3_sprint(
     return await summarize_sprint_state(engine, run_id, state, graph=graph)
 
 
+def _non_empty_strs(values: Any) -> list[str]:
+    return [str(v) for v in (values or []) if str(v)]
+
+
 def _summarize_task_buckets(
     tasks: list[Any],
     data: dict[str, Any],
 ) -> tuple[list[str], list[str], list[str]]:
     if tasks:
-        return (
-            [t.id for t in tasks if t.status.value == "merged"],
-            [t.id for t in tasks if t.status.value == "escalated"],
-            [t.id for t in tasks if t.status.value == "failed"],
-        )
+        buckets: dict[str, list[str]] = {"merged": [], "escalated": [], "failed": []}
+        for t in tasks:
+            val = t.status.value
+            if val in buckets:
+                buckets[val].append(t.id)
+        return buckets["merged"], buckets["escalated"], buckets["failed"]
     return (
-        [str(t) for t in (data.get("merged_task_ids") or []) if str(t)],
-        [str(t) for t in (data.get("escalated_task_ids") or []) if str(t)],
-        [str(t) for t in (data.get("failed_task_ids") or []) if str(t)],
+        _non_empty_strs(data.get("merged_task_ids")),
+        _non_empty_strs(data.get("escalated_task_ids")),
+        _non_empty_strs(data.get("failed_task_ids")),
     )
+
+
+def _resolve_summary_status(data: dict[str, Any], run: Any, interrupts: list[Any]) -> str:
+    fallback = run.status.value if run is not None else "unknown"
+    status = str(data.get("status") or fallback)
+    if interrupts and status not in ("failed", "aborted", "completed"):
+        return "interrupted"
+    return status
+
+
+def _first_str(*values: Any) -> str:
+    for val in values:
+        if val:
+            return str(val)
+    return ""
 
 
 async def summarize_sprint_state(
@@ -247,28 +271,26 @@ async def summarize_sprint_state(
     data: dict[str, Any] = dict(state) if isinstance(state, dict) else {}
     run = await engine.store.get_run(run_id)
     tasks = await engine.store.list_tasks(run_id)
-    metrics = dict((run.baseline_metrics or {}) if run else {})
-    workers = metrics.get("orchestrator_workers") or {}
+    metrics = dict(run.baseline_metrics or {}) if run is not None else {}
+    workers = metrics.get("orchestrator_workers")
     interrupts = _interrupt_payloads(data)
-    status = str(data.get("status") or (run.status.value if run else "unknown"))
-    if interrupts and status not in ("failed", "aborted", "completed"):
-        status = "interrupted"
+    status = _resolve_summary_status(data, run, interrupts)
     merged_tasks, escalated_tasks, failed_tasks = _summarize_task_buckets(tasks, data)
-
+    run_pr = run.pr_url if run is not None else None
     return {
         "run_id": run_id,
         "status": status,
-        "run_status": run.status.value if run else "unknown",
+        "run_status": run.status.value if run is not None else "unknown",
         "interrupted": bool(interrupts),
         "interrupt_payloads": interrupts,
-        "plan_thread_id": str(data.get("plan_thread_id") or metrics.get("plan_thread_id") or ""),
-        "tester_thread_id": str(data.get("tester_thread_id") or metrics.get("tester_thread_id") or ""),
+        "plan_thread_id": _first_str(data.get("plan_thread_id"), metrics.get("plan_thread_id")),
+        "tester_thread_id": _first_str(data.get("tester_thread_id"), metrics.get("tester_thread_id")),
         "orchestrator_workers": workers if isinstance(workers, dict) else {},
         "task_results": list(data.get("task_results") or []),
         "merged_tasks": merged_tasks,
         "escalated_tasks": escalated_tasks,
         "failed_tasks": failed_tasks,
-        "pr_url": (run.pr_url if run else None) or data.get("pr_url"),
+        "pr_url": run_pr or data.get("pr_url"),
         "report_path": data.get("report_path"),
         "error": "" if status == "completed" else str(data.get("error") or ""),
         "wave_index": int(data.get("wave_index") or 0),
@@ -297,44 +319,24 @@ async def run_t3_fast(
     """Run a deterministic LangGraph Fast Mode burst via a T3 Code thread."""
     rt = runtime or T3ThreadRuntime()
     defaults = await resolve_sprint_defaults(
-        engine,
-        run_id,
-        repo_path=repo_path,
-        profile=profile,
-        intent=intent,
-        title=title,
-        provider=provider,
-        model=model,
-        thought_level=thought_level,
+        engine, run_id, repo_path=repo_path, profile=profile, intent=intent,
+        title=title, provider=provider, model=model, thought_level=thought_level,
     )
     graph = build_fast_graph(
-        engine.store,
-        engine.checkpointer,
-        runtime=rt,
-        event_callback=event_callback,
+        engine.store, engine.checkpointer, runtime=rt, event_callback=event_callback,
     )
-    initial: dict[str, Any] = {
-        "run_id": run_id,
-        "repo_path": defaults["repo_path"],
-        "profile": defaults["profile"],
-        "intent": defaults["intent"],
-        "title": defaults["title"],
+    initial = {
+        **_build_common_initial_state(
+            run_id, defaults, thought_option_id=thought_option_id,
+            timeout_seconds=timeout_seconds, poll_interval=poll_interval,
+        ),
         "prompt_text": prompt_text,
         "existing_thread_id": existing_thread_id,
-        "provider": defaults["provider"],
-        "model": defaults["model"],
-        "thought_option_id": thought_option_id,
-        "thought_level": defaults["thought_level"],
-        "timeout_seconds": float(timeout_seconds) if timeout_seconds is not None else None,
-        "poll_interval": float(poll_interval),
     }
     iteration = max(1, int(defaults.get("iteration") or 1))
     state = await _invoke_with_cancel_cleanup(
-        graph,
-        initial,
-        thread_id=fast_thread_id(run_id, iteration),
-        runtime=rt,
-        cancel_reason="Machina fast burst cancelled",
+        graph, initial, thread_id=fast_thread_id(run_id, iteration),
+        runtime=rt, cancel_reason="Machina fast burst cancelled",
     )
     return {
         "run_id": run_id,

@@ -14,7 +14,6 @@ from machina.graphs.sprint_context import (
     SprintContext,
     SprintGraphState,
     _extract_last_assistant_text,
-    _is_holdout_only_failure,
     _parse_code_review_verdict,
 )
 from machina.models import GateType, RunRecord, TaskStatus
@@ -48,6 +47,16 @@ class _TaskRunParams:
     thread_id: str = ""
     thread_ids: list[str] = field(default_factory=list)
 
+    def dispatch_kwargs(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "thought_option_id": self.thought_option_id,
+            "thought_level": self.thought_level,
+            "timeout_seconds": self.timeout,
+            "poll_interval": self.poll_interval,
+        }
+
 
 def _task_result(
     task_id: str,
@@ -80,35 +89,13 @@ def _task_result(
     return out
 
 
-async def _claim_and_prepare(
+async def _record_claimed_task(
     ctx: SprintContext,
-    state: dict[str, Any],
-    leased_exec_tid: str,
-) -> tuple[_TaskRunParams | None, SprintGraphState | None]:
-    run_id = str(state["run_id"])
-    task_id = str(state["task_id"])
-    repo_path = Path(str(state["repo_path"])).resolve()
-    run = await ctx.store.get_run(run_id)
-    if run is None:
-        return None, _task_result(task_id, "failed", error="run missing")
-    if await ctx.is_aborted(run_id):
-        return None, _task_result(task_id, "aborted", error="run aborted")
-
-    task = await ctx.store.get_task(run_id, task_id)
-    if task is None:
-        return None, _task_result(task_id, "failed", error="task missing")
-
-    model = str(state.get("model") or "")
-    try:
-        brief = await ctx.engine.claim_task(
-            run_id, task_id, claimed_by="orchestrator", model_name=model or None, platform="t3-code"
-        )
-    except Exception as exc:  # noqa: BLE001
-        await ctx.mark_task_failed(
-            run_id, task_id, reason=f"Claim failed: {exc}", event_type="orchestrator_claim_failed"
-        )
-        return None, _task_result(task_id, "failed", error=f"claim failed: {exc}")
-
+    run_id: str,
+    task_id: str,
+    brief: dict[str, Any],
+    max_retries: int,
+) -> str:
     worktree_path = str(brief.get("worktree_path") or "")
     await ctx.set_worker(
         run_id,
@@ -130,10 +117,42 @@ async def _claim_and_prepare(
             "thread_status": "claimed",
             "worktree_path": worktree_path,
             "branch_name": brief.get("branch_name"),
-            "max_retries": task.max_retries,
+            "max_retries": max_retries,
         },
         task_id=task_id,
     )
+    return worktree_path
+
+
+async def _claim_and_prepare(
+    ctx: SprintContext,
+    state: dict[str, Any],
+    leased_exec_tid: str,
+) -> tuple[_TaskRunParams | None, SprintGraphState | None]:
+    run_id = str(state["run_id"])
+    task_id = str(state["task_id"])
+    repo_path = Path(str(state["repo_path"])).resolve()
+    run = await ctx.store.get_run(run_id)
+    if run is None:
+        return None, _task_result(task_id, "failed", error="run missing")
+    if await ctx.is_aborted(run_id):
+        return None, _task_result(task_id, "aborted", error="run aborted")
+    task = await ctx.store.get_task(run_id, task_id)
+    if task is None:
+        return None, _task_result(task_id, "failed", error="task missing")
+
+    model = str(state.get("model") or "")
+    try:
+        brief = await ctx.engine.claim_task(
+            run_id, task_id, claimed_by="orchestrator", model_name=model or None, platform="t3-code"
+        )
+    except Exception as exc:  # noqa: BLE001
+        await ctx.mark_task_failed(
+            run_id, task_id, reason=f"Claim failed: {exc}", event_type="orchestrator_claim_failed"
+        )
+        return None, _task_result(task_id, "failed", error=f"claim failed: {exc}")
+
+    worktree_path = await _record_claimed_task(ctx, run_id, task_id, brief, task.max_retries)
     raw_timeout = state.get("timeout_seconds")
     params = _TaskRunParams(
         run_id=run_id,
@@ -152,6 +171,69 @@ async def _claim_and_prepare(
         thread_id=leased_exec_tid,
     )
     return params, None
+
+
+async def _handle_exec_dispatch_error(
+    ctx: SprintContext,
+    p: _TaskRunParams,
+    attempt: int,
+    exc: Exception,
+) -> SprintGraphState:
+    if isinstance(exc, T3ThreadCancelled):
+        await ctx.set_worker(p.run_id, p.task_id, status="cancelled", thread_ids=p.thread_ids)
+        await ctx.emit_event(
+            p.run_id, "orchestrator_worker_cancelled", {"thread_id": p.thread_id, "attempt": attempt}, task_id=p.task_id
+        )
+        return _task_result(p.task_id, "aborted", attempts=attempt, error=str(exc), thread_ids=p.thread_ids)
+    if isinstance(exc, T3ThreadTimeout):
+        await ctx.mark_task_failed(
+            p.run_id, p.task_id, reason=str(exc), event_type="orchestrator_worker_timeout",
+            extra={"thread_id": p.thread_id, "attempt": attempt},
+        )
+        await ctx.set_worker(p.run_id, p.task_id, status="timeout", thread_ids=p.thread_ids)
+        return _task_result(p.task_id, "failed", attempts=attempt, error=str(exc), thread_ids=p.thread_ids)
+    await ctx.mark_task_failed(
+        p.run_id, p.task_id, reason=f"Exec worker dispatch failed: {exc}",
+        event_type="orchestrator_worker_dispatch_failed",
+        extra={"attempt": attempt, "thread_ids": p.thread_ids},
+    )
+    await ctx.set_worker(p.run_id, p.task_id, status="failed", thread_ids=p.thread_ids)
+    return _task_result(p.task_id, "failed", attempts=attempt, error=f"dispatch failed: {exc}", thread_ids=p.thread_ids)
+
+
+async def _record_exec_snapshot(
+    ctx: SprintContext,
+    p: _TaskRunParams,
+    tid: str,
+    snapshot: Any,
+    attempt: int,
+) -> SprintGraphState | None:
+    await ctx.set_worker(p.run_id, p.task_id, status=snapshot.status, thread_ids=p.thread_ids, attempts=attempt)
+    await ctx.emit_event(
+        p.run_id,
+        "orchestrator_worker_finished",
+        {
+            "thread_id": tid,
+            "status": snapshot.status,
+            "waiting_for_input": snapshot.waiting_for_input,
+            "error": snapshot.error,
+            "attempt": attempt,
+        },
+        task_id=p.task_id,
+    )
+    if snapshot.is_success:
+        return None
+    reason = (
+        f"Exec worker thread {tid} ended with status={snapshot.status}"
+        + (" (waiting for input)" if snapshot.waiting_for_input else "")
+        + (f": {snapshot.error}" if snapshot.error else "")
+    )
+    await ctx.mark_task_failed(
+        p.run_id, p.task_id, reason=reason, event_type="orchestrator_worker_failed",
+        extra={"thread_id": tid, "status": snapshot.status, "attempt": attempt},
+    )
+    await ctx.set_worker(p.run_id, p.task_id, status="failed", thread_ids=p.thread_ids)
+    return _task_result(p.task_id, "failed", attempts=attempt, error=reason, thread_ids=p.thread_ids)
 
 
 async def _run_exec_attempt(
@@ -199,63 +281,14 @@ async def _run_exec_attempt(
             worker_role="exec",
             task_id=p.task_id,
             existing_thread_id=p.thread_id or None,
-            provider=p.provider,
-            model=p.model,
-            thought_option_id=p.thought_option_id,
-            thought_level=p.thought_level,
-            timeout_seconds=p.timeout,
-            poll_interval=p.poll_interval,
             abort_reason=f"Machina run aborted during {p.task_id}",
             on_thread_id=_on_tid,
+            **p.dispatch_kwargs(),
         )
-    except T3ThreadCancelled as exc:
-        await ctx.set_worker(p.run_id, p.task_id, status="cancelled", thread_ids=p.thread_ids)
-        await ctx.emit_event(
-            p.run_id, "orchestrator_worker_cancelled", {"thread_id": p.thread_id, "attempt": attempt}, task_id=p.task_id
-        )
-        return _task_result(p.task_id, "aborted", attempts=attempt, error=str(exc), thread_ids=p.thread_ids)
-    except T3ThreadTimeout as exc:
-        await ctx.mark_task_failed(
-            p.run_id, p.task_id, reason=str(exc), event_type="orchestrator_worker_timeout",
-            extra={"thread_id": p.thread_id, "attempt": attempt},
-        )
-        await ctx.set_worker(p.run_id, p.task_id, status="timeout", thread_ids=p.thread_ids)
-        return _task_result(p.task_id, "failed", attempts=attempt, error=str(exc), thread_ids=p.thread_ids)
     except Exception as exc:  # noqa: BLE001
-        await ctx.mark_task_failed(
-            p.run_id, p.task_id, reason=f"Exec worker dispatch failed: {exc}",
-            event_type="orchestrator_worker_dispatch_failed",
-            extra={"attempt": attempt, "thread_ids": p.thread_ids},
-        )
-        await ctx.set_worker(p.run_id, p.task_id, status="failed", thread_ids=p.thread_ids)
-        return _task_result(p.task_id, "failed", attempts=attempt, error=f"dispatch failed: {exc}", thread_ids=p.thread_ids)
+        return await _handle_exec_dispatch_error(ctx, p, attempt, exc)
 
-    await ctx.set_worker(p.run_id, p.task_id, status=snapshot.status, thread_ids=p.thread_ids, attempts=attempt)
-    await ctx.emit_event(
-        p.run_id,
-        "orchestrator_worker_finished",
-        {
-            "thread_id": tid,
-            "status": snapshot.status,
-            "waiting_for_input": snapshot.waiting_for_input,
-            "error": snapshot.error,
-            "attempt": attempt,
-        },
-        task_id=p.task_id,
-    )
-    if snapshot.is_success:
-        return None
-    reason = (
-        f"Exec worker thread {tid} ended with status={snapshot.status}"
-        + (" (waiting for input)" if snapshot.waiting_for_input else "")
-        + (f": {snapshot.error}" if snapshot.error else "")
-    )
-    await ctx.mark_task_failed(
-        p.run_id, p.task_id, reason=reason, event_type="orchestrator_worker_failed",
-        extra={"thread_id": tid, "status": snapshot.status, "attempt": attempt},
-    )
-    await ctx.set_worker(p.run_id, p.task_id, status="failed", thread_ids=p.thread_ids)
-    return _task_result(p.task_id, "failed", attempts=attempt, error=reason, thread_ids=p.thread_ids)
+    return await _record_exec_snapshot(ctx, p, tid, snapshot, attempt)
 
 
 async def _handle_holdouts_missing(
@@ -334,13 +367,8 @@ async def _route_planner_clarification(
         worker_key="planner",
         worker_role="planner",
         existing_thread_id=existing_plan_tid,
-        provider=p.provider,
-        model=p.model,
-        thought_option_id=p.thought_option_id,
-        thought_level=p.thought_level,
-        timeout_seconds=p.timeout,
-        poll_interval=p.poll_interval,
         abort_reason=f"Machina run aborted during plan clarification for {p.task_id}",
+        **p.dispatch_kwargs(),
     )
     return _extract_last_assistant_text(getattr(plan_snap, "raw", None)) or planner_hint
 
@@ -379,14 +407,9 @@ async def _route_tester_repair(
         worker_role="tester",
         task_id=p.task_id,
         existing_thread_id=existing_tester_tid or None,
-        provider=p.provider,
-        model=p.model,
-        thought_option_id=p.thought_option_id,
-        thought_level=p.thought_level,
-        timeout_seconds=p.timeout,
-        poll_interval=p.poll_interval,
         abort_reason=f"Machina run aborted during holdout repair for {p.task_id}",
         on_thread_id=_on_rep_tid,
+        **p.dispatch_kwargs(),
     )
     repaired_files = await ctx.read_holdout_files(p.repo_path, p.run_id)
     if not (rep_snap.is_success and repaired_files):
@@ -419,6 +442,48 @@ async def _reverify_after_intervention(
     return updated, bool(updated.get("passed"))
 
 
+async def _dispatch_beyonder_review(
+    ctx: SprintContext,
+    p: _TaskRunParams,
+    prompt: str,
+    attempt: int,
+) -> tuple[str, str, str]:
+    async with ctx.beyonder_lock:
+        existing_tid = await ctx.get_beyonder_tid(p.repo_path, p.run_id)
+
+        async def _on_rev_tid(tid: str) -> None:
+            await ctx.remember_beyonder_tid(p.run_id, tid)
+            await ctx.emit_event(
+                p.run_id,
+                "orchestrator_code_review_dispatched",
+                {"thread_id": tid, "attempt": attempt},
+                task_id=p.task_id,
+            )
+
+        review_tid, review_snap = await ctx.dispatch_and_wait(
+            run_id=p.run_id,
+            repo_path=p.repo_path,
+            title=f"[beyonder {p.task_id}] {(p.run.title or p.run_id)[:32]}",
+            prompt_text=prompt,
+            worker_key=f"code-review:{p.task_id}",
+            worker_role="code_review",
+            task_id=p.task_id,
+            existing_thread_id=existing_tid or None,
+            abort_reason=f"Machina run aborted during code review for {p.task_id}",
+            on_thread_id=_on_rev_tid,
+            **p.dispatch_kwargs(),
+        )
+        verdict, hint = _parse_code_review_verdict(review_snap)
+        await ctx.set_worker(
+            p.run_id,
+            f"code-review:{p.task_id}",
+            status=review_snap.status,
+            verdict=verdict,
+            hint=hint[:400],
+        )
+        return review_tid, verdict, hint
+
+
 async def _run_beyonder_code_review(
     ctx: SprintContext,
     p: _TaskRunParams,
@@ -444,40 +509,10 @@ async def _run_beyonder_code_review(
         sanitized_trace=trace,
     )
     try:
-        async with ctx.beyonder_lock:
-            existing_tid = await ctx.get_beyonder_tid(p.repo_path, p.run_id)
-
-            async def _on_rev_tid(tid: str) -> None:
-                await ctx.remember_beyonder_tid(p.run_id, tid)
-                await ctx.emit_event(
-                    p.run_id, "orchestrator_code_review_dispatched", {"thread_id": tid, "attempt": attempt}, task_id=p.task_id
-                )
-
-            review_tid, review_snap = await ctx.dispatch_and_wait(
-                run_id=p.run_id,
-                repo_path=p.repo_path,
-                title=f"[beyonder {p.task_id}] {(p.run.title or p.run_id)[:32]}",
-                prompt_text=prompt,
-                worker_key=f"code-review:{p.task_id}",
-                worker_role="code_review",
-                task_id=p.task_id,
-                existing_thread_id=existing_tid or None,
-                provider=p.provider,
-                model=p.model,
-                thought_option_id=p.thought_option_id,
-                thought_level=p.thought_level,
-                timeout_seconds=p.timeout,
-                poll_interval=p.poll_interval,
-                abort_reason=f"Machina run aborted during code review for {p.task_id}",
-                on_thread_id=_on_rev_tid,
-            )
-            verdict, hint = _parse_code_review_verdict(review_snap)
-            await ctx.set_worker(
-                p.run_id, f"code-review:{p.task_id}", status=review_snap.status, verdict=verdict, hint=hint[:400]
-            )
-
+        review_tid, verdict, hint = await _dispatch_beyonder_review(ctx, p, prompt, attempt)
         await ctx.emit_event(
-            p.run_id, "orchestrator_code_review_verdict",
+            p.run_id,
+            "orchestrator_code_review_verdict",
             {"thread_id": review_tid, "verdict": verdict, "hint": hint[:400]},
             task_id=p.task_id,
         )
@@ -535,6 +570,55 @@ async def _apply_review_verdict(
     return verify, code_review_hint, False, None
 
 
+async def _dispatch_conflict_resolver(
+    ctx: SprintContext,
+    p: _TaskRunParams,
+    wm: WorktreeManager,
+    wt_path: Path,
+    prepared: list[str],
+    previous_error: str,
+) -> str:
+    prompt = build_merge_conflict_prompt(
+        run_id=p.run_id,
+        task_id=p.task_id,
+        worktree_path=p.worktree_path,
+        integration_branch=p.run.integration_branch,
+        conflict_files=prepared,
+        allowed_files=list(p.brief.get("allowed_files") or []),
+        contract=str(p.brief.get("contract") or ""),
+        previous_error=previous_error,
+    )
+    try:
+        async with ctx.beyonder_lock:
+            existing_tid = await ctx.get_beyonder_tid(p.repo_path, p.run_id)
+            await ctx.dispatch_and_wait(
+                run_id=p.run_id,
+                repo_path=p.repo_path,
+                title=f"[beyonder {p.task_id}] merge conflict",
+                prompt_text=prompt,
+                worker_key=f"code-review:{p.task_id}",
+                worker_role="code_review",
+                task_id=p.task_id,
+                existing_thread_id=existing_tid or None,
+                abort_reason=f"Machina run aborted during merge conflict resolution for {p.task_id}",
+                on_thread_id=lambda tid: ctx.remember_beyonder_tid(p.run_id, tid),
+                **p.dispatch_kwargs(),
+            )
+    except Exception:
+        await asyncio.to_thread(wm.abort_merge, wt_path)
+        raise
+
+    remaining = await asyncio.to_thread(
+        wm.finalize_conflict_resolution,
+        wt_path,
+        f"machina({p.run_id}): resolve merge conflicts for {p.task_id}",
+    )
+    if remaining:
+        await asyncio.to_thread(wm.abort_merge, wt_path)
+        return "Unresolved conflict markers remained in: " + ", ".join(remaining)
+    return ""
+
+
 async def _recover_merge_conflict(
     ctx: SprintContext,
     p: _TaskRunParams,
@@ -564,48 +648,9 @@ async def _recover_merge_conflict(
     wt_path = Path(p.worktree_path)
     prepared = await asyncio.to_thread(wm.prepare_conflict_resolution, wt_path, p.run.integration_branch)
     if prepared:
-        prompt = build_merge_conflict_prompt(
-            run_id=p.run_id,
-            task_id=p.task_id,
-            worktree_path=p.worktree_path,
-            integration_branch=p.run.integration_branch,
-            conflict_files=prepared,
-            allowed_files=list(p.brief.get("allowed_files") or []),
-            contract=str(p.brief.get("contract") or ""),
-            previous_error=previous_error,
-        )
-        try:
-            async with ctx.beyonder_lock:
-                existing_tid = await ctx.get_beyonder_tid(p.repo_path, p.run_id)
-                await ctx.dispatch_and_wait(
-                    run_id=p.run_id,
-                    repo_path=p.repo_path,
-                    title=f"[beyonder {p.task_id}] merge conflict",
-                    prompt_text=prompt,
-                    worker_key=f"code-review:{p.task_id}",
-                    worker_role="code_review",
-                    task_id=p.task_id,
-                    existing_thread_id=existing_tid or None,
-                    provider=p.provider,
-                    model=p.model,
-                    thought_option_id=p.thought_option_id,
-                    thought_level=p.thought_level,
-                    timeout_seconds=p.timeout,
-                    poll_interval=p.poll_interval,
-                    abort_reason=f"Machina run aborted during merge conflict resolution for {p.task_id}",
-                    on_thread_id=lambda tid: ctx.remember_beyonder_tid(p.run_id, tid),
-                )
-        except Exception:
-            await asyncio.to_thread(wm.abort_merge, wt_path)
-            raise
-
-        remaining = await asyncio.to_thread(
-            wm.finalize_conflict_resolution, wt_path, f"machina({p.run_id}): resolve merge conflicts for {p.task_id}"
-        )
-        if remaining:
-            await asyncio.to_thread(wm.abort_merge, wt_path)
-            return "Unresolved conflict markers remained in: " + ", ".join(remaining)
-
+        marker_err = await _dispatch_conflict_resolver(ctx, p, wm, wt_path, prepared, previous_error)
+        if marker_err:
+            return marker_err
     return await _reverify_conflict_worktree(ctx, p, wm, wt_path)
 
 
@@ -683,14 +728,9 @@ async def _recover_integration_error(
             worker_role="code_review",
             task_id=p.task_id,
             existing_thread_id=existing_tid or None,
-            provider=p.provider,
-            model=p.model,
-            thought_option_id=p.thought_option_id,
-            thought_level=p.thought_level,
-            timeout_seconds=p.timeout,
-            poll_interval=p.poll_interval,
             abort_reason=f"Machina run aborted during Beyonder integration fix for {p.task_id}",
             on_thread_id=lambda tid: ctx.remember_beyonder_tid(p.run_id, tid),
+            **p.dispatch_kwargs(),
         )
     with contextlib.suppress(Exception):
         await asyncio.to_thread(
@@ -700,6 +740,49 @@ async def _recover_integration_error(
         )
     await ctx.append_beyonder_status(
         p.run_id, f"✓ Applied integration fix on {p.task_id} (pass {merge_attempt}) — retrying merge.", task_id=p.task_id
+    )
+
+
+async def _attempt_locked_merge(ctx: SprintContext, p: _TaskRunParams) -> dict[str, Any]:
+    async with ctx.merge_lock:
+        current_tasks = await ctx.store.list_tasks(p.run_id)
+        other_unmerged = [
+            t for t in current_tasks if t.id != p.task_id and t.status != TaskStatus.MERGED
+        ]
+        return await ctx.engine.merge_task(
+            p.run_id,
+            p.task_id,
+            run_integration_check=(len(current_tasks) > 1 and not other_unmerged),
+            defer_finalize=True,
+        )
+
+
+async def _handle_merge_failure(
+    ctx: SprintContext,
+    p: _TaskRunParams,
+    attempt: int,
+    exc: Exception,
+) -> SprintGraphState:
+    if await ctx.is_aborted(p.run_id):
+        await ctx.set_worker(p.run_id, p.task_id, status="cancelled", thread_ids=p.thread_ids)
+        return _task_result(
+            p.task_id,
+            "aborted",
+            attempts=attempt,
+            error=str(exc),
+            thread_ids=p.thread_ids,
+            extra_state={"status": "aborted"},
+        )
+    await ctx.mark_task_failed(
+        p.run_id,
+        p.task_id,
+        reason=f"Merge failed: {exc}",
+        event_type="orchestrator_merge_failed",
+        extra={"thread_ids": p.thread_ids, "error": str(exc)[:800]},
+    )
+    await ctx.set_worker(p.run_id, p.task_id, status="merge_failed", thread_ids=p.thread_ids)
+    return _task_result(
+        p.task_id, "failed", attempts=attempt, error=f"merge failed: {exc}", thread_ids=p.thread_ids
     )
 
 
@@ -717,17 +800,7 @@ async def _merge_task_with_recovery(
                 raise T3ThreadCancelled(p.thread_id, f"Machina run aborted before merge for {p.task_id}")
             merge_attempt += 1
             try:
-                async with ctx.merge_lock:
-                    current_tasks = await ctx.store.list_tasks(p.run_id)
-                    other_unmerged = [
-                        t for t in current_tasks if t.id != p.task_id and t.status != TaskStatus.MERGED
-                    ]
-                    merge = await ctx.engine.merge_task(
-                        p.run_id,
-                        p.task_id,
-                        run_integration_check=(len(current_tasks) > 1 and not other_unmerged),
-                        defer_finalize=True,
-                    )
+                merge = await _attempt_locked_merge(ctx, p)
                 break
             except MergeConflictError as conflict_exc:
                 if await ctx.is_aborted(p.run_id):
@@ -742,20 +815,7 @@ async def _merge_task_with_recovery(
                     raise
                 await _recover_integration_error(ctx, p, str(merge_exc), merge_attempt)
     except Exception as exc:  # noqa: BLE001
-        if await ctx.is_aborted(p.run_id):
-            await ctx.set_worker(p.run_id, p.task_id, status="cancelled", thread_ids=p.thread_ids)
-            return _task_result(
-                p.task_id, "aborted", attempts=attempt, error=str(exc),
-                thread_ids=p.thread_ids, extra_state={"status": "aborted"},
-            )
-        await ctx.mark_task_failed(
-            p.run_id, p.task_id, reason=f"Merge failed: {exc}", event_type="orchestrator_merge_failed",
-            extra={"thread_ids": p.thread_ids, "error": str(exc)[:800]},
-        )
-        await ctx.set_worker(p.run_id, p.task_id, status="merge_failed", thread_ids=p.thread_ids)
-        return _task_result(
-            p.task_id, "failed", attempts=attempt, error=f"merge failed: {exc}", thread_ids=p.thread_ids
-        )
+        return await _handle_merge_failure(ctx, p, attempt, exc)
 
     await ctx.set_worker(
         p.run_id, p.task_id, status="merged", merged_sha=merge.get("merged_sha"), thread_ids=p.thread_ids
@@ -779,6 +839,92 @@ async def _merge_task_with_recovery(
     )
 
 
+async def _abort_task_body(ctx: SprintContext, params: _TaskRunParams) -> SprintGraphState:
+    if params.thread_id:
+        await ctx.runtime.interrupt([params.thread_id], reason="Machina run aborted")
+    await ctx.set_worker(params.run_id, params.task_id, status="cancelled", thread_ids=params.thread_ids)
+    await ctx.emit_event(
+        params.run_id,
+        "orchestrator_task_cancelled",
+        {"thread_ids": params.thread_ids, "reason": "run aborted"},
+        task_id=params.task_id,
+    )
+    return _task_result(params.task_id, "aborted", thread_ids=params.thread_ids)
+
+
+async def _record_verification_failure(
+    ctx: SprintContext,
+    params: _TaskRunParams,
+    attempt: int,
+    verify: dict[str, Any],
+) -> str:
+    trace = str(verify.get("sanitized_trace") or "")
+    attempts_rec = int(verify.get("attempts") or attempt)
+    raw_max = verify.get("max_retries")
+    max_rec = int(raw_max if raw_max is not None else params.max_retries)
+    await ctx.set_worker(
+        params.run_id,
+        params.task_id,
+        status="verification_failed",
+        attempts=attempt,
+        dod_attempts=attempts_rec,
+        last_gate_id=verify.get("gate_id"),
+        thread_ids=params.thread_ids,
+    )
+    await ctx.emit_event(
+        params.run_id,
+        "orchestrator_verification_failed",
+        {
+            "thread_id": params.thread_id,
+            "worker_attempt": attempt,
+            "dod_attempt": attempts_rec,
+            "max_retries": max_rec,
+            "trace": trace[:1200],
+            "task_status": str(verify.get("status") or ""),
+        },
+        task_id=params.task_id,
+    )
+    return trace
+
+
+async def _maybe_escalate_task(
+    ctx: SprintContext,
+    params: _TaskRunParams,
+    attempt: int,
+    verify: dict[str, Any],
+) -> SprintGraphState | None:
+    trace = str(verify.get("sanitized_trace") or "")
+    verify_status = str(verify.get("status") or "")
+    attempts_rec = int(verify.get("attempts") or attempt)
+    raw_max = verify.get("max_retries")
+    max_rec = int(raw_max if raw_max is not None else params.max_retries)
+    exhausted = params.max_retries > 0 and (
+        (max_rec > 0 and attempts_rec >= max_rec) or attempt >= params.max_retries
+    )
+    if verify_status != TaskStatus.ESCALATED.value and not exhausted:
+        return None
+    await ctx.set_worker(params.run_id, params.task_id, status="escalated", thread_ids=params.thread_ids)
+    await ctx.emit_event(
+        params.run_id,
+        "orchestrator_task_escalated",
+        {
+            "thread_id": params.thread_id,
+            "attempts": attempts_rec,
+            "max_retries": max_rec,
+            "trace": trace[:1200],
+        },
+        task_id=params.task_id,
+    )
+    return _task_result(
+        params.task_id,
+        "escalated",
+        attempts=attempt,
+        error=trace[:500],
+        thread_ids=params.thread_ids,
+        extra_result={"dod_attempts": attempts_rec},
+    )
+
+
 async def _run_task_body(ctx: SprintContext, state: dict[str, Any], leased_exec_tid: str) -> SprintGraphState:
     params, early = await _claim_and_prepare(ctx, state, leased_exec_tid)
     if early is not None:
@@ -787,19 +933,10 @@ async def _run_task_body(ctx: SprintContext, state: dict[str, Any], leased_exec_
 
     trace = ""
     code_review_hint = ""
-    consecutive_holdout_failures = 0
     attempt = 0
-
     while True:
         if await ctx.is_aborted(params.run_id):
-            if params.thread_id:
-                await ctx.runtime.interrupt([params.thread_id], reason="Machina run aborted")
-            await ctx.set_worker(params.run_id, params.task_id, status="cancelled", thread_ids=params.thread_ids)
-            await ctx.emit_event(
-                params.run_id, "orchestrator_task_cancelled",
-                {"thread_ids": params.thread_ids, "reason": "run aborted"}, task_id=params.task_id,
-            )
-            return _task_result(params.task_id, "aborted", thread_ids=params.thread_ids)
+            return await _abort_task_body(ctx, params)
 
         attempt += 1
         exec_fail = await _run_exec_attempt(
@@ -816,26 +953,7 @@ async def _run_task_body(ctx: SprintContext, state: dict[str, Any], leased_exec_
         if verify.get("passed"):
             break
 
-        trace = str(verify.get("sanitized_trace") or "")
-        attempts_rec = int(verify.get("attempts") or attempt)
-        raw_max = verify.get("max_retries")
-        max_rec = int(raw_max if raw_max is not None else params.max_retries)
-        await ctx.set_worker(
-            params.run_id, params.task_id, status="verification_failed", attempts=attempt,
-            dod_attempts=attempts_rec, last_gate_id=verify.get("gate_id"), thread_ids=params.thread_ids,
-        )
-        await ctx.emit_event(
-            params.run_id, "orchestrator_verification_failed",
-            {
-                "thread_id": params.thread_id, "worker_attempt": attempt, "dod_attempt": attempts_rec,
-                "max_retries": max_rec, "trace": trace[:1200], "task_status": str(verify.get("status") or ""),
-            },
-            task_id=params.task_id,
-        )
-        consecutive_holdout_failures = (
-            consecutive_holdout_failures + 1 if _is_holdout_only_failure(trace) else 0
-        )
-
+        await _record_verification_failure(ctx, params, attempt, verify)
         verify, code_review_hint, passed, abort_state = await _run_beyonder_code_review(
             ctx, params, attempt=attempt, verify=verify
         )
@@ -845,28 +963,16 @@ async def _run_task_body(ctx: SprintContext, state: dict[str, Any], leased_exec_
             break
 
         trace = str(verify.get("sanitized_trace") or "")
-        verify_status = str(verify.get("status") or "")
-        attempts_rec = int(verify.get("attempts") or attempt)
-        raw_max = verify.get("max_retries")
-        max_rec = int(raw_max if raw_max is not None else params.max_retries)
-        if verify_status == TaskStatus.ESCALATED.value or (
-            params.max_retries > 0 and ((max_rec > 0 and attempts_rec >= max_rec) or attempt >= params.max_retries)
-        ):
-            await ctx.set_worker(params.run_id, params.task_id, status="escalated", thread_ids=params.thread_ids)
-            await ctx.emit_event(
-                params.run_id, "orchestrator_task_escalated",
-                {"thread_id": params.thread_id, "attempts": attempts_rec, "max_retries": max_rec, "trace": trace[:1200]},
-                task_id=params.task_id,
-            )
-            return _task_result(
-                params.task_id, "escalated", attempts=attempt, error=trace[:500],
-                thread_ids=params.thread_ids, extra_result={"dod_attempts": attempts_rec},
-            )
+        escalated = await _maybe_escalate_task(ctx, params, attempt, verify)
+        if escalated is not None:
+            return escalated
 
     await ctx.set_worker(params.run_id, params.task_id, status="verified", thread_ids=params.thread_ids)
     await ctx.emit_event(
-        params.run_id, "orchestrator_task_verified",
-        {"thread_ids": params.thread_ids, "attempts": attempt}, task_id=params.task_id,
+        params.run_id,
+        "orchestrator_task_verified",
+        {"thread_ids": params.thread_ids, "attempts": attempt},
+        task_id=params.task_id,
     )
     return await _merge_task_with_recovery(ctx, params, attempt)
 

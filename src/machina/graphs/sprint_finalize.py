@@ -49,6 +49,29 @@ class _SlopContext:
     exec_tid: str = ""
     review_tid: str = ""
 
+    def dispatch_kwargs(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "thought_option_id": self.thought_option_id,
+            "thought_level": self.thought_level,
+            "timeout_seconds": self.timeout,
+            "poll_interval": self.poll_interval,
+        }
+
+
+def _run_git_capture(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
 
 async def _set_demo_recording(ctx: SprintContext, run_id: str, recording: bool) -> None:
     def _apply(m: dict[str, Any]) -> None:
@@ -156,24 +179,14 @@ async def _record_demos_stage(
 
 def _snapshot_worktree_head(wm: WorktreeManager, slop_wt: Path, run_id: str) -> str:
     wm.commit_all(slop_wt, f"machina({run_id}): pre-slop-cleanup snapshot")
-    head = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(slop_wt),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    return (head.stdout or "").strip()
+    return (_run_git_capture(slop_wt, ["rev-parse", "HEAD"]).stdout or "").strip()
 
 
 def _revert_worktree_head(slop_wt: Path, sha: str) -> None:
     if not sha:
         return
-    subprocess.run(["git", "reset", "--hard", sha], cwd=str(slop_wt), stdin=subprocess.DEVNULL, capture_output=True, check=False)
-    subprocess.run(["git", "clean", "-fd"], cwd=str(slop_wt), stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    _run_git_capture(slop_wt, ["reset", "--hard", sha])
+    _run_git_capture(slop_wt, ["clean", "-fd"])
 
 
 async def _collect_combined_allowed(slop_wt: Path, run: RunRecord, tasks: list[Any]) -> list[str]:
@@ -183,15 +196,7 @@ async def _collect_combined_allowed(slop_wt: Path, run: RunRecord, tasks: list[A
             if f not in combined:
                 combined.append(f)
     diff_names = await asyncio.to_thread(
-        subprocess.run,
-        ["git", "diff", "--name-only", f"{run.base_commit}..HEAD"],
-        cwd=str(slop_wt),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+        _run_git_capture, slop_wt, ["diff", "--name-only", f"{run.base_commit}..HEAD"]
     )
     for ln in (diff_names.stdout or "").splitlines():
         rel = ln.strip()
@@ -253,16 +258,33 @@ async def _dispatch_initial_slop_review(
         worker_role="code_review",
         task_id=sc.primary_tid,
         existing_thread_id=sc.review_tid or None,
-        provider=sc.provider,
-        model=sc.model,
-        thought_option_id=sc.thought_option_id,
-        thought_level=sc.thought_level,
-        timeout_seconds=sc.timeout,
-        poll_interval=sc.poll_interval,
         abort_reason=f"Machina run aborted during slop review for {sc.run.id}",
         on_thread_id=_on_rev,
+        **sc.dispatch_kwargs(),
     )
     return _extract_last_assistant_text(getattr(rev_snap, "raw", None)) if rev_snap.is_success else ""
+
+
+def _interpret_rereview_verdict(
+    rerev_feedback: str,
+    slop_attempt: int,
+    initial_score: int,
+    after_slop: SlopReport,
+    reviewer_feedback: str,
+) -> tuple[bool, str]:
+    low = rerev_feedback.lower().strip(" .!`*")
+    is_lgtm = not low or low == "lgtm" or low.startswith("lgtm") or "no further changes" in low
+    if is_lgtm and not after_slop.triggered:
+        return True, ""
+    if is_lgtm and after_slop.triggered:
+        next_fb = (
+            f"{reviewer_feedback}\n\n"
+            f"Attempt {slop_attempt} improved slop score ({initial_score} -> {after_slop.score}), "
+            "but remaining static slop findings must still be resolved:\n"
+            f"{after_slop.format_summary()}"
+        )
+        return False, next_fb
+    return False, rerev_feedback
 
 
 async def _rereview_after_slop_pass(
@@ -301,31 +323,16 @@ async def _rereview_after_slop_pass(
             worker_role="code_review",
             task_id=sc.primary_tid,
             existing_thread_id=sc.review_tid or None,
-            provider=sc.provider,
-            model=sc.model,
-            thought_option_id=sc.thought_option_id,
-            thought_level=sc.thought_level,
-            timeout_seconds=sc.timeout,
-            poll_interval=sc.poll_interval,
             abort_reason=f"Machina run aborted during Beyonder re-review for {sc.run.id}",
+            **sc.dispatch_kwargs(),
         )
         sc.review_tid = tid
         if snap.is_success:
             rerev_feedback = _extract_last_assistant_text(getattr(snap, "raw", None)).strip()
 
-    low = rerev_feedback.lower().strip(" .!`*")
-    is_lgtm = not low or low == "lgtm" or low.startswith("lgtm") or "no further changes" in low
-    if is_lgtm and not after_slop.triggered:
-        return True, ""
-    if is_lgtm and after_slop.triggered:
-        next_fb = (
-            f"{reviewer_feedback}\n\n"
-            f"Attempt {slop_attempt} improved slop score ({initial_score} -> {after_slop.score}), "
-            "but remaining static slop findings must still be resolved:\n"
-            f"{after_slop.format_summary()}"
-        )
-        return False, next_fb
-    return False, rerev_feedback
+    return _interpret_rereview_verdict(
+        rerev_feedback, slop_attempt, initial_score, after_slop, reviewer_feedback
+    )
 
 
 async def _evaluate_slop_pass_result(
@@ -363,6 +370,49 @@ async def _evaluate_slop_pass_result(
     return after_slop, bool(gate.passed), str(gate.sanitized_trace or "")[:600]
 
 
+async def _dispatch_slop_cleanup_attempt(
+    ctx: SprintContext,
+    sc: _SlopContext,
+    attempt: int,
+    max_passes: int,
+    active_feedback: str,
+) -> Any:
+    status_msg = f"Refining code quality (pass {attempt}/{max_passes})…"
+    await ctx.append_agent_status(sc.run.id, status_msg, agent="executor", task_id="")
+    if sc.primary_task is not None:
+        await ctx.update_task_status(sc.run.id, sc.primary_tid, status_msg)
+    cleanup_prompt = build_slop_cleanup_prompt(
+        run_id=sc.run.id,
+        task_id=sc.primary_tid,
+        worktree_path=str(sc.slop_wt),
+        allowed_files=sc.combined_allowed,
+        reviewer_feedback=active_feedback,
+    )
+    clean_tid, clean_snap = await ctx.dispatch_and_wait(
+        run_id=sc.run.id,
+        repo_path=sc.slop_wt,
+        title=f"[exec {sc.primary_tid}] {(sc.run.title or sc.run.id)[:38]}",
+        prompt_text=cleanup_prompt,
+        worker_key=f"exec-slop:{sc.primary_tid}",
+        worker_role="exec",
+        task_id=sc.primary_tid,
+        existing_thread_id=sc.exec_tid or None,
+        abort_reason=f"Machina run aborted during slop cleanup for {sc.run.id}",
+        **sc.dispatch_kwargs(),
+    )
+    sc.exec_tid = clean_tid
+    return clean_snap
+
+
+def _build_slop_retry_feedback(reviewer_feedback: str, last_reason: str, reverify_trace: str) -> str:
+    trace_note = f"\nFailure trace:\n{reverify_trace}" if reverify_trace else ""
+    return (
+        f"{reviewer_feedback}\n\n"
+        f"RETRY MANDATORY CLEANUP (attempt 2/2): Previous cleanup was reverted because "
+        f"{last_reason}. Finish EVERY item completely and ensure all tests pass.{trace_note}"
+    )
+
+
 async def _run_slop_cleanup_passes(
     ctx: SprintContext,
     sc: _SlopContext,
@@ -380,37 +430,7 @@ async def _run_slop_cleanup_passes(
     for attempt in range(1, max_passes + 1):
         if await ctx.is_aborted(sc.run.id):
             break
-        status_msg = f"Refining code quality (pass {attempt}/{max_passes})…"
-        await ctx.append_agent_status(sc.run.id, status_msg, agent="executor", task_id="")
-        if sc.primary_task is not None:
-            await ctx.update_task_status(sc.run.id, sc.primary_tid, status_msg)
-
-        cleanup_prompt = build_slop_cleanup_prompt(
-            run_id=sc.run.id,
-            task_id=sc.primary_tid,
-            worktree_path=str(sc.slop_wt),
-            allowed_files=sc.combined_allowed,
-            reviewer_feedback=active_feedback,
-        )
-        clean_tid, clean_snap = await ctx.dispatch_and_wait(
-            run_id=sc.run.id,
-            repo_path=sc.slop_wt,
-            title=f"[exec {sc.primary_tid}] {(sc.run.title or sc.run.id)[:38]}",
-            prompt_text=cleanup_prompt,
-            worker_key=f"exec-slop:{sc.primary_tid}",
-            worker_role="exec",
-            task_id=sc.primary_tid,
-            existing_thread_id=sc.exec_tid or None,
-            provider=sc.provider,
-            model=sc.model,
-            thought_option_id=sc.thought_option_id,
-            thought_level=sc.thought_level,
-            timeout_seconds=sc.timeout,
-            poll_interval=sc.poll_interval,
-            abort_reason=f"Machina run aborted during slop cleanup for {sc.run.id}",
-        )
-        sc.exec_tid = clean_tid
-
+        clean_snap = await _dispatch_slop_cleanup_attempt(ctx, sc, attempt, max_passes, active_feedback)
         after_slop, reverify_passed, reverify_trace = (
             await _evaluate_slop_pass_result(ctx, sc, attempt, max_passes)
             if clean_snap.is_success
@@ -432,21 +452,48 @@ async def _run_slop_cleanup_passes(
                     break
             elif not after_slop.triggered:
                 break
-        else:
-            await asyncio.to_thread(_revert_worktree_head, sc.slop_wt, current_best_sha)
-            last_reason = (
-                "re-verification failed"
-                if not reverify_passed
-                else f"slop score did not decrease ({current_best.score} -> {after_slop.score})"
-            )
-            if attempt < 2:
-                trace_note = f"\nFailure trace:\n{reverify_trace}" if reverify_trace else ""
-                active_feedback = (
-                    f"{reviewer_feedback}\n\n"
-                    f"RETRY MANDATORY CLEANUP (attempt 2/2): Previous cleanup was reverted because "
-                    f"{last_reason}. Finish EVERY item completely and ensure all tests pass.{trace_note}"
-                )
+            continue
+
+        await asyncio.to_thread(_revert_worktree_head, sc.slop_wt, current_best_sha)
+        last_reason = (
+            "re-verification failed"
+            if not reverify_passed
+            else f"slop score did not decrease ({current_best.score} -> {after_slop.score})"
+        )
+        if attempt < 2:
+            active_feedback = _build_slop_retry_feedback(reviewer_feedback, last_reason, reverify_trace)
     return any_accepted, current_best, last_reason, current_best_sha
+
+
+def _build_slop_context(
+    state: SprintGraphState,
+    wm: WorktreeManager,
+    repo_path: Path,
+    slop_wt: Path,
+    run: RunRecord,
+    cfg: MachinaConfig,
+    primary_task: Any,
+    primary_tid: str,
+    combined_allowed: list[str],
+) -> _SlopContext:
+    raw_timeout = state.get("timeout_seconds")
+    return _SlopContext(
+        run=run,
+        repo_path=repo_path,
+        slop_wt=slop_wt,
+        cfg=cfg,
+        wm=wm,
+        primary_task=primary_task,
+        primary_tid=primary_tid,
+        combined_allowed=combined_allowed,
+        provider=str(state.get("provider") or ""),
+        model=str(state.get("model") or ""),
+        thought_option_id=str(state.get("thought_option_id") or "thought_level"),
+        thought_level=state.get("thought_level"),
+        timeout=float(raw_timeout) if raw_timeout is not None else None,
+        poll_interval=float(state.get("poll_interval") or 0.5),
+        fast_mode=bool(state.get("fast_mode")),
+    )
 
 
 async def _run_final_slop_stage(
@@ -489,23 +536,8 @@ async def _run_final_slop_stage(
         if not before_slop.triggered or await ctx.is_aborted(run.id):
             return None
 
-        raw_timeout = state.get("timeout_seconds")
-        sc = _SlopContext(
-            run=run,
-            repo_path=repo_path,
-            slop_wt=slop_wt,
-            cfg=cfg,
-            wm=wm,
-            primary_task=primary_task,
-            primary_tid=primary_tid,
-            combined_allowed=combined_allowed,
-            provider=str(state.get("provider") or ""),
-            model=str(state.get("model") or ""),
-            thought_option_id=str(state.get("thought_option_id") or "thought_level"),
-            thought_level=state.get("thought_level"),
-            timeout=float(raw_timeout) if raw_timeout is not None else None,
-            poll_interval=float(state.get("poll_interval") or 0.5),
-            fast_mode=bool(state.get("fast_mode")),
+        sc = _build_slop_context(
+            state, wm, repo_path, slop_wt, run, cfg, primary_task, primary_tid, combined_allowed
         )
         await _resolve_slop_threads(ctx, sc)
         return await _execute_slop_workflow(ctx, sc, before_slop)
@@ -636,10 +668,11 @@ async def _open_pr_and_complete(
 
 async def finalize_run_node(ctx: SprintContext, state: SprintGraphState) -> SprintGraphState:
     """Sync integration branch, record PR demos, run Beyonder slop review, and open the PR."""
-    run_id = state["run_id"]
-    run = await ctx.store.get_run(run_id)
-    if run is None:
-        return {"status": "failed", "error": f"Run not found: {run_id}"}
+    run, err = await ctx.load_run_or_fail(state)
+    if err is not None:
+        return err
+    assert run is not None
+    run_id = run.id
     if await ctx.is_aborted(run_id):
         return {"status": RunStatus.ABORTED.value, "error": "Run aborted by user"}
 

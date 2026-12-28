@@ -589,6 +589,33 @@ class SidebarMixin:
         entry = orch_workers.get(key)
         return isinstance(entry, dict) and str(entry.get("status") or "") == "running"
 
+    def _compute_exec_worker_activity(
+        self, active_exec: RunRecord | None
+    ) -> tuple[bool, float | None, bool, bool]:
+        if active_exec is None:
+            return False, None, False, False
+        metrics = active_exec.baseline_metrics or {}
+        raw_workers = metrics.get("orchestrator_workers")
+        orch_workers = raw_workers if isinstance(raw_workers, dict) else {}
+        tester_running = self._orch_worker_running(orch_workers, "tester")
+        review_running = any(
+            isinstance(w, dict)
+            and str(w.get("role") or "") in BEYONDER_WORKER_ROLES
+            and str(w.get("status") or "") == "running"
+            for w in orch_workers.values()
+        )
+        beyonder_splitting = (
+            self._orch_worker_running(orch_workers, "beyonder")
+            and str(metrics.get("orchestrator_state") or "") == "beyonder_split"
+        )
+        exec_running = not beyonder_splitting
+        exec_elapsed = (
+            self._elapsed_since(active_exec.updated_at or active_exec.created_at)
+            if exec_running
+            else None
+        )
+        return exec_running, exec_elapsed, tester_running, review_running
+
     def _compute_worker_activity(
         self, ongoing: list[RunRecord]
     ) -> dict[str, tuple[bool, float | None]]:
@@ -607,28 +634,8 @@ class SidebarMixin:
             (r for r in ongoing if r.status in (RunStatus.RUNNING, RunStatus.INTEGRATING)),
             None,
         )
-        metrics = (active_exec.baseline_metrics or {}) if active_exec else {}
-        raw_workers = metrics.get("orchestrator_workers")
-        orch_workers = raw_workers if isinstance(raw_workers, dict) else {}
-        tester_running = active_exec is not None and self._orch_worker_running(
-            orch_workers, "tester"
-        )
-        review_running = active_exec is not None and any(
-            isinstance(w, dict)
-            and str(w.get("role") or "") in BEYONDER_WORKER_ROLES
-            and str(w.get("status") or "") == "running"
-            for w in orch_workers.values()
-        )
-        beyonder_splitting = (
-            active_exec is not None
-            and self._orch_worker_running(orch_workers, "beyonder")
-            and str(metrics.get("orchestrator_state") or "") == "beyonder_split"
-        )
-        exec_running = active_exec is not None and not beyonder_splitting
-        exec_elapsed = (
-            self._elapsed_since(active_exec.updated_at or active_exec.created_at)
-            if active_exec is not None and exec_running
-            else None
+        exec_running, exec_elapsed, tester_running, review_running = (
+            self._compute_exec_worker_activity(active_exec)
         )
         return {
             "plan": (bool(self._planning_in_progress or active_plan is not None), plan_elapsed),

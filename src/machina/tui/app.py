@@ -967,8 +967,9 @@ class MachinaTUI(
             return ()
         return tuple(sorted((str(k), val_fn(v)) for k, v in mapping.items()))
 
-    def _baseline_metrics_render_key(self, metrics: dict[str, Any]) -> tuple[Any, ...]:
-        turns = tuple(
+    @staticmethod
+    def _turns_render_key(metrics: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
+        return tuple(
             (
                 str(t.get("role") or ""),
                 str(t.get("agent") or ""),
@@ -978,7 +979,10 @@ class MachinaTUI(
             for t in (metrics.get("turns") or [])
             if isinstance(t, dict)
         )[-12:]
-        planned_tasks = tuple(
+
+    @staticmethod
+    def _planned_tasks_render_key(metrics: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(
             (
                 str(d.get("id") or ""),
                 str(d.get("title") or ""),
@@ -989,6 +993,8 @@ class MachinaTUI(
             for d in (metrics.get("planned_tasks") or [])
             if isinstance(d, dict)
         )
+
+    def _baseline_metrics_render_key(self, metrics: dict[str, Any]) -> tuple[Any, ...]:
         return (
             metrics.get("t3_thread_id"),
             metrics.get("model"),
@@ -1007,10 +1013,10 @@ class MachinaTUI(
             metrics.get("exec_thread_id"),
             metrics.get("summary"),
             tuple(metrics.get("files_changed") or ()),
-            turns,
+            self._turns_render_key(metrics),
             tuple(metrics.get("definition_of_ready") or ()),
             tuple(metrics.get("definition_of_done") or ()),
-            planned_tasks,
+            self._planned_tasks_render_key(metrics),
             bool(metrics.get("pr_merged")),
         )
 

@@ -313,44 +313,98 @@ class CommandsMixin:
         for bid in _ACTION_BAR_BUTTON_IDS:
             self.query_one(bid, Static).display = False
 
+    def _action_bar_flags(self, active: RunRecord) -> tuple[bool, bool, bool, bool]:
+        pr_merged = bool((active.baseline_metrics or {}).get("pr_merged"))
+        handoff_new = self._pending_handoff is not None and self._pending_handoff_run_id is None
+        has_pr = bool(not self._new_run_page and not handoff_new and active.pr_url)
+        is_ongoing = bool(not self._new_run_page and active.is_ongoing)
+        is_plan = (
+            active.status == RunStatus.AWAITING_APPROVAL
+            and active.id not in self._plan_decision_in_flight
+        )
+        is_pr_tab = self.active_tab == "pr" and has_pr and not is_plan
+        return is_ongoing, pr_merged, is_plan, is_pr_tab
+
     def _compute_action_bar_context(
         self, active: RunRecord | None
     ) -> tuple[tuple[str, str | None], bool, bool]:
-        pr_merged = bool((active.baseline_metrics or {}).get("pr_merged")) if active else False
-        has_pr = bool(
-            active is not None
-            and not self._new_run_page
-            and not (self._pending_handoff is not None and self._pending_handoff_run_id is None)
-            and active.pr_url
+        if active is None:
+            return ("", None), False, False
+        is_ongoing, pr_merged, is_plan, is_pr_tab = self._action_bar_flags(active)
+        if self.active_tab != "overview" and not (is_plan or is_pr_tab or is_ongoing):
+            return ("", None), is_ongoing, pr_merged
+        ctx = self._select_action_bar_pair(
+            active, is_ongoing=is_ongoing, pr_merged=pr_merged, is_plan=is_plan, is_pr_tab=is_pr_tab
         )
-        is_active_ongoing = bool(active is not None and not self._new_run_page and active.is_ongoing)
-        is_plan_state = (
-            active is not None
-            and active.status == RunStatus.AWAITING_APPROVAL
-            and active.id not in self._plan_decision_in_flight
-        )
-        is_pr_tab = active is not None and self.active_tab == "pr" and has_pr and not is_plan_state
-        if active is None or (
-            self.active_tab != "overview"
-            and not is_plan_state
-            and not is_pr_tab
-            and not is_active_ongoing
-        ):
-            return ("", None), is_active_ongoing, pr_merged
+        return ctx, is_ongoing, pr_merged
 
-        escalated = next((t for t in self.active_tasks if t.status == TaskStatus.ESCALATED), None)
-        if is_plan_state:
-            return ("approval", active.id), is_active_ongoing, pr_merged
+    def _select_action_bar_pair(
+        self,
+        active: RunRecord,
+        *,
+        is_ongoing: bool,
+        pr_merged: bool,
+        is_plan: bool,
+        is_pr_tab: bool,
+    ) -> tuple[str, str | None]:
+        if is_plan:
+            return ("approval", active.id)
         if is_pr_tab:
             can_merge = "1" if (active.status == RunStatus.COMPLETED and not pr_merged) else "0"
-            return ("pr", f"{active.id}:{can_merge}"), is_active_ongoing, pr_merged
-        if is_active_ongoing and self._is_fast_run(active):
-            return ("fast_ongoing", active.id), is_active_ongoing, pr_merged
+            return ("pr", f"{active.id}:{can_merge}")
+        if is_ongoing and self._is_fast_run(active):
+            return ("fast_ongoing", active.id)
+        escalated = next((t for t in self.active_tasks if t.status == TaskStatus.ESCALATED), None)
         if escalated is not None:
-            return ("escalated", escalated.id), is_active_ongoing, pr_merged
-        if is_active_ongoing:
-            return ("ongoing", f"{active.id}:{active.status.value}"), is_active_ongoing, pr_merged
-        return ("", None), is_active_ongoing, pr_merged
+            return ("escalated", escalated.id)
+        if is_ongoing:
+            return ("ongoing", f"{active.id}:{active.status.value}")
+        return ("", None)
+
+    def _apply_action_bar_kind(
+        self,
+        kind: str,
+        ref_id: str | None,
+        active: RunRecord | None,
+        label: Static,
+        *,
+        is_active_ongoing: bool,
+        pr_merged: bool,
+    ) -> bool:
+        if kind == "fast_ongoing":
+            label.update("⚡ Fast run:")
+            self.query_one("#act-stop-run", Static).display = True
+            return True
+        if kind == "pr" and active is not None:
+            label.update("Pull request:")
+            self.query_one("#act-open-pr", Static).display = True
+            self.query_one("#act-merge-pr", Static).display = bool(
+                active.status == RunStatus.COMPLETED and not pr_merged
+            )
+            self.query_one("#act-stop-run", Static).display = is_active_ongoing
+            return True
+        if kind == "approval":
+            label.update("Plan ready:")
+            self.query_one("#act-approve", Static).display = True
+            self.query_one("#act-reject", Static).display = True
+            self.query_one("#act-stop-run", Static).display = True
+            return True
+        if kind == "escalated" and ref_id is not None:
+            label.update(f"{ref_id} escalated:")
+            for bid in ("#act-grant-retries", "#act-manual-fix", "#act-abort"):
+                self.query_one(bid, Static).display = True
+            self.query_one("#act-stop-run", Static).display = is_active_ongoing
+            return True
+        if kind == "ongoing" and active is not None:
+            ongoing_labels = {
+                RunStatus.PLANNING: "Planning:",
+                RunStatus.DOR_PENDING: "Planning:",
+                RunStatus.INTEGRATING: "Integrating:",
+            }
+            label.update(ongoing_labels.get(active.status, "Running:"))
+            self.query_one("#act-stop-run", Static).display = True
+            return True
+        return False
 
     def _update_action_bar(self, active: RunRecord | None) -> None:
         self._sync_prompt_send_btn(active)
@@ -369,40 +423,9 @@ class CommandsMixin:
         self._hide_all_action_bar_buttons()
         self.query_one("#act-approve", Static).set_class(False, "-disabled")
         self.query_one("#act-reject", Static).set_class(False, "-disabled")
-
-        if kind == "fast_ongoing":
-            label.update("⚡ Fast run:")
-            self.query_one("#act-stop-run", Static).display = True
-        elif kind == "pr" and active is not None:
-            label.update("Pull request:")
-            self.query_one("#act-open-pr", Static).display = True
-            self.query_one("#act-merge-pr", Static).display = bool(
-                active.status == RunStatus.COMPLETED and not pr_merged
-            )
-            self.query_one("#act-stop-run", Static).display = is_active_ongoing
-        elif kind == "approval":
-            label.update("Plan ready:")
-            self.query_one("#act-approve", Static).display = True
-            self.query_one("#act-reject", Static).display = True
-            self.query_one("#act-stop-run", Static).display = True
-        elif kind == "escalated" and ref_id is not None:
-            label.update(f"{ref_id} escalated:")
-            self.query_one("#act-grant-retries", Static).display = True
-            self.query_one("#act-manual-fix", Static).display = True
-            self.query_one("#act-abort", Static).display = True
-            self.query_one("#act-stop-run", Static).display = is_active_ongoing
-        elif kind == "ongoing" and active is not None:
-            if active.status in (RunStatus.PLANNING, RunStatus.DOR_PENDING):
-                label.update("Planning:")
-            elif active.status == RunStatus.INTEGRATING:
-                label.update("Integrating:")
-            else:
-                label.update("Running:")
-            self.query_one("#act-stop-run", Static).display = True
-        else:
-            bar.display = False
-            return
-        bar.display = True
+        bar.display = self._apply_action_bar_kind(
+            kind, ref_id, active, label, is_active_ongoing=is_active_ongoing, pr_merged=pr_merged
+        )
 
     # --- Attachments ---
 

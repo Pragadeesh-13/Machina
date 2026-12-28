@@ -43,31 +43,26 @@ class SetupGateMixin:
         needs_docker = False
         any_image_building = False
         for item in self._setup_checks:
-            build_prog = self._setup_build_progress.get(item.name)
-            is_building = item.name in self._setup_auto_busy or (
-                build_prog is not None and not getattr(build_prog, "done", False)
-            )
             if item.ok:
                 out.append("  ✓  ", style="bold #a6e3a1")
                 out.append(f"{item.name:<16}", style="bold #f4f4f5")
                 out.append(f"  {item.detail}\n", style="#71717a")
-            elif is_building:
+                continue
+            build_prog = self._setup_build_progress.get(item.name)
+            has_live_prog = build_prog is not None and not getattr(build_prog, "done", False)
+            if item.name in self._setup_auto_busy or has_live_prog:
                 any_image_building = True
                 out.append(f"  {spin}  ", style=f"bold {_BRAND_PURPLE}")
                 out.append(f"{item.name:<16}", style="bold #c4b5fd")
-                if build_prog is not None and not getattr(build_prog, "done", False):
-                    out.append(f"  {format_build_progress_bar(build_prog)}\n", style="#fbbf24")
-                else:
-                    out.append(f"  {item.detail}\n", style="#a1a1aa")
-            else:
-                spin_color = "#f38ba8" if item.status == "failed" else "#fbbf24"
-                out.append(f"  {spin}  ", style=f"bold {spin_color}")
-                out.append(f"{item.name:<16}", style="bold #f4f4f5")
-                out.append(f"  {item.detail}\n", style=spin_color)
-                if item.name == "Docker":
-                    needs_docker = True
-                elif item.name == "T3 Code & MCP":
-                    needs_mcp = True
+                detail_txt = format_build_progress_bar(build_prog) if has_live_prog else item.detail
+                out.append(f"  {detail_txt}\n", style="#fbbf24" if has_live_prog else "#a1a1aa")
+                continue
+            spin_color = "#f38ba8" if item.status == "failed" else "#fbbf24"
+            out.append(f"  {spin}  ", style=f"bold {spin_color}")
+            out.append(f"{item.name:<16}", style="bold #f4f4f5")
+            out.append(f"  {item.detail}\n", style=spin_color)
+            needs_docker = needs_docker or item.name == "Docker"
+            needs_mcp = needs_mcp or item.name == "T3 Code & MCP"
         return any_image_building, needs_docker, needs_mcp
 
     @staticmethod
@@ -263,6 +258,18 @@ class SetupGateMixin:
         await self._auto_setup_docker_images(build_dev_sandbox_image, build_demo_sandbox_image)
         await self._refresh_setup_checks()
 
+    def _maybe_trigger_auto_setup(self, checks: list[Any]) -> None:
+        if self._setup_auto_started or self._setup_prober is not None:
+            return
+        docker_ok = any(c.name == "Docker" and c.ok for c in checks)
+        pending = any(
+            c.name in ("PostgreSQL", "Sandbox image", "Demo image") and not c.ok
+            for c in checks
+        )
+        if docker_ok and pending:
+            self._setup_auto_started = True
+            self.run_worker(self._run_auto_setup_tasks(), exclusive=False)
+
     async def _refresh_setup_checks(self) -> None:
         if not self._setup_gate_active:
             return
@@ -273,19 +280,7 @@ class SetupGateMixin:
 
             checks = await asyncio.to_thread(probe_setup_checks)
         self._setup_checks = checks
-        docker_now_ok = any(c.name == "Docker" and c.ok for c in checks)
-        pending_docker_tasks = any(
-            c.name in ("PostgreSQL", "Sandbox image", "Demo image") and not c.ok
-            for c in checks
-        )
-        if (
-            docker_now_ok
-            and pending_docker_tasks
-            and not self._setup_auto_started
-            and self._setup_prober is None
-        ):
-            self._setup_auto_started = True
-            self.run_worker(self._run_auto_setup_tasks(), exclusive=False)
+        self._maybe_trigger_auto_setup(checks)
         if checks and all(c.ok for c in checks):
             if self._setup_countdown is None:
                 self._setup_countdown = self._setup_gate_countdown_seconds

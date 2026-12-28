@@ -42,6 +42,86 @@ async def _with_engine(fn: Any) -> Any:
         return await fn(engine)
 
 
+def _first_non_empty(*values: Any, default: str = "") -> str:
+    """Return the first non-empty stripped string value, or `default`."""
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return default
+
+
+def _first_line_snippet(text: Any, *, max_len: int = 60) -> str:
+    """Return the first line of `text` truncated to `max_len` characters."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    return lines[0][:max_len].strip() if lines else ""
+
+
+def _coerce_story_payload(raw: dict[str, Any], index: int) -> Story:
+    """Coerce a raw MCP story dict into a validated `Story` model."""
+    sid = str(raw.get("id") or f"US-{index}")
+    story_text = _first_non_empty(
+        raw.get("story_text"),
+        raw.get("story"),
+        raw.get("description"),
+        raw.get("title"),
+    )
+    fallback_title = _first_line_snippet(story_text) or f"Story {index}"
+    story_title = _first_non_empty(
+        raw.get("title"),
+        raw.get("name"),
+        raw.get("summary"),
+        default=fallback_title,
+    )
+    criteria = [
+        AcceptanceCriterion.model_validate(ac)
+        for ac in (raw.get("acceptance_criteria") or [])
+    ]
+    return Story(
+        id=sid,
+        run_id="pending",
+        title=story_title,
+        story_text=story_text or story_title,
+        acceptance_criteria=criteria,
+    )
+
+
+def _coerce_task_payload(raw: dict[str, Any], index: int) -> TaskSpec:
+    """Coerce a raw MCP task dict into a validated `TaskSpec` model."""
+    td = dict(raw)
+    td.setdefault("id", f"T{index}")
+    if not str(td.get("title") or "").strip():
+        td["title"] = _first_non_empty(
+            td.get("name"),
+            td.get("summary"),
+            _first_line_snippet(td.get("description")),
+            td["id"],
+            default=f"Task {index}",
+        )
+    # Never cap retries on agent-submitted plans (0 = unlimited; Beyonder handles failures).
+    td["max_retries"] = 0
+    return TaskSpec.model_validate(td)
+
+
+def _coerce_plan_payload(
+    profile: str,
+    stories: list[dict[str, Any]],
+    tasks: list[dict[str, Any]],
+) -> tuple[RunProfile, list[Story], list[TaskSpec]]:
+    """Parse and normalize raw `machina_submit_plan` profile, stories, and tasks."""
+    parsed_profile = RunProfile(profile)
+    parsed_stories = [
+        _coerce_story_payload(story, idx) for idx, story in enumerate(stories, start=1)
+    ]
+    parsed_tasks = [
+        _coerce_task_payload(task, idx) for idx, task in enumerate(tasks, start=1)
+    ]
+    return parsed_profile, parsed_stories, parsed_tasks
+
+
 @mcp.tool()
 async def machina_submit_plan(
     repo_path: str,
@@ -66,52 +146,9 @@ async def machina_submit_plan(
     not a generic boilerplate checklist. Split work into as many DAG tasks as the
     request needs (multiple tasks when it spans areas/verification), not a single catch-all.
     """
-    parsed_profile = RunProfile(profile)
-    parsed_stories = []
-    for idx, s in enumerate(stories, start=1):
-        sid = str(s.get("id") or f"US-{idx}")
-        story_text = str(
-            s.get("story_text")
-            or s.get("story")
-            or s.get("description")
-            or s.get("title")
-            or ""
-        ).strip()
-        story_title = str(
-            s.get("title")
-            or s.get("name")
-            or s.get("summary")
-            or (story_text.splitlines()[0][:60] if story_text else f"Story {idx}")
-        ).strip()
-        parsed_stories.append(
-            Story(
-                id=sid,
-                run_id="pending",
-                title=story_title,
-                story_text=story_text or story_title,
-                acceptance_criteria=[
-                    AcceptanceCriterion.model_validate(ac)
-                    for ac in (s.get("acceptance_criteria") or [])
-                ],
-            )
-        )
-
-    normalized_tasks: list[dict[str, Any]] = []
-    for idx, t in enumerate(tasks, start=1):
-        td = dict(t)
-        td.setdefault("id", f"T{idx}")
-        if not str(td.get("title") or "").strip():
-            fallback_t = str(
-                td.get("name")
-                or td.get("summary")
-                or (str(td.get("description") or "").splitlines()[0][:60])
-                or td["id"]
-            ).strip()
-            td["title"] = fallback_t or f"Task {idx}"
-        # Never cap retries on agent-submitted plans (0 = unlimited; Beyonder handles failures).
-        td["max_retries"] = 0
-        normalized_tasks.append(td)
-    parsed_tasks = [TaskSpec.model_validate(t) for t in normalized_tasks]
+    parsed_profile, parsed_stories, parsed_tasks = _coerce_plan_payload(
+        profile, stories, tasks
+    )
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
         return await engine.submit_plan(
@@ -131,14 +168,19 @@ async def machina_submit_plan(
     return await _with_engine(_run)
 
 
+async def _require_run(engine: MachinaEngine, run_id: str) -> Any:
+    run = await engine.store.get_run(run_id)
+    if run is None:
+        raise ValueError(f"Run not found: {run_id}")
+    return run
+
+
 @mcp.tool()
 async def machina_get_dor_status(run_id: str) -> dict[str, Any]:
     """Return plan-review status, whether confirmation is pending, and any on-demand DoR gate results."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
-        run = await engine.store.get_run(run_id)
-        if run is None:
-            raise ValueError(f"Run not found: {run_id}")
+        run = await _require_run(engine, run_id)
         gates = await engine.store.list_gate_runs(run_id)
         dor_gates = [g for g in gates if g.gate_type == GateType.DOR]
         latest = dor_gates[0] if dor_gates else None
@@ -158,9 +200,7 @@ async def machina_status(run_id: str) -> dict[str, Any]:
     """Return run state, the confirmed plan docs (stories/ACs/contract), Task DAG, and READY tasks."""
 
     async def _run(engine: MachinaEngine) -> dict[str, Any]:
-        run = await engine.store.get_run(run_id)
-        if run is None:
-            raise ValueError(f"Run not found: {run_id}")
+        run = await _require_run(engine, run_id)
         tasks = await engine.store.list_tasks(run_id)
         stories = await engine.store.list_stories(run_id)
         contract_text = ""

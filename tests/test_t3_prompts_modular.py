@@ -134,6 +134,14 @@ def test_build_fast_burst_prompt_toggles_demo_video_instructions() -> None:
     assert "Recording PR video" in with_video
     assert "Creating PR" in with_video
     assert "actually launch and use" in with_video
+    assert 'worker="pr-video"' in with_video
+    assert "DockerDemoSandbox" in with_video
+    assert "xvfb_recorder" in with_video
+    assert "after.mp4" in with_video
+    assert "live_preview.png" in with_video
+    assert "demos" in with_video
+    assert "✓ PR video ready" in with_video
+    assert with_video.index("✓ PR video ready") < with_video.index("Creating PR")
 
     without_video = t3_prompts.build_fast_burst_prompt(
         repo_path="/repo",
@@ -144,6 +152,10 @@ def test_build_fast_burst_prompt_toggles_demo_video_instructions() -> None:
     assert "FAST MODE (bugfix) in `/repo`" in without_video
     assert "skip recording a PR demo video" in without_video
     assert "Recording PR video" not in without_video
+    assert "pr-video" not in without_video
+    assert "DockerDemoSandbox" not in without_video
+    assert "xvfb_recorder" not in without_video
+    assert "live_preview.png" not in without_video
 
 
 def test_build_abort_helper_prompt_validates_and_formats_thread_ids() -> None:

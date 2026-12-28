@@ -692,12 +692,18 @@ def build_fast_burst_prompt(
     demo_step = (
         "record the PR demo video yourself in this same thread while opening the single "
         "GitHub PR (do NOT spawn a separate/dedicated video-recording subagent). First call "
-        '`machina_fast_status` with "Recording PR video…", then actually launch and use the '
-        "implemented feature end-to-end (never a synthetic/canned demo tour), record a clean "
-        "clip on the currently selected model/thread with no blank/black lead-in frames "
-        "(trim with ffmpeg if needed), upload it to the `machina-demos` release, and embed "
-        "it in the ONE GitHub PR body with the summary. Before opening the PR, call "
-        '`machina_fast_status` with "Creating PR…".'
+        '`machina_fast_status(run_id="<this run_id>", worker="pr-video", '
+        'message="Recording PR video…")` — always pass `worker="pr-video"` for recording '
+        "progress updates — then actually launch and use the implemented feature end-to-end "
+        "(never a synthetic/canned demo tour). Record inside `DockerDemoSandbox` using "
+        "`xvfb_recorder`, outputting to the run's `demos` directory (`after.mp4`) so "
+        "`live_preview.png` is emitted atomically where the TUI live Sixel preview polls it. "
+        "Keep a clean clip on the currently selected model/thread with no blank/black lead-in "
+        "frames (trim with ffmpeg if needed). When recording completes, call "
+        '`machina_fast_status(run_id="<this run_id>", worker="pr-video", '
+        'message="✓ PR video ready")` before uploading it to the `machina-demos` release and '
+        "embedding it in the ONE GitHub PR body with the summary. Before opening the PR, call "
+        '`machina_fast_status(run_id="<this run_id>", message="Creating PR…")`.'
         if demo_video_enabled
         else "skip recording a PR demo video, then push and open ONE GitHub PR with the summary."
     )

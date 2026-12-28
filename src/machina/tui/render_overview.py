@@ -1421,6 +1421,37 @@ class OverviewRenderMixin:
             detail=detail,
         )
 
+    def _resolve_story_card_state(
+        self,
+        active: RunRecord,
+        workers: dict[str, Any],
+        metrics: dict[str, Any],
+        *,
+        is_aborted_plan: bool,
+    ) -> tuple[bool, str]:
+        story_msg = self._find_planning_worker(workers, "story")
+        fallback_msg = str(metrics.get("status_message") or metrics.get("plan_status") or "").strip()
+        is_active = not is_aborted_plan and (
+            bool(story_msg) or (not workers and active.status == RunStatus.PLANNING)
+        )
+        if story_msg:
+            return is_active, story_msg
+        return is_active, (fallback_msg if is_active and fallback_msg else "Inspecting repo…")
+
+    def _resolve_downstream_card_state(
+        self,
+        workers: dict[str, Any],
+        planned: list[dict[str, Any]],
+        *,
+        is_aborted_plan: bool,
+    ) -> tuple[bool, str, str]:
+        dor_msg = self._find_planning_worker(workers, "dor", "dod")
+        contract_msg = self._find_planning_worker(workers, "contract", "dag")
+        draft_msg = f"{len(planned)} task(s) drafted" if planned else ""
+        msg = dor_msg or contract_msg or draft_msg
+        detail = f"DAG: {', '.join(str(d.get('id')) for d in planned[:5])}" if planned else ""
+        return not is_aborted_plan and bool(msg), msg or "Waiting for ACs…", detail
+
     def _build_planning_agent_cards(
         self,
         active: RunRecord,
@@ -1430,28 +1461,20 @@ class OverviewRenderMixin:
         *,
         is_aborted_plan: bool,
     ) -> list[RenderableType]:
-        story_msg = self._find_planning_worker(workers, "story")
-        ac_msg = self._find_planning_worker(workers, "ac")
-        dor_msg = self._find_planning_worker(workers, "dor", "dod")
-        contract_msg = self._find_planning_worker(workers, "contract", "dag")
-        fallback_msg = str(metrics.get("status_message") or metrics.get("plan_status") or "").strip()
-        story_active = not is_aborted_plan and (
-            bool(story_msg) or (not workers and active.status == RunStatus.PLANNING)
+        story_active, story_text = self._resolve_story_card_state(
+            active, workers, metrics, is_aborted_plan=is_aborted_plan
         )
-        downstream_msg = dor_msg or contract_msg or (f"{len(planned)} task(s) drafted" if planned else "")
-        dag_detail = f"DAG: {', '.join(str(d.get('id')) for d in planned[:5])}" if planned else ""
-        story_text = story_msg or (fallback_msg if story_active and fallback_msg else "Inspecting repo…")
+        ac_msg = self._find_planning_worker(workers, "ac")
+        down_active, down_text, dag_detail = self._resolve_downstream_card_state(
+            workers, planned, is_aborted_plan=is_aborted_plan
+        )
         return [
             self._planning_card("Story agent", story_active, "#c4b5fd", story_text),
             self._planning_card(
                 "AC agent", not is_aborted_plan and bool(ac_msg), "#22d3ee", ac_msg or "Waiting for story…"
             ),
             self._planning_card(
-                "DoR & DAG agent",
-                not is_aborted_plan and bool(downstream_msg),
-                "#fbbf24",
-                downstream_msg or "Waiting for ACs…",
-                detail=dag_detail,
+                "DoR & DAG agent", down_active, "#fbbf24", down_text, detail=dag_detail
             ),
         ]
 

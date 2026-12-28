@@ -7,6 +7,7 @@ import contextlib
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from rich.text import Text
@@ -54,6 +55,23 @@ class T3PickersMixin:
             return load_cfg(self.repo_path)
         except FileNotFoundError:
             return detect_cfg(self.repo_path)
+
+    def _save_config_update(
+        self,
+        mutator: Callable[[Any], None],
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> bool:
+        save_cfg = tui_attr("save_config", save_config)
+        try:
+            cfg = self._load_or_detect_config()
+            mutator(cfg)
+            save_cfg(self.repo_path, cfg)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if on_error is not None:
+                on_error(exc)
+            return False
 
     def _find_catalog_provider(self, provider: str) -> T3ProviderOption | None:
         if not self._t3_catalog or not provider:
@@ -129,14 +147,11 @@ class T3PickersMixin:
         self._sync_demo_video_widget()
         state_label = "ON" if self._demo_video_enabled else "OFF"
         style = "#a6e3a1" if self._demo_video_enabled else "#a1a1aa"
-        save_cfg = tui_attr("save_config", save_config)
-        try:
-            cfg = self._load_or_detect_config()
-            cfg.demo.enabled = self._demo_video_enabled
-            save_cfg(self.repo_path, cfg)
-            self._show(Text(f"✓ PR video recording {state_label} (saved)", style=style), ttl=4.5)
-        except Exception:  # noqa: BLE001
-            self._show(Text(f"✓ PR video recording {state_label}", style=style), ttl=4.5)
+        saved = self._save_config_update(
+            lambda cfg: setattr(cfg.demo, "enabled", self._demo_video_enabled)
+        )
+        suffix = " (saved)" if saved else ""
+        self._show(Text(f"✓ PR video recording {state_label}{suffix}", style=style), ttl=4.5)
 
     def _resolve_initial_t3_threads(self) -> tuple[str, str, str, str, str]:
         load_cfg = tui_attr("load_config", load_config)
@@ -319,14 +334,9 @@ class T3PickersMixin:
         self._update_sidebar()
 
     def _save_t3_thought_level_config(self, matched: str) -> bool:
-        save_cfg = tui_attr("save_config", save_config)
-        try:
-            cfg = self._load_or_detect_config()
-            cfg.defaults.t3_thought_level = matched
-            save_cfg(self.repo_path, cfg)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        return self._save_config_update(
+            lambda cfg: setattr(cfg.defaults, "t3_thought_level", matched)
+        )
 
     def _threads_picker_label(self) -> str:
         saved = sum(
@@ -360,14 +370,7 @@ class T3PickersMixin:
         self._sync_thread_widgets()
         with contextlib.suppress(Exception):
             self._update_sidebar()
-        save_cfg = tui_attr("save_config", save_config)
-        try:
-            cfg = self._load_or_detect_config()
-            setattr(cfg.defaults, cfg_attr, clean)
-            save_cfg(self.repo_path, cfg)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        return self._save_config_update(lambda cfg: setattr(cfg.defaults, cfg_attr, clean))
 
     def _apply_t3_thread(self, role: str, thread_id: str | None) -> None:
         clean = (thread_id or "").strip() or None
@@ -536,22 +539,20 @@ class T3PickersMixin:
         self._show(Text("✓ Cleared saved T3 Code model.", style="#a6e3a1"))
 
     def _save_t3_model_config(self, clean_prov: str, clean_model: str) -> bool:
-        save_cfg = tui_attr("save_config", save_config)
-        try:
-            cfg = self._load_or_detect_config()
+        def _mutate(cfg: Any) -> None:
             cfg.defaults.t3_provider = clean_prov
             cfg.defaults.t3_model = clean_model
             cfg.defaults.t3_thought_level = self._t3_thought_level or None
-            save_cfg(self.repo_path, cfg)
-            return True
-        except Exception as exc:  # noqa: BLE001
+
+        def _on_err(exc: Exception) -> None:
             self._show(
                 Text(
                     f"Model set to {clean_prov} / {clean_model} (save failed: {exc})",
                     style="#f9e2af",
                 )
             )
-            return False
+
+        return self._save_config_update(_mutate, on_error=_on_err)
 
     def _apply_t3_model(self, provider: str | None, model: str | None) -> None:
         clean_prov = (provider or "").strip()

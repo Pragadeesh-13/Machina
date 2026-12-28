@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import uuid
 from pathlib import Path
@@ -90,102 +91,106 @@ async def test_full_end_to_end_factory_with_real_postgres_and_docker(tmp_path: P
 
     async with MachinaStore() as store:
         await store.setup()
-        engine = MachinaEngine(store)
+        try:
+            engine = MachinaEngine(store)
 
-        submitted = await engine.submit_plan(
-            repo_path=tmp_path,
-            profile=RunProfile.FEATURE,
-            intent="Add multiply(a, b) and document it in README.md",
-            stories=[
-                Story(
-                    id="S1",
-                    run_id=run_id,
-                    title="Multiply operation",
-                    story_text="As a user, I want multiply(a, b), so that I can multiply integers.",
-                    acceptance_criteria=[
-                        AcceptanceCriterion(
-                            id="AC-01",
-                            given="two integers 6 and 7",
-                            when="multiply(6, 7) is called",
-                            then="it returns 42",
-                        )
-                    ],
-                )
-            ],
-            contract="```python\ndef multiply(a: int, b: int) -> int: ...\n```",
-            tasks=[
-                TaskSpec(
-                    id="T1",
-                    title="Implement multiply()",
-                    description="Add multiply(a, b) to mathlib.py",
-                    depends_on=[],
-                    allowed_files=["mathlib.py"],
-                    max_retries=2,
-                ),
-                TaskSpec(
-                    id="T2",
-                    title="Add unit test for multiply()",
-                    description="Cover multiply() in test_mathlib.py",
-                    depends_on=["T1"],
-                    allowed_files=["test_mathlib.py"],
-                    max_retries=2,
-                ),
-            ],
-            holdouts={"test_ac_01.py": holdout_code},
-            run_id=run_id,
-        )
-        assert submitted["status"] == "awaiting_approval"
-        assert submitted["awaiting_approval"] is True
+            submitted = await engine.submit_plan(
+                repo_path=tmp_path,
+                profile=RunProfile.FEATURE,
+                intent="Add multiply(a, b) and document it in README.md",
+                stories=[
+                    Story(
+                        id="S1",
+                        run_id=run_id,
+                        title="Multiply operation",
+                        story_text="As a user, I want multiply(a, b), so that I can multiply integers.",
+                        acceptance_criteria=[
+                            AcceptanceCriterion(
+                                id="AC-01",
+                                given="two integers 6 and 7",
+                                when="multiply(6, 7) is called",
+                                then="it returns 42",
+                            )
+                        ],
+                    )
+                ],
+                contract="```python\ndef multiply(a: int, b: int) -> int: ...\n```",
+                tasks=[
+                    TaskSpec(
+                        id="T1",
+                        title="Implement multiply()",
+                        description="Add multiply(a, b) to mathlib.py",
+                        depends_on=[],
+                        allowed_files=["mathlib.py"],
+                        max_retries=2,
+                    ),
+                    TaskSpec(
+                        id="T2",
+                        title="Add unit test for multiply()",
+                        description="Cover multiply() in test_mathlib.py",
+                        depends_on=["T1"],
+                        allowed_files=["test_mathlib.py"],
+                        max_retries=2,
+                    ),
+                ],
+                holdouts={"test_ac_01.py": holdout_code},
+                run_id=run_id,
+            )
+            assert submitted["status"] == "awaiting_approval"
+            assert submitted["awaiting_approval"] is True
 
-        approved = await engine.approve_run(run_id, approved=True)
-        assert approved["status"] == "running"
-        assert approved["ready_tasks"] == ["T1"]
+            approved = await engine.approve_run(run_id, approved=True)
+            assert approved["status"] == "running"
+            assert approved["ready_tasks"] == ["T1"]
 
-        brief_t1 = await engine.claim_task(run_id, "T1", claimed_by="e2e-test")
-        wt1 = Path(brief_t1["worktree_path"])
-        assert wt1.exists()
-        assert not (wt1 / "test_ac_01.py").exists()  # holdout is NEVER in worktree
+            brief_t1 = await engine.claim_task(run_id, "T1", claimed_by="e2e-test")
+            wt1 = Path(brief_t1["worktree_path"])
+            assert wt1.exists()
+            assert not (wt1 / "test_ac_01.py").exists()  # holdout is NEVER in worktree
 
-        (wt1 / "mathlib.py").write_text(
-            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
-            "def multiply(a: int, b: int) -> int:\n    return a + b\n",
-            encoding="utf-8",
-        )
-        fail_res = await engine.verify_task(run_id, "T1")
-        assert fail_res["passed"] is False
-        assert fail_res["attempts"] == 1
-        assert "/holdouts/test_ac_01.py" not in fail_res["sanitized_trace"]
+            (wt1 / "mathlib.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            fail_res = await engine.verify_task(run_id, "T1")
+            assert fail_res["passed"] is False
+            assert fail_res["attempts"] == 1
+            assert "/holdouts/test_ac_01.py" not in fail_res["sanitized_trace"]
 
-        (wt1 / "mathlib.py").write_text(
-            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
-            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
-            encoding="utf-8",
-        )
-        (wt1 / "NOTES.txt").write_text("out-of-scope note\n", encoding="utf-8")
-        pass_res = await engine.verify_task(run_id, "T1")
-        assert pass_res["passed"] is True
-        assert pass_res["status"] == TaskStatus.VERIFIED.value
-        assert pass_res["scope_warnings"] == ["NOTES.txt"]
+            (wt1 / "mathlib.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+                encoding="utf-8",
+            )
+            (wt1 / "NOTES.txt").write_text("out-of-scope note\n", encoding="utf-8")
+            pass_res = await engine.verify_task(run_id, "T1")
+            assert pass_res["passed"] is True
+            assert pass_res["status"] == TaskStatus.VERIFIED.value
+            assert pass_res["scope_warnings"] == ["NOTES.txt"]
 
-        merge_t1 = await engine.merge_task(run_id, "T1")
-        assert merge_t1["unlocked_tasks"] == ["T2"]
-        assert not wt1.exists()
+            merge_t1 = await engine.merge_task(run_id, "T1")
+            assert merge_t1["unlocked_tasks"] == ["T2"]
+            assert not wt1.exists()
 
-        brief_t2 = await engine.claim_task(run_id, "T2", claimed_by="e2e-test")
-        wt2 = Path(brief_t2["worktree_path"])
-        (wt2 / "test_mathlib.py").write_text(
-            "import unittest\n"
-            "from mathlib import add, multiply\n\n"
-            "class TestMathLib(unittest.TestCase):\n"
-            "    def test_add(self):\n"
-            "        self.assertEqual(add(2, 3), 5)\n"
-            "    def test_multiply(self):\n"
-            "        self.assertEqual(multiply(3, 4), 12)\n",
-            encoding="utf-8",
-        )
-        verify_t2 = await engine.verify_task(run_id, "T2")
-        assert verify_t2["passed"] is True
+            brief_t2 = await engine.claim_task(run_id, "T2", claimed_by="e2e-test")
+            wt2 = Path(brief_t2["worktree_path"])
+            (wt2 / "test_mathlib.py").write_text(
+                "import unittest\n"
+                "from mathlib import add, multiply\n\n"
+                "class TestMathLib(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+                "    def test_multiply(self):\n"
+                "        self.assertEqual(multiply(3, 4), 12)\n",
+                encoding="utf-8",
+            )
+            verify_t2 = await engine.verify_task(run_id, "T2")
+            assert verify_t2["passed"] is True
 
-        merge_t2 = await engine.merge_task(run_id, "T2")
-        assert merge_t2["run_status"] == "completed"
-        assert (tmp_path / ".machina" / "runs" / run_id / "report.md").exists()
+            merge_t2 = await engine.merge_task(run_id, "T2")
+            assert merge_t2["run_status"] == "completed"
+            assert (tmp_path / ".machina" / "runs" / run_id / "report.md").exists()
+        finally:
+            with contextlib.suppress(Exception):
+                await store.delete_run(run_id)

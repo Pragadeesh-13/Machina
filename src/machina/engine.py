@@ -482,6 +482,28 @@ def _maybe_append_inferred_fast_task(
         metrics["planned_tasks"] = drafts
 
 
+def _sync_fast_demo_recording_flags(
+    metrics: dict[str, Any], *, clean: str, clean_worker: str
+) -> None:
+    """Persist or clear demo_recording/demo_status across Fast Mode status updates."""
+    low_clean = clean.lower()
+    is_pr_video_worker = clean_worker.lower() == "pr-video"
+    is_pr_phase = "creating pr" in low_clean or "preparing pr" in low_clean
+    is_done_marker = clean.startswith(("✓", "✗"))
+    mentions_recording = "recording" in low_clean and "video" in low_clean
+
+    if (
+        is_pr_phase
+        or (is_pr_video_worker and is_done_marker)
+        or (mentions_recording and is_done_marker)
+    ):
+        metrics["demo_recording"] = False
+        metrics.pop("demo_status", None)
+    elif (is_pr_video_worker and clean) or (mentions_recording and not is_done_marker):
+        metrics["demo_recording"] = True
+        metrics["demo_status"] = clean
+
+
 class MachinaEngine:
     """Facade coordinating Postgres state, on-disk `.machina/` artifacts, and LangGraph threads."""
 
@@ -1496,6 +1518,8 @@ class MachinaEngine:
             is_fast_mode=is_fast_mode,
         )
         metrics["status_message"] = turn_text if clean_worker else clean
+        if is_fast_mode or clean_worker.lower() == "pr-video":
+            _sync_fast_demo_recording_flags(metrics, clean=clean, clean_worker=clean_worker)
         if is_fast_mode and not clean_worker:
             _mark_workers_done_for_handoff(metrics, clean)
         if orch_lane is not None:
